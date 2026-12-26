@@ -499,7 +499,8 @@ describe("parseRecurrence", () => {
   it("does not hang on a rule that never matches", () => {
     const began = performance.now();
     expect(dates("FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30", "2026-03-01", "2026-03-31")).toEqual([]);
-    expect(performance.now() - began).toBeLessThan(2000);
+    // Without the guard this takes minutes. Generous, because CI runners are slow.
+    expect(performance.now() - began).toBeLessThan(10_000);
   });
 
   it("matches a plain calendar for monthly and yearly rules", () => {

@@ -456,8 +456,44 @@ export function assignResource(
     throw new ResourceUnavailableError("no_capacity");
   }
 
-  // --- Step 4: availability filter (open, and no overlapping active bookings) ---
-  const freeResources = capacityFiltered.filter((resource) => {
+  // --- Step 4: rank the candidates (sorting is stable, so ties keep array order) ---
+  let ranked: ResourceInput[];
+  let reason: ResourceAssignmentResult["reason"];
+
+  switch (strategy) {
+    case "first_available":
+      ranked = capacityFiltered;
+      reason = "first_available";
+      break;
+
+    case "largest_first":
+      ranked = [...capacityFiltered].sort((a, b) => b.capacity - a.capacity);
+      reason = "largest_first";
+      break;
+
+    case "round_robin": {
+      // Lowest past booking count first
+      const countMap = new Map<string, number>(
+        (options?.pastCounts ?? []).map((pc) => [pc.resourceId, pc.bookingCount]),
+      );
+      ranked = [...capacityFiltered].sort(
+        (a, b) => (countMap.get(a.id) ?? 0) - (countMap.get(b.id) ?? 0),
+      );
+      reason = "round_robin";
+      break;
+    }
+
+    case "best_fit":
+    default:
+      // Smallest that fits first
+      ranked = [...capacityFiltered].sort((a, b) => a.capacity - b.capacity);
+      reason = "best_fit";
+      break;
+  }
+
+  // --- Step 5: take the first that is open with no overlapping active bookings ---
+  // Expanding a schedule is the expensive part, so stop at the first match.
+  const chosen = ranked.find((resource) => {
     const { remaining, conflict } = measureOccupancy(
       resource.capacity,
       precomputeActiveBookings(resource.bookings, bufferBefore, bufferAfter),
@@ -472,56 +508,8 @@ export function assignResource(
     );
   });
 
-  if (freeResources.length === 0) {
+  if (!chosen) {
     throw new ResourceUnavailableError("all_booked");
-  }
-
-  // --- Step 5: apply strategy ---
-  let chosen: ResourceInput;
-  let reason: ResourceAssignmentResult["reason"];
-
-  switch (strategy) {
-    case "first_available": {
-      // Keep original array order — freeResources preserves insertion order
-      chosen = freeResources[0];
-      reason = "first_available";
-      break;
-    }
-
-    case "largest_first": {
-      const sorted = [...freeResources].sort((a, b) => b.capacity - a.capacity);
-      chosen = sorted[0];
-      reason = "largest_first";
-      break;
-    }
-
-    case "round_robin": {
-      const pastCounts = options?.pastCounts ?? [];
-      const countMap = new Map<string, number>(
-        pastCounts.map((pc) => [pc.resourceId, pc.bookingCount]),
-      );
-
-      // Pick resource with the lowest booking count; break ties by array order
-      const sorted = [...freeResources].sort((a, b) => {
-        const countA = countMap.get(a.id) ?? 0;
-        const countB = countMap.get(b.id) ?? 0;
-        if (countA !== countB) return countA - countB;
-        // Preserve original array order for ties
-        return freeResources.indexOf(a) - freeResources.indexOf(b);
-      });
-      chosen = sorted[0];
-      reason = "round_robin";
-      break;
-    }
-
-    case "best_fit":
-    default: {
-      // Sort by capacity ascending — pick the smallest that fits
-      const sorted = [...freeResources].sort((a, b) => a.capacity - b.capacity);
-      chosen = sorted[0];
-      reason = "best_fit";
-      break;
-    }
   }
 
   return {
