@@ -1,5 +1,20 @@
 # @thebookingkit/core
 
+## 0.6.0
+
+### Minor Changes
+
+- Slot engine and domain fixes from a full audit.
+  
+  - Listing slots and checking one slot now share the same rules, so a slot is accepted exactly when it is offered. Replacement hours, partial-day blocks and overnight windows previously disagreed.
+  - Correct opening hours across DST changes, including zones that change at midnight. A rule inside the skipped hour no longer opens the whole day.
+  - `INTERVAL` and `DTSTART` are honoured. Biweekly rules used to open every week. **Action:** an `INTERVAL` rule without `DTSTART` or `validFrom` now uses a fixed phase; add one to choose the "on" week.
+  - The larger of `bufferBefore` and `bufferAfter` applies on both sides of a booking. Unequal buffers may offer fewer slots.
+  - Malformed rule times, `INTERVAL` below 1 and sub-daily `FREQ` throw instead of hanging or exhausting memory.
+  - New options: `timezone` for booking limits and recurring series, `mode: "choose_one"` for `filterSlotsByLimits`, `sharedCapacity` for resources. Defaults are unchanged.
+  - Walk-in wait estimates, cancellation tiers, zero- and three-decimal currencies, question validation and the embed snippet (missing `</script>`, HTML injection) are fixed.
+  - `validateReschedule` can return `"invalid_range"`, and treats `rescheduled` bookings as final. `breakBlockToOverride` throws for blocks longer than a day.
+
 ## 0.5.0
 
 ### Minor Changes

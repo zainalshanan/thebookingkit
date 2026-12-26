@@ -1,5 +1,15 @@
 # @thebookingkit/cli
 
+## 0.6.0
+
+### Minor Changes
+
+- - `add` works on Windows, installs the shared files a component needs, and rewrites imports so the result compiles.
+  - `migrate` runs the migrations from your project's `@thebookingkit/db`. It used to print text and exit successfully.
+  - `add` no longer overwrites files it did not install, and failed downloads leave nothing half installed.
+  - `update` and `list` exit with an error when they fail.
+  - The generated config no longer imports a type from a package you don't have.
+
 ## 0.5.0
 
 ### Minor Changes

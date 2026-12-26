@@ -1,5 +1,18 @@
 # @thebookingkit/db
 
+## 0.6.0
+
+### Minor Changes
+
+- - **The SQL migrations now ship in the npm package.** They were missing, so `runCustomMigrations()` failed and the double-booking constraint was never installed. Run them with `npx -p @thebookingkit/db thebookingkit-db-migrate`.
+  - Bundling `createDb` into an app no longer runs the migrations at startup.
+  - Migrations run in one transaction with a lock, and retry instead of deadlocking with live bookings.
+  - Migration 0008 adds integrity checks and missing indexes, and removes old `create_booking()` overloads. Existing rows that break a check are reported, not changed.
+  - Migration 0009 completes `anonymize_customer()`, which left personal data in logs and metadata and could match other customers.
+  - `createDb` honours `sslmode` in the connection string.
+  
+  **Action:** push the schema, run `npx -p @thebookingkit/db thebookingkit-db-migrate` at a quiet time, then repeat past GDPR erasures.
+
 ## 0.5.0
 
 ### Minor Changes

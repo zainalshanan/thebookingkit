@@ -1,7 +1,7 @@
 {
   "name": "@thebookingkit/db",
-  "version": "0.5.0",
-  "description": "Drizzle ORM schema, migrations, and TypeScript types for The Booking Kit's 25 Postgres tables",
+  "version": "0.6.0",
+  "description": "Drizzle ORM schema, migrations, and TypeScript types for The Booking Kit's 26 Postgres tables",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -35,14 +35,23 @@
     "./client": {
       "import": "./dist/client.js",
       "types": "./dist/client.d.ts"
-    }
+    },
+    "./migrate": {
+      "types": "./dist/migrate.d.ts",
+      "default": "./dist/migrate.js"
+    },
+    "./migrations/*.sql": "./dist/migrations/*.sql",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "thebookingkit-db-migrate": "dist/migrate-cli.js"
   },
   "files": [
     "dist",
     "!dist/__tests__"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/copy-migrations.mjs",
     "test": "vitest run",
     "test:integration": "DATABASE_URL=postgresql://thebookingkit:thebookingkit@localhost:5432/thebookingkit vitest run src/__tests__/integration.test.ts",
     "test:integration:fresh": "bash scripts/test-integration.sh",
@@ -51,6 +60,7 @@
     "db:generate": "drizzle-kit generate",
     "db:push": "drizzle-kit push",
     "db:migrate": "drizzle-kit migrate",
+    "db:migrate:custom": "node dist/migrate-cli.js",
     "db:seed": "tsx src/seed.ts",
     "db:studio": "drizzle-kit studio"
   },
