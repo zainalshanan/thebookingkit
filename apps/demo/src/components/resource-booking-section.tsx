@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState } from "react";
 import type { ResourceAssignmentStrategy } from "@thebookingkit/core";
 import {
   fetchResourceSlots,
@@ -10,20 +10,16 @@ import {
   type ResourceAssignmentDemoResult,
   type ResourcePoolSummaryResult,
 } from "@/lib/actions";
+import { OPEN_DAYS, nextDateOn } from "@/lib/demo-utils";
+import { useClientValue, useDemoAction } from "@/lib/use-demo-action";
+import { DemoError } from "./demo-error";
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-function getNextServiceDay(): string {
-  const d = new Date();
-  d.setDate(d.getDate() + 1);
-  // Skip Sundays
-  while (d.getDay() === 0) {
-    d.setDate(d.getDate() + 1);
-  }
-  return d.toISOString().split("T")[0] as string;
-}
+/** The bistro's next open day (closed Sundays). */
+const getDefaultDate = () => nextDateOn(OPEN_DAYS);
 
 function formatLocalTime(localStart: string): string {
   const timePart = localStart.split("T")[1];
@@ -128,7 +124,8 @@ function PoolSummaryCard({ summary, loading }: PoolSummaryCardProps) {
           marginBottom: "0.75rem",
         }}
       >
-        Pool Utilization (Today)
+        Pool Utilization
+        {summary.peakLocalStart && ` at ${formatLocalTime(summary.peakLocalStart)} (busiest)`}
       </div>
 
       <div
@@ -179,10 +176,10 @@ function PoolSummaryCard({ summary, loading }: PoolSummaryCardProps) {
               lineHeight: 1.2,
             }}
           >
-            {summary.totalResources - Math.round((summary.utilizationPercent / 100) * summary.totalResources)}
+            {summary.availableResources}
           </div>
           <div style={{ fontSize: "0.68rem", color: "var(--text-muted)", marginTop: "0.2rem" }}>
-            Available Now
+            Free at Peak
           </div>
         </div>
         <div
@@ -401,73 +398,61 @@ function AssignmentResultCard({
 
 export function ResourceBookingSection() {
   const [partySize, setPartySize] = useState(2);
-  const [demoDate, setDemoDate] = useState(getNextServiceDay);
+  const [pickedDate, setPickedDate] = useState<string | null>(null);
+  const defaultDate = useClientValue(getDefaultDate);
+  const demoDate = pickedDate ?? defaultDate;
   const [strategy, setStrategy] = useState<ResourceAssignmentStrategy>("best_fit");
   const [selectedSlot, setSelectedSlot] = useState<ResourceSlotResult | null>(null);
 
-  const [slots, setSlots] = useState<ResourceSlotResult[]>([]);
-  const [slotsLoading, setSlotsLoading] = useState(true);
+  // Table times are shown in the restaurant's timezone: you have to be there to eat
+  const tz = "America/New_York";
 
-  const [assignment, setAssignment] = useState<ResourceAssignmentDemoResult | null>(null);
-  const [assignmentLoading, setAssignmentLoading] = useState(false);
-
-  const [poolSummary, setPoolSummary] = useState<ResourcePoolSummaryResult | null>(null);
-  const [poolLoading, setPoolLoading] = useState(true);
-
-  const tz = typeof window !== "undefined"
-    ? Intl.DateTimeFormat().resolvedOptions().timeZone
-    : "America/New_York";
-
-  // Load available slots when party size or date changes
-  useEffect(() => {
-    setSlotsLoading(true);
-    setSelectedSlot(null);
-    setAssignment(null);
-
-    fetchResourceSlots(demoDate, partySize, tz).then((r) => {
-      setSlots(r);
-      setSlotsLoading(false);
-    });
-  }, [demoDate, partySize, tz]);
-
-  // Load pool summary when date changes
-  useEffect(() => {
-    setPoolLoading(true);
-    fetchResourcePoolSummary(demoDate, tz).then((r) => {
-      setPoolSummary(r);
-      setPoolLoading(false);
-    });
-  }, [demoDate, tz]);
-
-  // Re-run assignment when strategy or selected slot changes
-  const runAssignment = useCallback(
-    (slot: ResourceSlotResult, strat: ResourceAssignmentStrategy) => {
-      setAssignmentLoading(true);
-      fetchResourceAssignment(demoDate, slot.startTime, slot.endTime, partySize, strat).then((r) => {
-        setAssignment(r);
-        setAssignmentLoading(false);
-      });
-    },
+  const {
+    data: loadedSlots,
+    loading: slotsLoading,
+    failed: slotsFailed,
+    reload: reloadSlots,
+  } = useDemoAction(
+    demoDate ? () => fetchResourceSlots(demoDate, partySize, tz) : null,
     [demoDate, partySize],
   );
+  const slots = loadedSlots ?? [];
 
-  const handleSlotSelect = (slot: ResourceSlotResult) => {
-    setSelectedSlot(slot);
-    runAssignment(slot, strategy);
+  const {
+    data: poolSummary,
+    loading: poolLoading,
+    failed: poolFailed,
+    reload: reloadPool,
+  } = useDemoAction(demoDate ? () => fetchResourcePoolSummary(demoDate, tz) : null, [demoDate]);
+
+  const {
+    data: assignment,
+    loading: assignmentLoading,
+    failed: assignmentFailed,
+    reload: reloadAssignment,
+  } = useDemoAction(
+    selectedSlot
+      ? () =>
+          fetchResourceAssignment(selectedSlot.startTime, selectedSlot.endTime, partySize, strategy)
+      : null,
+    [selectedSlot, partySize, strategy],
+  );
+
+  const changePartySize = (size: number) => {
+    setPartySize(size);
+    setSelectedSlot(null);
   };
 
-  const handleStrategyChange = (strat: ResourceAssignmentStrategy) => {
-    setStrategy(strat);
-    if (selectedSlot) {
-      runAssignment(selectedSlot, strat);
-    }
+  const changeDate = (date: string) => {
+    setPickedDate(date);
+    setSelectedSlot(null);
   };
 
   const strategies: { id: ResourceAssignmentStrategy; label: string; desc: string }[] = [
     { id: "best_fit", label: "Best Fit", desc: "Smallest table that seats the party" },
     { id: "first_available", label: "First Available", desc: "First free table in floor order" },
     { id: "largest_first", label: "Largest First", desc: "Biggest table in the section" },
-    { id: "round_robin", label: "Round Robin", desc: "Table with fewest bookings today" },
+    { id: "round_robin", label: "Round Robin", desc: "Table with the fewest bookings" },
   ];
 
   const partySizes = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -653,7 +638,9 @@ export function ResourceBookingSection() {
                     {partySizes.map((size) => (
                       <button
                         key={size}
-                        onClick={() => setPartySize(size)}
+                        aria-label={`Party of ${size}`}
+                        aria-pressed={partySize === size}
+                        onClick={() => changePartySize(size)}
                         style={{
                           width: "36px",
                           height: "36px",
@@ -697,9 +684,10 @@ export function ResourceBookingSection() {
                   </div>
                   <input
                     type="date"
-                    value={demoDate}
+                    aria-label="Date"
+                    value={demoDate ?? ""}
                     onChange={(e) => {
-                      if (e.target.value) setDemoDate(e.target.value);
+                      if (e.target.value) changeDate(e.target.value);
                     }}
                     style={{
                       padding: "0.5rem 0.75rem",
@@ -744,9 +732,9 @@ export function ResourceBookingSection() {
                     letterSpacing: "0.07em",
                   }}
                 >
-                  Available Times
+                  Available Times (New York)
                 </div>
-                {!slotsLoading && (
+                {!slotsLoading && !slotsFailed && (
                   <span
                     style={{
                       fontSize: "0.75rem",
@@ -759,7 +747,9 @@ export function ResourceBookingSection() {
                 )}
               </div>
 
-              {slotsLoading ? (
+              {slotsFailed ? (
+                <DemoError onRetry={reloadSlots} />
+              ) : slotsLoading ? (
                 <div
                   style={{
                     color: "var(--text-muted)",
@@ -810,7 +800,8 @@ export function ResourceBookingSection() {
                     return (
                       <button
                         key={slot.startTime}
-                        onClick={() => handleSlotSelect(slot)}
+                        aria-pressed={isSelected}
+                        onClick={() => setSelectedSlot(slot)}
                         style={{
                           padding: "0.55rem 0.5rem",
                           border: "1px solid",
@@ -857,7 +848,11 @@ export function ResourceBookingSection() {
             </div>
 
             {/* Pool Summary */}
-            <PoolSummaryCard summary={poolSummary} loading={poolLoading} />
+            {poolFailed ? (
+              <DemoError onRetry={reloadPool} />
+            ) : (
+              <PoolSummaryCard summary={poolSummary} loading={poolLoading} />
+            )}
           </div>
 
           {/* Right Column: Strategy + Assignment + Code */}
@@ -895,7 +890,8 @@ export function ResourceBookingSection() {
                 {strategies.map((s) => (
                   <button
                     key={s.id}
-                    onClick={() => handleStrategyChange(s.id)}
+                    aria-pressed={strategy === s.id}
+                    onClick={() => setStrategy(s.id)}
                     style={{
                       display: "flex",
                       alignItems: "flex-start",
@@ -959,12 +955,16 @@ export function ResourceBookingSection() {
             </div>
 
             {/* Assignment Result */}
-            <AssignmentResultCard
-              result={assignment}
-              loading={assignmentLoading}
-              partySize={partySize}
-              selectedSlot={selectedSlot}
-            />
+            {selectedSlot && assignmentFailed ? (
+              <DemoError onRetry={reloadAssignment} />
+            ) : (
+              <AssignmentResultCard
+                result={assignment}
+                loading={assignmentLoading}
+                partySize={partySize}
+                selectedSlot={selectedSlot}
+              />
+            )}
 
             {/* Code Snippet */}
             <div
@@ -977,6 +977,8 @@ export function ResourceBookingSection() {
                 lineHeight: 1.75,
                 border: "1px solid rgba(255,255,255,0.06)",
                 overflowX: "auto",
+                color: "#e2e8f0",
+                whiteSpace: "pre-wrap",
               }}
             >
               <div style={{ color: "#6272a4" }}>{"// 1. Find tables with capacity"}</div>

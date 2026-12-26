@@ -31,16 +31,21 @@ export default defineConfig({
   ],
 
   webServer: {
-    command: process.env.E2E_WITH_DB
-      ? "DATABASE_URL=postgresql://thebookingkit:thebookingkit@localhost:5432/thebookingkit npm run dev"
-      : "npm run dev",
+    command: "npm run dev",
     port: 3333,
     cwd: path.resolve(__dirname, ".."),
     reuseExistingServer: !process.env.CI,
     timeout: 60_000,
     // Render the server in the same timezone the browser is pinned to (see use.timezoneId)
     // so SSR and client produce identical timezone-dependent markup — avoids hydration mismatch.
-    env: { TZ: "America/New_York" },
+    env: {
+      TZ: "America/New_York",
+      ...(process.env.E2E_WITH_DB && {
+        DATABASE_URL: "postgresql://thebookingkit:thebookingkit@localhost:5432/thebookingkit",
+        // Throwaway data, so the admin view may be open (see src/lib/admin-access.ts)
+        DEMO_PUBLIC_ADMIN: "1",
+      }),
+    },
   },
 
   globalSetup: process.env.E2E_WITH_DB ? "./global-setup.ts" : undefined,

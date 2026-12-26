@@ -1,11 +1,16 @@
 "use client";
 
 import { useState } from "react";
+import { useClientValue } from "@/lib/use-demo-action";
 
 /** Lightweight calendar preview — no react-day-picker dependency */
 export function BookingCalendarPreview() {
-  const today = new Date();
+  const todayKey = useClientValue(() => new Date().toDateString());
   const [selectedDay, setSelectedDay] = useState<number | null>(null);
+
+  // Not part of the prerendered HTML, which would show the month of the last build
+  if (!todayKey) return <div style={{ minHeight: 280 }} aria-busy="true" />;
+  const today = new Date(todayKey);
 
   const year = today.getFullYear();
   const month = today.getMonth();
@@ -55,6 +60,7 @@ export function BookingCalendarPreview() {
               key={day}
               onClick={() => avail && setSelectedDay(day)}
               disabled={!avail}
+              aria-pressed={sel}
               style={{
                 width: 32,
                 height: 32,

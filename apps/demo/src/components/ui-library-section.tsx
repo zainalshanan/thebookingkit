@@ -1,77 +1,13 @@
 "use client";
 
-import { useState } from "react";
 import { BookingCalendarPreview } from "./registry-previews/booking-calendar-preview";
 import { TimeSlotPreview } from "./registry-previews/time-slot-preview";
 import { StatusBadgePreview } from "./registry-previews/status-badge-preview";
 import { SeatsPickerPreview } from "./registry-previews/seats-picker-preview";
 import { QueueDisplayPreview } from "./registry-previews/queue-display-preview";
+import { REGISTRY_CATEGORIES, REGISTRY_COMPONENT_COUNT } from "@/lib/registry-components";
 import { AvailabilityEditorPreview } from "./registry-previews/availability-editor-preview";
-
-interface ComponentEntry {
-  name: string;
-  description: string;
-}
-
-interface Category {
-  label: string;
-  components: ComponentEntry[];
-}
-
-const CATEGORIES: Category[] = [
-  {
-    label: "Booking Flow",
-    components: [
-      { name: "booking-calendar", description: "Date picker with availability state and timezone display" },
-      { name: "slot-picker", description: "Time slot grid with morning/afternoon/evening grouping" },
-      { name: "booking-form", description: "Multi-step form with validation and custom questions" },
-      { name: "booking-confirm", description: "Confirmation summary with all booking details" },
-      { name: "booking-success", description: "Success screen with booking ID and calendar add" },
-    ],
-  },
-  {
-    label: "Service Selection",
-    components: [
-      { name: "service-card", description: "Individual service card with price, duration, and description" },
-      { name: "service-grid", description: "Responsive grid layout for service listings" },
-      { name: "service-badge", description: "Small badge for seat count, custom questions, or status" },
-    ],
-  },
-  {
-    label: "Team & Providers",
-    components: [
-      { name: "provider-card", description: "Provider profile card with avatar and availability indicator" },
-      { name: "provider-selector", description: "Dropdown or grid for multi-provider selection" },
-      { name: "team-availability-grid", description: "Side-by-side availability view for all team members" },
-    ],
-  },
-  {
-    label: "Admin & Dashboard",
-    components: [
-      { name: "bookings-table", description: "Full admin table with status filters and action buttons" },
-      { name: "booking-stats", description: "Stat cards for total, upcoming, pending, and resolved counts" },
-      { name: "schedule-editor", description: "Drag-to-set weekly schedule with RRULE output" },
-      { name: "override-calendar", description: "Calendar for adding availability overrides and blocked dates" },
-    ],
-  },
-  {
-    label: "Queue & Walk-In",
-    components: [
-      { name: "walk-in-queue", description: "Live queue display with position numbers and wait estimates" },
-      { name: "check-in-kiosk", description: "Full-screen kiosk check-in flow for tablets" },
-      { name: "wait-time-badge", description: "Compact badge showing estimated wait time" },
-    ],
-  },
-  {
-    label: "Utilities",
-    components: [
-      { name: "timezone-selector", description: "Searchable timezone dropdown with offset display" },
-      { name: "status-badge", description: "Color-coded status badge for all booking states" },
-      { name: "copy-snippet", description: "Syntax-highlighted code block with copy-to-clipboard button" },
-      { name: "embed-generator", description: "UI for generating embed snippets with live preview" },
-    ],
-  },
-];
+import { useCopy } from "@/lib/use-copy";
 
 const LIVE_PREVIEWS = [
   {
@@ -91,41 +27,39 @@ const LIVE_PREVIEWS = [
   {
     name: "booking-status-badge",
     label: "BookingStatusBadge",
-    category: "Utilities",
+    category: "Booking Flow",
     description: "All 7 booking states rendered as color-coded badges",
     component: StatusBadgePreview,
   },
   {
     name: "seats-picker",
     label: "SeatsPicker",
-    category: "Events",
+    category: "Booking Flow",
     description: "Seat capacity visualization with reservation button",
     component: SeatsPickerPreview,
   },
   {
     name: "queue-display",
     label: "QueueDisplay",
-    category: "Queue & Walk-In",
+    category: "Walk-In & Queue",
     description: "Public-facing auto-refreshing queue with wait estimates",
     component: QueueDisplayPreview,
   },
   {
     name: "availability-editor",
     label: "AvailabilityEditor",
-    category: "Admin",
+    category: "Admin & Dashboard",
     description: "Weekly schedule editor with day toggles and time ranges",
     component: AvailabilityEditorPreview,
   },
 ];
 
 function CopyBtn({ name }: { name: string }) {
-  const [copied, setCopied] = useState(false);
-  const command = `npx thebookingkit add ${name}`;
+  const [copied, copy] = useCopy();
+  const command = `npx @thebookingkit/cli add ${name}`;
 
   const handleCopy = () => {
-    navigator.clipboard.writeText(command).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    void copy(command);
   };
 
   return (
@@ -149,13 +83,11 @@ function CopyBtn({ name }: { name: string }) {
 }
 
 function ComponentCopyBtn({ name }: { name: string }) {
-  const [copied, setCopied] = useState(false);
-  const command = `npx thebookingkit add ${name}`;
+  const [copied, copy] = useCopy();
+  const command = `npx @thebookingkit/cli add ${name}`;
 
   const handleCopy = () => {
-    navigator.clipboard.writeText(command).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    void copy(command);
   };
 
   return (
@@ -174,7 +106,7 @@ export function UILibrarySection() {
       <div className="section-inner">
         <div className="section-header">
           <span className="section-eyebrow">UI Component Library</span>
-          <h2 className="section-title-lg">31 Copy-Paste Components</h2>
+          <h2 className="section-title-lg">{REGISTRY_COMPONENT_COUNT} Copy-Paste Components</h2>
           <p className="section-desc">
             React components built on shadcn/ui conventions. Add them to your project with the CLI.
             You own the source — customize freely.
@@ -200,11 +132,11 @@ export function UILibrarySection() {
             </div>
             <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
               Components are copied directly into your project — not imported from npm.
-              They use shadcn/ui primitives and are fully TypeScript-typed.
+              They follow shadcn/ui conventions and are fully TypeScript-typed.
             </div>
           </div>
           <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.85rem", background: "var(--brand)", color: "rgba(255,255,255,0.8)", padding: "0.55rem 1rem", borderRadius: "var(--radius-sm)", whiteSpace: "nowrap", flexShrink: 0 }}>
-            npx thebookingkit add &lt;name&gt;
+            npx @thebookingkit/cli add &lt;name&gt;
           </div>
         </div>
 
@@ -249,8 +181,8 @@ export function UILibrarySection() {
                     </span>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", background: "var(--surface-dark, rgba(0,0,0,0.2))", borderRadius: 6, padding: "0.3rem 0.55rem", minWidth: 0 }}>
-                    <code style={{ fontFamily: "var(--font-mono)", fontSize: "0.68rem", color: "var(--text-muted)", flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      npx thebookingkit add {preview.name}
+                    <code style={{ fontFamily: "var(--font-mono)", fontSize: "0.68rem", color: "var(--text-muted)", flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
+                      npx @thebookingkit/cli add {preview.name}
                     </code>
                     <CopyBtn name={preview.name} />
                   </div>
@@ -278,7 +210,7 @@ export function UILibrarySection() {
           Full Component Catalog
         </h3>
         <div className="components-grid">
-          {CATEGORIES.map((cat) => (
+          {REGISTRY_CATEGORIES.map((cat) => (
             <div key={cat.label} className="component-category">
               <div className="component-category-label">{cat.label}</div>
               <div className="component-list">

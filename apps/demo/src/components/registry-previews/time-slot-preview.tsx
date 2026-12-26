@@ -38,6 +38,7 @@ export function TimeSlotPreview() {
               {slots.map((slot) => (
                 <button
                   key={slot.time}
+                  aria-pressed={selected === slot.time}
                   onClick={() => setSelected(slot.time)}
                   style={{
                     padding: "0.4rem 0.7rem",

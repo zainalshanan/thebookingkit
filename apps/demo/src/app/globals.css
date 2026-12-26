@@ -1174,6 +1174,7 @@ body {
    Confirmation
    --------------------------------------------------------------------------- */
 .confirm-card {
+  overflow-wrap: anywhere;
   background: var(--surface-alt);
   border-radius: var(--radius);
   padding: 1.25rem;
@@ -1207,6 +1208,7 @@ body {
 
 /* Success */
 .success-section {
+  overflow-wrap: anywhere;
   text-align: center;
   padding: 2.5rem 1.5rem;
 }
@@ -1301,6 +1303,16 @@ body {
   background: #fef2f2;
   color: #991b1b;
   border: 1px solid #fecaca;
+}
+
+.alert-retry {
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1478,6 +1490,8 @@ body {
 }
 
 .customer-cell {
+  overflow-wrap: anywhere;
+  max-width: 16rem;
   display: flex;
   flex-direction: column;
 }
@@ -1598,6 +1612,7 @@ body {
 }
 
 .response-card {
+  overflow-wrap: anywhere;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -2575,6 +2590,7 @@ body {
   color: #e2e8f0;
   border: 1px solid rgba(255, 255, 255, 0.06);
   overflow-x: auto;
+  white-space: pre-wrap;
 }
 
 .team-loading {
@@ -2667,6 +2683,8 @@ body {
 }
 
 .package-card {
+  display: flex;
+  flex-direction: column;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -2756,6 +2774,7 @@ body {
 }
 
 .package-snippet {
+  flex: 1;
   background: var(--code-bg);
   padding: 0.85rem 1.25rem;
   font-family: var(--font-mono);
@@ -2846,9 +2865,7 @@ body {
   color: var(--text-muted);
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .component-copy-btn {
@@ -3241,7 +3258,6 @@ body {
 
   .response-header {
     flex-wrap: wrap;
-    word-break: break-all;
   }
 
   .response-header code {
@@ -3377,6 +3393,7 @@ body {
 }
 
 .booking-card-mobile {
+  overflow-wrap: anywhere;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -3512,7 +3529,7 @@ body {
   }
 
   .adapter-table td:nth-child(3)::before {
-    content: "Default: ";
+    content: "Designed around: ";
     font-size: 0.7rem;
     text-transform: uppercase;
     letter-spacing: 0.04em;
@@ -3545,7 +3562,7 @@ body {
   /* Comparison code: allow wrapping on mobile */
   .comparison-code code {
     white-space: normal;
-    word-break: break-all;
+    overflow-wrap: anywhere;
     font-size: 0.65rem;
   }
 

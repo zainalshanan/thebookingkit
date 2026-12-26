@@ -1,22 +1,19 @@
 "use client";
 
-import { useState } from "react";
 import { KIT_VERSION } from "@/lib/kit-version";
+import { REGISTRY_COMPONENT_COUNT } from "@/lib/registry-components";
+import { useCopy } from "@/lib/use-copy";
 
 export function HeroSection() {
-  const [copiedInit, setCopiedInit] = useState(false);
-  const [copiedCore, setCopiedCore] = useState(false);
+  const [copiedInit, copyInit] = useCopy();
+  const [copiedCore, copyCore] = useCopy();
 
   const handleCopyInit = () => {
-    navigator.clipboard.writeText("npx thebookingkit init").catch(() => {});
-    setCopiedInit(true);
-    setTimeout(() => setCopiedInit(false), 2000);
+    void copyInit("npx @thebookingkit/cli init");
   };
 
   const handleCopyCore = () => {
-    navigator.clipboard.writeText("npm install @thebookingkit/core").catch(() => {});
-    setCopiedCore(true);
-    setTimeout(() => setCopiedCore(false), 2000);
+    void copyCore("npm install @thebookingkit/core");
   };
 
   return (
@@ -53,7 +50,7 @@ export function HeroSection() {
 
           <div className="hero-npm">
             <span className="hero-npm-label">Quick Start</span>
-            <code>npx thebookingkit init</code>
+            <code>npx @thebookingkit/cli init</code>
             <button className="hero-npm-copy" onClick={handleCopyInit} aria-label="Copy init command">
               {copiedInit ? "Copied" : "Copy"}
             </button>
@@ -117,11 +114,11 @@ export function HeroSection() {
               <span className="code-dot code-dot-red" />
               <span className="code-dot code-dot-yellow" />
               <span className="code-dot code-dot-green" />
-              <span className="code-window-filename">app/api/bookings/route.ts</span>
+              <span className="code-window-filename">app/api/slots/route.ts</span>
             </div>
             <div className="code-window-body">
               <pre>
-                <span className="code-comment">{"// Server action — zero config required\n"}</span>
+                <span className="code-comment">{"// Which slots can a customer book?\n"}</span>
                 <span className="code-kw">{"import"}</span>
                 {" { "}
                 <span className="code-obj">{"getAvailableSlots"}</span>
@@ -170,26 +167,27 @@ export function HeroSection() {
                 {")\n\n"}
                 <span className="code-comment">{"// slots → Slot[] with localStart,\n"}</span>
                 <span className="code-comment">{"//   startTime, endTime — ready to render\n"}</span>
+                <span className="code-kw">{"return"}</span>
+                {" Response."}
+                <span className="code-fn">{"json"}</span>
+                {"("}
                 <span className="code-obj">{"slots"}</span>
-                {"."}
-                <span className="code-fn">{"length"}</span>
-                {" "}
-                <span className="code-comment">{"// → 22 available\n"}</span>
+                {")\n"}
               </pre>
             </div>
           </div>
 
           <div className="hero-stats">
             <div className="hero-stat">
-              <div className="hero-stat-value" style={{ fontSize: "1.1rem" }}>E2E Verified</div>
-              <div className="hero-stat-label">Docker + Postgres</div>
+              <div className="hero-stat-value" style={{ fontSize: "1.1rem" }}>Postgres 15</div>
+              <div className="hero-stat-label">Integration-Tested in CI</div>
             </div>
             <div className="hero-stat">
               <div className="hero-stat-value">5</div>
               <div className="hero-stat-label">Packages</div>
             </div>
             <div className="hero-stat">
-              <div className="hero-stat-value">31</div>
+              <div className="hero-stat-value">{REGISTRY_COMPONENT_COUNT}</div>
               <div className="hero-stat-label">Registry Components</div>
             </div>
           </div>

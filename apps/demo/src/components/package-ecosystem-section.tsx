@@ -36,22 +36,25 @@ const slots = getAvailableSlots(
       env: "node",
       envLabel: "Node / Edge",
       description:
-        "Backend infrastructure: auth adapters, webhook signing, API key management, email templates, background job adapters, booking tokens, and multi-tenancy utilities.",
+        "Backend infrastructure: adapter interfaces for auth, email, jobs and payments, webhook signing, API key management, email templates, booking tokens, and multi-tenancy utilities.",
       exports: [
         "AuthAdapter",
         "EmailAdapter",
         "JobAdapter",
         "CalendarAdapter",
-        "signWebhook",
-        "verifyWebhook",
-        "createApiKey",
+        "signWebhookPayload",
+        "verifyWebhookSignature",
+        "generateApiKey",
         "withSerializableRetry",
       ],
       snippet: `import { withSerializableRetry } from "@thebookingkit/server";
 
-// Automatically retries on SQLSTATE 40001
-const booking = await withSerializableRetry(
-  () => db.transaction(createBooking)
+// Retries on SQLSTATE 40001, and turns an
+// overlap into a BookingConflictError
+const booking = await withSerializableRetry(() =>
+  db.transaction(createBooking, {
+    isolationLevel: "serializable",
+  })
 );`,
     },
     {
@@ -67,11 +70,13 @@ const booking = await withSerializableRetry(
         "eventTypes",
         "availabilityRules",
         "bookingEvents",
-        "schema",
-        "migrate",
+        "createDb",
+        "runCustomMigrations",
       ],
-      snippet: `import { db } from "@thebookingkit/db";
-import { bookings } from "@thebookingkit/db/schema";
+      snippet: `import { createDb, bookings } from "@thebookingkit/db";
+import { eq } from "drizzle-orm";
+
+const db = createDb(process.env.DATABASE_URL!);
 
 // Drizzle ORM — type-safe queries
 const upcoming = await db
@@ -93,7 +98,8 @@ const upcoming = await db
         "D1BookingLock",
         "weeklyScheduleToRules",
       ],
-      snippet: `import { insertBookingIfFree } from "@thebookingkit/d1";
+      snippet: `import { BookingConflictError } from "@thebookingkit/core";
+import { insertBookingIfFree } from "@thebookingkit/d1";
 
 // Overlap check + INSERT in one atomic statement,
 // so concurrent requests cannot double-book
@@ -106,21 +112,21 @@ if (!inserted) throw new BookingConflictError();`,
       env: "cli",
       envLabel: "CLI Tool",
       description:
-        "Scaffolding CLI for adding components, running database migrations, and initializing new projects. Uses the registry.json component manifest.",
+        "Scaffolding CLI for adding components, running database migrations, and setting up a project.",
       exports: [
-        "npx thebookingkit init",
-        "npx thebookingkit add",
-        "npx thebookingkit migrate",
-        "npx thebookingkit list",
+        "npx @thebookingkit/cli init",
+        "npx @thebookingkit/cli add",
+        "npx @thebookingkit/cli migrate",
+        "npx @thebookingkit/cli list",
       ],
-      snippet: `# Scaffold a new project
-npx thebookingkit init my-booking-app
+      snippet: `# Set up The Booking Kit in your project
+npx @thebookingkit/cli init
 
 # Add a UI component from the registry
-npx thebookingkit add booking-calendar
+npx @thebookingkit/cli add booking-calendar
 
 # Run database migrations
-npx thebookingkit migrate`,
+npx @thebookingkit/cli migrate`,
     },
   ];
 

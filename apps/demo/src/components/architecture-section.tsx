@@ -13,6 +13,12 @@ export function ArchitectureSection() {
       alts: ["SendGrid", "AWS SES", "Postmark", "Nodemailer"],
     },
     {
+      name: "PaymentAdapter",
+      purpose: "Deposits, holds & refunds",
+      default: "Stripe (included)",
+      alts: ["Any provider with payment intents"],
+    },
+    {
       name: "JobAdapter",
       purpose: "Background jobs & queues",
       default: "Inngest 3.x",
@@ -63,7 +69,7 @@ export function ArchitectureSection() {
           }}
         >
           <strong style={{ color: "var(--accent)" }}>The NextAuth Pattern:</strong>{" "}
-          NextAuth gives you <code style={{ fontFamily: "var(--font-mono)", fontSize: "0.85em" }}>getServerSession()</code>.
+          NextAuth gives you <code style={{ fontFamily: "var(--font-mono)", fontSize: "0.85em" }}>auth()</code>.
           thebookingkit gives you <code style={{ fontFamily: "var(--font-mono)", fontSize: "0.85em" }}>getAvailableSlots()</code>.
           Same idea &mdash; a composable primitive you drop into your app. You already solved auth; now solve bookings the same way.
         </div>
@@ -107,10 +113,10 @@ export function ArchitectureSection() {
                 "EmailAdapter",
                 "JobAdapter",
                 "CalendarAdapter",
-                "signWebhook",
+                "signWebhookPayload",
                 "withSerializableRetry",
-                "createApiKey",
-                "bookingTokens",
+                "generateApiKey",
+                "generateBookingToken",
               ].map((item) => (
                 <span key={item} className="arch-item-tag">{item}</span>
               ))}
@@ -146,13 +152,17 @@ export function ArchitectureSection() {
           <h3 style={{ fontSize: "1.1rem", fontWeight: 700, marginBottom: "1rem", color: "var(--brand)" }}>
             Adapter Swap Table
           </h3>
+          <p style={{ fontSize: "0.85rem", color: "var(--text-muted)", marginBottom: "1rem" }}>
+            Each adapter is a small TypeScript interface that you implement for your provider.
+            The Stripe payment adapter ships ready to use.
+          </p>
           <div style={{ background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "var(--radius)", overflow: "auto" }}>
             <table className="adapter-table">
               <thead>
                 <tr>
                   <th>Adapter</th>
                   <th>Purpose</th>
-                  <th>Default</th>
+                  <th>Designed Around</th>
                   <th>Alternatives</th>
                 </tr>
               </thead>

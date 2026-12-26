@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import {
   addDays,
   startOfDay,
@@ -16,7 +16,17 @@ import {
 } from "date-fns";
 import type { Slot } from "@thebookingkit/core";
 import { fetchSlots, createBooking, type BookingResult } from "@/lib/actions";
-import { SERVICES, BARBER_SHOP, type Service } from "@/lib/constants";
+import {
+  SERVICES,
+  BARBER_SHOP,
+  BOOKING_HORIZON_DAYS,
+  BUFFER_MINUTES,
+  FIELD_LIMITS,
+  OPENING_HOURS,
+  type Service,
+} from "@/lib/constants";
+import { useDemoAction } from "@/lib/use-demo-action";
+import { DemoError } from "./demo-error";
 
 type Step = "service" | "datetime" | "details" | "confirm" | "success";
 
@@ -33,8 +43,6 @@ export function CustomerBooking({ onApiCall }: { onApiCall?: (call: string) => v
   const [selectedService, setSelectedService] = useState<Service | null>(null);
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
   const [selectedSlot, setSelectedSlot] = useState<Slot | null>(null);
-  const [slots, setSlots] = useState<Slot[]>([]);
-  const [loadingSlots, setLoadingSlots] = useState(false);
   const [formData, setFormData] = useState<FormData>({
     name: "",
     email: "",
@@ -48,42 +56,43 @@ export function CustomerBooking({ onApiCall }: { onApiCall?: (call: string) => v
 
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-  useEffect(() => {
-    if (!selectedDate || !selectedService) return;
-    let cancelled = false;
-    setLoadingSlots(true);
-    setSelectedSlot(null);
+  const date = selectedDate ? format(selectedDate, "yyyy-MM-dd") : null;
+  const choosingTime = step === "datetime";
 
-    const dayStart = startOfDay(selectedDate);
-    const dayEnd = new Date(dayStart);
-    dayEnd.setHours(23, 59, 59, 999);
-
-    onApiCall?.(
-      `getAvailableSlots(rules, overrides, bookings, { start, end }, "${timezone}", { duration: ${selectedService.duration}, bufferBefore: 5, bufferAfter: 5 })`,
-    );
-    fetchSlots(selectedService.slug, dayStart.toISOString(), dayEnd.toISOString(), timezone).then(
-      (result) => {
-        if (!cancelled) {
-          setSlots(result);
-          setLoadingSlots(false);
+  // Leaving and re-entering this step reloads the list, so a slot that was
+  // taken in the meantime (or by this customer) doesn't stay on offer.
+  const {
+    data: loaded,
+    loading: loadingSlots,
+    failed: slotsFailed,
+    reload: reloadSlots,
+  } = useDemoAction(
+    choosingTime && selectedService && date
+      ? async () => {
+          onApiCall?.(
+            `getAvailableSlots(rules, overrides, bookings, { start, end }, "${timezone}", { duration: ${selectedService.duration}, bufferBefore: ${BUFFER_MINUTES}, bufferAfter: ${BUFFER_MINUTES} })`,
+          );
+          return { date, slots: await fetchSlots(selectedService.slug, date, timezone) };
         }
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedDate, selectedService, timezone]);
+      : null,
+    [choosingTime, selectedService, date, timezone],
+  );
+  const slots = loaded && loaded.date === date && !loadingSlots ? loaded.slots : null;
 
   const handleServiceSelect = (service: Service) => {
     setSelectedService(service);
     setSelectedDate(null);
     setSelectedSlot(null);
-    setSlots([]);
+    setBookingResult(null);
+    // Each service asks its own questions
+    setFormData((prev) => ({ ...prev, responses: {} }));
+    setFormErrors({});
     setStep("datetime");
   };
 
   const handleSlotSelect = (slot: Slot) => {
     setSelectedSlot(slot);
+    setBookingResult(null);
     setStep("details");
   };
 
@@ -91,8 +100,8 @@ export function CustomerBooking({ onApiCall }: { onApiCall?: (call: string) => v
     const errors: Record<string, string> = {};
     if (!formData.name.trim()) errors.name = "Name is required";
     if (!formData.email.trim()) errors.email = "Email is required";
-    else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(formData.email)) errors.email = "Invalid email";
-    if (formData.phone && !/^[+]?[\d\s()-]{7,20}$/.test(formData.phone))
+    else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(formData.email.trim())) errors.email = "Invalid email";
+    if (formData.phone.trim() && !/^[+]?[\d\s()-]{7,20}$/.test(formData.phone.trim()))
       errors.phone = "Invalid phone number";
 
     // Validate required custom questions
@@ -114,20 +123,28 @@ export function CustomerBooking({ onApiCall }: { onApiCall?: (call: string) => v
   const handleConfirm = async () => {
     if (!selectedService || !selectedSlot) return;
     setSubmitting(true);
-    onApiCall?.(`isSlotAvailable(rules, overrides, bookings, startTime, endTime, 5, 5) → createBooking(...)`);
-    const result = await createBooking(
-      selectedService.slug,
-      selectedSlot.startTime,
-      selectedSlot.endTime,
-      formData.name,
-      formData.email,
-      formData.phone || undefined,
-      formData.notes || undefined,
-      Object.keys(formData.responses).length > 0 ? formData.responses : undefined,
-    );
-    setBookingResult(result);
-    setSubmitting(false);
-    if (result.success) setStep("success");
+    setBookingResult(null);
+    onApiCall?.(`isSlotAvailable(rules, overrides, bookings, startTime, endTime, ${BUFFER_MINUTES}, ${BUFFER_MINUTES}) → createBooking(...)`);
+    try {
+      const result = await createBooking({
+        serviceSlug: selectedService.slug,
+        startTime: selectedSlot.startTime,
+        customerName: formData.name,
+        customerEmail: formData.email,
+        customerPhone: formData.phone,
+        notes: formData.notes,
+        responses: formData.responses,
+      });
+      setBookingResult(result);
+      if (result.success) setStep("success");
+    } catch {
+      setBookingResult({
+        success: false,
+        error: "We couldn't reach the server. Check your connection and try again.",
+      });
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleStartOver = () => {
@@ -135,7 +152,6 @@ export function CustomerBooking({ onApiCall }: { onApiCall?: (call: string) => v
     setSelectedService(null);
     setSelectedDate(null);
     setSelectedSlot(null);
-    setSlots([]);
     setFormData({ name: "", email: "", phone: "", notes: "", responses: {} });
     setFormErrors({});
     setBookingResult(null);
@@ -179,7 +195,11 @@ export function CustomerBooking({ onApiCall }: { onApiCall?: (call: string) => v
                 onClick={() => handleServiceSelect(service)}
                 role="button"
                 tabIndex={0}
-                onKeyDown={(e) => e.key === "Enter" && handleServiceSelect(service)}
+                onKeyDown={(e) => {
+                  if (e.key !== "Enter" && e.key !== " ") return;
+                  e.preventDefault();
+                  handleServiceSelect(service);
+                }}
               >
                 <div className="service-icon">{icons[service.icon] ?? "\u2702\uFE0F"}</div>
                 <h3>{service.title}</h3>
@@ -214,13 +234,14 @@ export function CustomerBooking({ onApiCall }: { onApiCall?: (call: string) => v
               <p className="tz-label">Timezone: {timezone}</p>
             </div>
 
-            <div className="slots-side">
+            <div className="slots-side" aria-live="polite">
               {!selectedDate && <p className="no-slots">Select a date to see available times</p>}
-              {selectedDate && loadingSlots && <p className="loading-slots">Loading...</p>}
-              {selectedDate && !loadingSlots && slots.length === 0 && (
+              {selectedDate && slotsFailed && <DemoError onRetry={reloadSlots} />}
+              {selectedDate && !slotsFailed && !slots && <p className="loading-slots">Loading...</p>}
+              {slots?.length === 0 && (
                 <p className="no-slots">No times available on this date</p>
               )}
-              {selectedDate && !loadingSlots && slots.length > 0 && (
+              {slots && slots.length > 0 && (
                 <SlotList slots={slots} selectedSlot={selectedSlot} onSelect={handleSlotSelect} />
               )}
             </div>
@@ -244,45 +265,62 @@ export function CustomerBooking({ onApiCall }: { onApiCall?: (call: string) => v
           <form className="booking-form" onSubmit={handleDetailsSubmit}>
             <div className="form-row">
               <div className="form-field">
-                <label>
+                <label htmlFor="booking-name">
                   Name <span className="req">*</span>
                 </label>
                 <input
                   type="text"
+                  id="booking-name"
+                  autoComplete="name"
+                  maxLength={FIELD_LIMITS.name}
+                  aria-invalid={!!formErrors.name}
+                  aria-describedby={formErrors.name ? "booking-name-error" : undefined}
                   value={formData.name}
                   onChange={(e) => setFormData({ ...formData, name: e.target.value })}
                   placeholder="Your full name"
                 />
-                {formErrors.name && <span className="form-error">{formErrors.name}</span>}
+                {formErrors.name && <span className="form-error" id="booking-name-error" role="alert">{formErrors.name}</span>}
               </div>
               <div className="form-field">
-                <label>
+                <label htmlFor="booking-email">
                   Email <span className="req">*</span>
                 </label>
                 <input
                   type="email"
+                  id="booking-email"
+                  autoComplete="email"
+                  maxLength={FIELD_LIMITS.email}
+                  aria-invalid={!!formErrors.email}
+                  aria-describedby={formErrors.email ? "booking-email-error" : undefined}
                   value={formData.email}
                   onChange={(e) => setFormData({ ...formData, email: e.target.value })}
                   placeholder="you@example.com"
                 />
-                {formErrors.email && <span className="form-error">{formErrors.email}</span>}
+                {formErrors.email && <span className="form-error" id="booking-email-error" role="alert">{formErrors.email}</span>}
               </div>
             </div>
             <div className="form-row">
               <div className="form-field">
-                <label>Phone</label>
+                <label htmlFor="booking-phone">Phone</label>
                 <input
                   type="tel"
+                  id="booking-phone"
+                  autoComplete="tel"
+                  maxLength={FIELD_LIMITS.phone}
+                  aria-invalid={!!formErrors.phone}
+                  aria-describedby={formErrors.phone ? "booking-phone-error" : undefined}
                   value={formData.phone}
                   onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
                   placeholder="(555) 123-4567"
                 />
-                {formErrors.phone && <span className="form-error">{formErrors.phone}</span>}
+                {formErrors.phone && <span className="form-error" id="booking-phone-error" role="alert">{formErrors.phone}</span>}
               </div>
               <div className="form-field">
-                <label>Notes</label>
+                <label htmlFor="booking-notes">Notes</label>
                 <input
                   type="text"
+                  id="booking-notes"
+                  maxLength={FIELD_LIMITS.notes}
                   value={formData.notes}
                   onChange={(e) => setFormData({ ...formData, notes: e.target.value })}
                   placeholder="Any special requests?"
@@ -296,11 +334,14 @@ export function CustomerBooking({ onApiCall }: { onApiCall?: (call: string) => v
                 <h3>Additional Information</h3>
                 {selectedService.questions.map((q) => (
                   <div className="form-field" key={q.key}>
-                    <label>
+                    <label htmlFor={`booking-q-${q.key}`}>
                       {q.label} {q.isRequired && <span className="req">*</span>}
                     </label>
                     {q.type === "single_select" ? (
                       <select
+                        id={`booking-q-${q.key}`}
+                        aria-invalid={!!formErrors[`q_${q.key}`]}
+                        aria-describedby={formErrors[`q_${q.key}`] ? `booking-q-${q.key}-error` : undefined}
                         value={formData.responses[q.key] ?? ""}
                         onChange={(e) =>
                           setFormData({
@@ -318,6 +359,9 @@ export function CustomerBooking({ onApiCall }: { onApiCall?: (call: string) => v
                       </select>
                     ) : q.type === "long_text" ? (
                       <textarea
+                        id={`booking-q-${q.key}`}
+                        aria-invalid={!!formErrors[`q_${q.key}`]}
+                        aria-describedby={formErrors[`q_${q.key}`] ? `booking-q-${q.key}-error` : undefined}
                         value={formData.responses[q.key] ?? ""}
                         onChange={(e) =>
                           setFormData({
@@ -325,11 +369,15 @@ export function CustomerBooking({ onApiCall }: { onApiCall?: (call: string) => v
                             responses: { ...formData.responses, [q.key]: e.target.value },
                           })
                         }
+                        maxLength={FIELD_LIMITS.answer}
                         rows={3}
                         placeholder={`Enter ${q.label.toLowerCase()}`}
                       />
                     ) : (
                       <input
+                        id={`booking-q-${q.key}`}
+                        aria-invalid={!!formErrors[`q_${q.key}`]}
+                        aria-describedby={formErrors[`q_${q.key}`] ? `booking-q-${q.key}-error` : undefined}
                         type={q.type === "number" ? "number" : "text"}
                         value={formData.responses[q.key] ?? ""}
                         onChange={(e) =>
@@ -342,7 +390,9 @@ export function CustomerBooking({ onApiCall }: { onApiCall?: (call: string) => v
                       />
                     )}
                     {formErrors[`q_${q.key}`] && (
-                      <span className="form-error">{formErrors[`q_${q.key}`]}</span>
+                      <span className="form-error" id={`booking-q-${q.key}-error`} role="alert">
+                        {formErrors[`q_${q.key}`]}
+                      </span>
                     )}
                   </div>
                 ))}
@@ -406,20 +456,32 @@ export function CustomerBooking({ onApiCall }: { onApiCall?: (call: string) => v
                   <span className="confirm-value">{formData.phone}</span>
                 </div>
               )}
-              {Object.entries(formData.responses).map(([key, value]) => {
-                const q = selectedService.questions?.find((q) => q.key === key);
-                return (
-                  <div className="confirm-item" key={key}>
-                    <span className="confirm-label">{q?.label ?? key}</span>
-                    <span className="confirm-value">{value}</span>
+              {selectedService.questions
+                ?.filter((q) => formData.responses[q.key]?.trim())
+                .map((q) => (
+                  <div className="confirm-item" key={q.key}>
+                    <span className="confirm-label">{q.label}</span>
+                    <span className="confirm-value">{formData.responses[q.key]}</span>
                   </div>
-                );
-              })}
+                ))}
+              {formData.notes.trim() && (
+                <div className="confirm-item">
+                  <span className="confirm-label">Notes</span>
+                  <span className="confirm-value">{formData.notes}</span>
+                </div>
+              )}
             </div>
           </div>
 
           {bookingResult && !bookingResult.success && (
-            <div className="alert alert-error">{bookingResult.error}</div>
+            <div className="alert alert-error" role="alert">
+              {bookingResult.error}{" "}
+              {bookingResult.slotTaken && (
+                <button type="button" className="alert-retry" onClick={() => setStep("datetime")}>
+                  Choose another time
+                </button>
+              )}
+            </div>
           )}
 
           <div className="button-row">
@@ -480,7 +542,7 @@ function MiniCalendar({
   onSelect: (date: Date) => void;
 }) {
   const today = startOfDay(new Date());
-  const maxDate = addDays(today, 60);
+  const maxDate = addDays(today, BOOKING_HORIZON_DAYS);
   const [viewMonth, setViewMonth] = useState(startOfMonth(today));
 
   const monthStart = startOfMonth(viewMonth);
@@ -499,11 +561,11 @@ function MiniCalendar({
   return (
     <div className="calendar-container">
       <div className="calendar-nav">
-        <button onClick={() => setViewMonth(subMonths(viewMonth, 1))} disabled={!canPrev}>
+        <button onClick={() => setViewMonth(subMonths(viewMonth, 1))} disabled={!canPrev} aria-label="Previous month">
           &lsaquo;
         </button>
         <span className="month-label">{format(viewMonth, "MMMM yyyy")}</span>
-        <button onClick={() => setViewMonth(addMonths(viewMonth, 1))} disabled={!canNext}>
+        <button onClick={() => setViewMonth(addMonths(viewMonth, 1))} disabled={!canNext} aria-label="Next month">
           &rsaquo;
         </button>
       </div>
@@ -517,8 +579,7 @@ function MiniCalendar({
           if (!day) return <div key={`e-${i}`} className="day-cell empty" />;
           const isPast = isBefore(day, today);
           const isFuture = day > maxDate;
-          const isSunday = getDay(day) === 0;
-          const disabled = isPast || isFuture || isSunday;
+          const disabled = isPast || isFuture || !isShopOpenOn(day);
           const isToday = isSameDay(day, today);
           const isSelected = selectedDate ? isSameDay(day, selectedDate) : false;
 
@@ -527,6 +588,8 @@ function MiniCalendar({
               key={day.toISOString()}
               className={`day-cell ${isSelected ? "selected" : ""} ${isToday ? "today" : ""} ${isPast ? "past" : ""} ${disabled ? "disabled" : ""}`}
               disabled={disabled}
+              aria-label={format(day, "EEEE, MMMM d")}
+              aria-pressed={isSelected}
               onClick={() => onSelect(day)}
             >
               {day.getDate()}
@@ -536,6 +599,32 @@ function MiniCalendar({
       </div>
     </div>
   );
+}
+
+const shopHourFormat = new Intl.DateTimeFormat("en-US", {
+  timeZone: BARBER_SHOP.timezone,
+  weekday: "short",
+  hour: "numeric",
+  hourCycle: "h23",
+});
+const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/**
+ * Whether the shop is open at any point during the visitor's calendar day.
+ *
+ * The visitor's Sunday isn't always the shop's: Sunday morning in Tokyo is
+ * still Saturday afternoon in Brooklyn.
+ */
+function isShopOpenOn(day: Date): boolean {
+  for (let hour = 0; hour < 24; hour++) {
+    const at = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour);
+    const parts = shopHourFormat.formatToParts(at);
+    const weekday = parts.find((p) => p.type === "weekday")?.value ?? "";
+    const shopHour = Number(parts.find((p) => p.type === "hour")?.value);
+    const hours = OPENING_HOURS[WEEKDAY_NAMES.indexOf(weekday)];
+    if (hours && shopHour >= hours.open && shopHour < hours.close) return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------

@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { REGISTRY_COMPONENT_COUNT } from "../../src/lib/registry-components";
 
 test.describe("Hero Section", () => {
   test.beforeEach(async ({ page }) => {
@@ -38,10 +39,10 @@ test.describe("Hero Section", () => {
     await expect(coreCopyBtn).toContainText("Copied");
   });
 
-  test("displays E2E Verified stat instead of unit test count", async ({ page }) => {
+  test("displays the tested Postgres version instead of unit test count", async ({ page }) => {
     const stats = page.locator(".hero-stats");
-    await expect(stats).toContainText("E2E Verified");
-    await expect(stats).toContainText("Docker + Postgres");
+    await expect(stats).toContainText("Postgres 15");
+    await expect(stats).toContainText("Integration-Tested in CI");
     await expect(stats).not.toContainText("Unit Tests");
   });
 
@@ -49,12 +50,12 @@ test.describe("Hero Section", () => {
     const stats = page.locator(".hero-stats");
     await expect(stats).toContainText("5");
     await expect(stats).toContainText("Packages");
-    await expect(stats).toContainText("31");
+    await expect(stats).toContainText(String(REGISTRY_COMPONENT_COUNT));
     await expect(stats).toContainText("Registry Components");
   });
 
   test("code window shows Next.js API route filename", async ({ page }) => {
     const filename = page.locator(".code-window-filename");
-    await expect(filename).toContainText("app/api/bookings/route.ts");
+    await expect(filename).toContainText("app/api/slots/route.ts");
   });
 });

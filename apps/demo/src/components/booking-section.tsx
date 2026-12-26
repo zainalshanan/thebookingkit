@@ -32,6 +32,7 @@ export function BookingSection() {
             <div className="booking-flow-controls">
               <div style={{ display: "flex", background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.1)", borderRadius: "6px", overflow: "hidden" }}>
                 <button
+                  aria-pressed={activeView === "customer"}
                   onClick={() => setActiveView("customer")}
                   style={{
                     padding: "0.3rem 0.75rem",
@@ -48,6 +49,7 @@ export function BookingSection() {
                   Customer
                 </button>
                 <button
+                  aria-pressed={activeView === "admin"}
                   onClick={() => setActiveView("admin")}
                   style={{
                     padding: "0.3rem 0.75rem",
@@ -85,7 +87,7 @@ export function BookingSection() {
                   ? currentApiCall
                   : activeView === "customer"
                   ? "getAvailableSlots(rules, overrides, bookings, range, tz, { duration, bufferBefore, bufferAfter })"
-                  : "fetchBookings() → SerializedBooking[] | changeBookingStatus(id, status)"}
+                  : "fetchBookings() → SerializedBooking[] | changeBookingStatus(id, from, to)"}
               </span>
             </div>
           )}

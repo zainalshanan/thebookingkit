@@ -1,12 +1,14 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState } from "react";
 import {
   fetchBookings,
   changeBookingStatus,
   type SerializedBooking,
 } from "@/lib/actions";
 import { BARBER_SHOP } from "@/lib/constants";
+import { useDemoAction } from "@/lib/use-demo-action";
+import { DemoError } from "./demo-error";
 
 const STATUS_COLORS: Record<string, string> = {
   pending: "#f59e0b",
@@ -26,32 +28,47 @@ const STATUS_BG: Record<string, string> = {
   no_show: "#fff7ed",
 };
 
+function formatStatus(status: string): string {
+  return (status.charAt(0).toUpperCase() + status.slice(1)).replace("_", " ");
+}
+
+/** Staff work from the shop's clock, wherever they open the dashboard. */
+function formatShopTime(iso: string): { dateStr: string; timeStr: string } {
+  const date = new Date(iso);
+  return {
+    dateStr: date.toLocaleDateString("en-US", {
+      timeZone: BARBER_SHOP.timezone,
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+    }),
+    timeStr: date.toLocaleTimeString("en-US", {
+      timeZone: BARBER_SHOP.timezone,
+      hour: "numeric",
+      minute: "2-digit",
+    }),
+  };
+}
+
 export function AdminDashboard() {
-  const [bookings, setBookings] = useState<SerializedBooking[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { data, failed, reload } = useDemoAction(fetchBookings, []);
+  const bookings: SerializedBooking[] = data?.bookings ?? [];
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [filter, setFilter] = useState<string>("all");
   const [error, setError] = useState<string | null>(null);
 
-  const loadBookings = useCallback(async () => {
-    const data = await fetchBookings();
-    setBookings(data);
-    setLoading(false);
-  }, []);
-
-  useEffect(() => {
-    loadBookings();
-  }, [loadBookings]);
-
-  const handleStatusChange = async (bookingId: string, newStatus: string) => {
-    setActionLoading(bookingId);
+  const handleStatusChange = async (booking: SerializedBooking, newStatus: string) => {
+    setActionLoading(booking.id);
     setError(null);
-    const result = await changeBookingStatus(bookingId, newStatus);
-    if (!result.success) {
-      setError(result.error ?? "Failed to update status");
+    try {
+      const result = await changeBookingStatus(booking.id, booking.status, newStatus);
+      if (!result.success) setError(result.error ?? "Failed to update status");
+    } catch {
+      setError("We couldn't reach the server. Please try again.");
+    } finally {
+      setActionLoading(null);
+      reload();
     }
-    await loadBookings();
-    setActionLoading(null);
   };
 
   const filtered =
@@ -63,9 +80,7 @@ export function AdminDashboard() {
       (b) => b.status === "confirmed" && new Date(b.startsAt) > new Date(),
     ).length,
     pending: bookings.filter((b) => b.status === "pending").length,
-    completed: bookings.filter(
-      (b) => b.status === "completed" || b.status === "cancelled" || b.status === "no_show",
-    ).length,
+    resolved: bookings.filter((b) => b.status !== "pending" && b.status !== "confirmed").length,
   };
 
   const validActions: Record<string, { label: string; status: string; variant: string }[]> = {
@@ -97,7 +112,7 @@ export function AdminDashboard() {
           <div className="stat-label">Pending</div>
         </div>
         <div className="stat-card">
-          <div className="stat-value" style={{ color: "#6366f1" }}>{stats.completed}</div>
+          <div className="stat-value" style={{ color: "#6366f1" }}>{stats.resolved}</div>
           <div className="stat-label">Resolved</div>
         </div>
       </div>
@@ -116,17 +131,22 @@ export function AdminDashboard() {
         <p className="hours-tz">Timezone: {BARBER_SHOP.timezone}</p>
       </div>
 
-      {error && <div className="alert alert-error">{error}</div>}
+      {(error ?? data?.error) && (
+        <div className="alert alert-error" role="alert">
+          {error ?? data?.error}
+        </div>
+      )}
 
       {/* Filter Tabs */}
       <div className="filter-tabs">
-        {["all", "pending", "confirmed", "completed", "cancelled"].map((f) => (
+        {["all", "pending", "confirmed", "completed", "cancelled", "rejected", "no_show"].map((f) => (
           <button
             key={f}
             className={`filter-tab ${filter === f ? "active" : ""}`}
+            aria-pressed={filter === f}
             onClick={() => setFilter(f)}
           >
-            {f.charAt(0).toUpperCase() + f.slice(1)}
+            {formatStatus(f)}
             {f !== "all" && (
               <span className="filter-count">
                 {bookings.filter((b) => b.status === f).length}
@@ -137,7 +157,9 @@ export function AdminDashboard() {
       </div>
 
       {/* Bookings Table */}
-      {loading ? (
+      {failed ? (
+        <DemoError onRetry={reload} />
+      ) : !data ? (
         <p className="loading-slots">Loading bookings...</p>
       ) : filtered.length === 0 ? (
         <p className="no-slots">No bookings found</p>
@@ -157,15 +179,7 @@ export function AdminDashboard() {
             </thead>
             <tbody>
               {filtered.map((booking) => {
-                const dateStr = new Date(booking.startsAt).toLocaleDateString("en-US", {
-                  weekday: "short",
-                  month: "short",
-                  day: "numeric",
-                });
-                const timeStr = new Date(booking.startsAt).toLocaleTimeString("en-US", {
-                  hour: "numeric",
-                  minute: "2-digit",
-                });
+                const { dateStr, timeStr } = formatShopTime(booking.startsAt);
                 const actions = validActions[booking.status] ?? [];
                 const isLoading = actionLoading === booking.id;
 
@@ -196,7 +210,7 @@ export function AdminDashboard() {
                           background: STATUS_BG[booking.status] ?? "#f3f4f6",
                         }}
                       >
-                        {booking.status}
+                        {formatStatus(booking.status)}
                       </span>
                     </td>
                     <td>
@@ -205,7 +219,7 @@ export function AdminDashboard() {
                           <button
                             key={action.status}
                             className={`action-btn action-${action.variant}`}
-                            onClick={() => handleStatusChange(booking.id, action.status)}
+                            onClick={() => handleStatusChange(booking, action.status)}
                             disabled={isLoading}
                           >
                             {isLoading ? "..." : action.label}
@@ -225,15 +239,7 @@ export function AdminDashboard() {
 
         <div className="bookings-cards-mobile">
           {filtered.map((booking) => {
-            const dateStr = new Date(booking.startsAt).toLocaleDateString("en-US", {
-              weekday: "short",
-              month: "short",
-              day: "numeric",
-            });
-            const timeStr = new Date(booking.startsAt).toLocaleTimeString("en-US", {
-              hour: "numeric",
-              minute: "2-digit",
-            });
+            const { dateStr, timeStr } = formatShopTime(booking.startsAt);
             const actions = validActions[booking.status] ?? [];
             const isLoading = actionLoading === booking.id;
 
@@ -251,7 +257,7 @@ export function AdminDashboard() {
                       background: STATUS_BG[booking.status] ?? "#f3f4f6",
                     }}
                   >
-                    {booking.status}
+                    {formatStatus(booking.status)}
                   </span>
                 </div>
 
@@ -274,7 +280,7 @@ export function AdminDashboard() {
                     <button
                       key={action.status}
                       className={`action-btn action-${action.variant}`}
-                      onClick={() => handleStatusChange(booking.id, action.status)}
+                      onClick={() => handleStatusChange(booking, action.status)}
                       disabled={isLoading}
                     >
                       {isLoading ? "..." : action.label}
