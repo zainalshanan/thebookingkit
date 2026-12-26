@@ -1,6 +1,8 @@
+"use client";
+
 import React, { useMemo } from "react";
 import { DayPicker } from "react-day-picker";
-import { addDays, isBefore, startOfDay } from "date-fns";
+import { addDays, format, isBefore, startOfDay } from "date-fns";
 import { cn } from "../utils/cn.js";
 
 /** Props for the BookingCalendar component */
@@ -9,11 +11,14 @@ export interface BookingCalendarProps {
   selected?: Date;
   /** Callback when a date is selected */
   onSelect: (date: Date) => void;
-  /** Dates that have available slots (all other future dates are disabled) */
+  /**
+   * Dates that have available slots (all other future dates are disabled).
+   * Either local dates or date-only values such as `new Date("2026-03-10")`.
+   */
   availableDates?: Date[];
   /** Maximum days in the future that can be booked */
   maxFutureDays?: number;
-  /** Customer's timezone (displayed below calendar) */
+  /** Customer's timezone (displayed below calendar, decides what "today" is) */
   timezone?: string;
   /** Callback when timezone is changed */
   onTimezoneChange?: (timezone: string) => void;
@@ -51,14 +56,17 @@ export function BookingCalendar({
   className,
   style,
 }: BookingCalendarProps) {
-  const today = startOfDay(new Date());
+  const today = todayIn(timezone);
   const maxDate = addDays(today, maxFutureDays);
 
   const availableSet = useMemo(() => {
     if (!availableDates) return null;
     const set = new Set<string>();
     for (const d of availableDates) {
-      set.add(d.toISOString().split("T")[0]);
+      // Exact UTC midnight is a date-only value (`new Date("2026-03-10")`);
+      // anything else is a moment on the browser's own calendar.
+      const isDateOnly = d.getTime() % 86_400_000 === 0;
+      set.add(isDateOnly ? d.toISOString().slice(0, 10) : format(d, "yyyy-MM-dd"));
     }
     return set;
   }, [availableDates]);
@@ -70,8 +78,7 @@ export function BookingCalendar({
     if (date > maxDate) return true;
     // If we have available dates, disable dates not in the set
     if (availableSet) {
-      const key = date.toISOString().split("T")[0];
-      return !availableSet.has(key);
+      return !availableSet.has(format(date, "yyyy-MM-dd"));
     }
     return false;
   };
@@ -83,8 +90,9 @@ export function BookingCalendar({
         selected={selected}
         onSelect={(day) => day && onSelect(day)}
         disabled={disabledMatcher}
-        fromDate={today}
-        toDate={maxDate}
+        today={today}
+        startMonth={today}
+        endMonth={maxDate}
         showOutsideDays={false}
       />
       {timezone && (
@@ -100,6 +108,21 @@ export function BookingCalendar({
       )}
     </div>
   );
+}
+
+/** Local midnight of the current calendar day in `timezone` */
+function todayIn(timezone?: string): Date {
+  const now = new Date();
+  try {
+    const [m, d, y] = now
+      .toLocaleDateString("en-US", { timeZone: timezone })
+      .split("/")
+      .map(Number);
+    return new Date(y, m - 1, d);
+  } catch {
+    // Unknown timezone name
+    return startOfDay(now);
+  }
 }
 
 /** Simple timezone selector dropdown */
@@ -127,6 +150,9 @@ function TimezoneSelector({
     "Pacific/Auckland",
     "UTC",
   ];
+  const options = commonTimezones.includes(value)
+    ? commonTimezones
+    : [value, ...commonTimezones];
 
   return (
     <select
@@ -135,7 +161,7 @@ function TimezoneSelector({
       onChange={(e) => onChange((e.target as HTMLSelectElement).value)}
       aria-label="Select timezone"
     >
-      {commonTimezones.map((tz) => (
+      {options.map((tz) => (
         <option key={tz} value={tz}>
           {tz.replace(/_/g, " ")}
         </option>

@@ -1,3 +1,5 @@
+"use client";
+
 import React from "react";
 import { useForm, type FieldValues } from "react-hook-form";
 import { cn } from "../utils/cn.js";
@@ -20,8 +22,12 @@ export interface RoutingFormProps {
   description?: string;
   /** Form fields to render */
   fields: RoutingFormField[];
-  /** Called with the customer's responses */
-  onSubmit: (responses: Record<string, string | string[]>) => void;
+  /**
+   * Called with the customer's responses. Checkbox answers are always arrays;
+   * unanswered fields are left out. If it returns a promise, the form stays
+   * locked until it settles and a rejection is shown.
+   */
+  onSubmit: (responses: Record<string, string | string[]>) => void | Promise<void>;
   /** Additional CSS class name */
   className?: string;
   /** Inline styles */
@@ -58,18 +64,28 @@ export function RoutingForm({
   const {
     register,
     handleSubmit,
-    formState: { errors },
+    setError,
+    formState: { errors, isSubmitting },
   } = useForm();
 
-  const handleFormSubmit = (data: FieldValues) => {
+  const handleFormSubmit = async (data: FieldValues) => {
     const responses: Record<string, string | string[]> = {};
     for (const field of fields) {
-      const value = data[field.key];
-      if (value !== undefined && value !== "") {
+      let value = data[fieldName(field.key)];
+      // A group with a single option yields its value or false, not an array
+      if (field.type === "checkbox" && value && !Array.isArray(value)) value = [value];
+      if (value && value.length > 0) {
         responses[field.key] = value;
       }
     }
-    onSubmit(responses);
+    try {
+      await onSubmit(responses);
+    } catch (err) {
+      setError("root", {
+        message:
+          err instanceof Error && err.message ? err.message : "Something went wrong.",
+      });
+    }
   };
 
   return (
@@ -84,10 +100,17 @@ export function RoutingForm({
 
       {fields.map((field) => (
         <div key={field.key} className="tbk-field">
-          <label htmlFor={`rf-${field.key}`} className="tbk-label">
-            {field.label}
-            {field.required && <span aria-hidden="true"> *</span>}
-          </label>
+          {field.type === "radio" || field.type === "checkbox" ? (
+            <span id={`rf-${field.key}-label`} className="tbk-label">
+              {field.label}
+              {field.required && <span aria-hidden="true"> *</span>}
+            </span>
+          ) : (
+            <label htmlFor={`rf-${field.key}`} className="tbk-label">
+              {field.label}
+              {field.required && <span aria-hidden="true"> *</span>}
+            </label>
+          )}
 
           {field.type === "text" && (
             <input
@@ -95,7 +118,7 @@ export function RoutingForm({
               type="text"
               className="tbk-input"
               placeholder={field.placeholder}
-              {...register(field.key, {
+              {...register(fieldName(field.key), {
                 required: field.required ? `${field.label} is required` : false,
               })}
             />
@@ -105,7 +128,7 @@ export function RoutingForm({
             <select
               id={`rf-${field.key}`}
               className="tbk-select"
-              {...register(field.key, {
+              {...register(fieldName(field.key), {
                 required: field.required ? `${field.label} is required` : false,
               })}
             >
@@ -119,13 +142,17 @@ export function RoutingForm({
           )}
 
           {field.type === "radio" && (
-            <div className="tbk-radio-group" role="radiogroup">
+            <div
+              className="tbk-radio-group"
+              role="radiogroup"
+              aria-labelledby={`rf-${field.key}-label`}
+            >
               {field.options?.map((opt) => (
                 <label key={opt} className="tbk-radio-label">
                   <input
                     type="radio"
                     value={opt}
-                    {...register(field.key, {
+                    {...register(fieldName(field.key), {
                       required: field.required
                         ? `${field.label} is required`
                         : false,
@@ -138,13 +165,21 @@ export function RoutingForm({
           )}
 
           {field.type === "checkbox" && (
-            <div className="tbk-checkbox-group">
+            <div
+              className="tbk-checkbox-group"
+              role="group"
+              aria-labelledby={`rf-${field.key}-label`}
+            >
               {field.options?.map((opt) => (
                 <label key={opt} className="tbk-checkbox-label">
                   <input
                     type="checkbox"
                     value={opt}
-                    {...register(field.key)}
+                    {...register(fieldName(field.key), {
+                      required: field.required
+                        ? `${field.label} is required`
+                        : false,
+                    })}
                   />
                   <span>{opt}</span>
                 </label>
@@ -152,17 +187,28 @@ export function RoutingForm({
             </div>
           )}
 
-          {errors[field.key] ? (
-            <p className="tbk-error">
-              {errors[field.key]?.message as string}
+          {errors[fieldName(field.key)] ? (
+            <p className="tbk-error" role="alert">
+              {errors[fieldName(field.key)]?.message as string}
             </p>
           ) : null}
         </div>
       ))}
 
-      <button type="submit" className="tbk-button-primary">
+      {errors.root && (
+        <div className="tbk-alert tbk-alert-error" role="alert">
+          {errors.root.message}
+        </div>
+      )}
+
+      <button type="submit" className="tbk-button-primary" disabled={isSubmitting}>
         Continue
       </button>
     </form>
   );
+}
+
+/** Internal form name of a field. Keys are free text; "a.b" would nest. */
+function fieldName(key: string): string {
+  return `f_${key.replace(/\W/g, (c) => `$${c.charCodeAt(0)}`)}`;
 }

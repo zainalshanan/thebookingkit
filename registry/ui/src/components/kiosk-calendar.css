@@ -13,17 +13,17 @@
  * ----------------------------------------------------------------------- */
 
 .tbk-kiosk-calendar {
-  --tbk-confirmed: #16a34a;
-  --tbk-pending: #ca8a04;
+  --tbk-confirmed: #15803d;
+  --tbk-pending: #a16207;
   --tbk-cancelled: #6b7280;
   --tbk-no-show: #dc2626;
   --tbk-completed: #2563eb;
-  --tbk-rejected: #9ca3af;
+  --tbk-rejected: #78716c;
   --tbk-rescheduled: #7c3aed;
 
   --tbk-source-online: #2563eb;
-  --tbk-source-walk-in: #f59e0b;
-  --tbk-source-phone: #8b5cf6;
+  --tbk-source-walk-in: #b45309;
+  --tbk-source-phone: #7c3aed;
   --tbk-source-admin: #64748b;
 
   --tbk-block-bg: #f1f5f9;
@@ -69,6 +69,14 @@
 }
 
 /* ---------------------------------------------------------------------------
+ * Vertical Zoom (set by the slotHeight prop)
+ * ----------------------------------------------------------------------- */
+
+.tbk-kiosk-calendar .rbc-timeslot-group {
+  min-height: var(--tbk-slot-height, 48px);
+}
+
+/* ---------------------------------------------------------------------------
  * Off-Hours Slot Dimming
  * ----------------------------------------------------------------------- */
 
@@ -81,7 +89,7 @@
  * Striped Break/Block Pattern
  * ----------------------------------------------------------------------- */
 
-.tbk-kiosk-calendar .rbc-event[data-block="true"] {
+.tbk-kiosk-calendar .rbc-event.tbk-block-event {
   background: repeating-linear-gradient(
     45deg,
     var(--tbk-block-bg),
@@ -94,15 +102,6 @@
 }
 
 /* ---------------------------------------------------------------------------
- * Non-Reschedulable Events (terminal status)
- * ----------------------------------------------------------------------- */
-
-.tbk-kiosk-calendar .rbc-event[data-draggable="false"] {
-  cursor: default !important;
-  opacity: 0.45;
-}
-
-/* ---------------------------------------------------------------------------
  * Reschedule Confirmation Banner
  * ----------------------------------------------------------------------- */
 
@@ -110,6 +109,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
   padding: 10px 16px;
   background: #fefce8;

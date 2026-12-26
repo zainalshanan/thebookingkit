@@ -1,4 +1,6 @@
-import React from "react";
+"use client";
+
+import React, { useEffect, useRef } from "react";
 import { useForm } from "react-hook-form";
 import { cn } from "../utils/cn.js";
 
@@ -79,6 +81,18 @@ export function BreakBlockForm({
     },
   });
 
+  // Follow changed prefilled values (e.g. another slot was clicked while the
+  // form is open) without touching the fields that did not change.
+  const appliedDefaults = useRef(defaultValues);
+  useEffect(() => {
+    const previous = appliedDefaults.current;
+    appliedDefaults.current = defaultValues;
+    for (const key of Object.keys(defaultValues ?? {}) as (keyof BreakBlockFormValues)[]) {
+      const value = defaultValues?.[key];
+      if (value !== undefined && value !== previous?.[key]) setValue(key, value);
+    }
+  }, [defaultValues, setValue]);
+
   const handleFormSubmit = async (values: BreakBlockFormValues) => {
     // Validate end > start
     if (values.endTime <= values.startTime) {
@@ -118,7 +132,7 @@ export function BreakBlockForm({
           {...register("title", { required: "Title is required" })}
         />
         {errors.title ? (
-          <p className="tbk-error">{errors.title.message}</p>
+          <p className="tbk-error" role="alert">{errors.title.message}</p>
         ) : null}
       </div>
 
@@ -154,7 +168,7 @@ export function BreakBlockForm({
           {...register("date", { required: "Date is required" })}
         />
         {errors.date ? (
-          <p className="tbk-error">{errors.date.message}</p>
+          <p className="tbk-error" role="alert">{errors.date.message}</p>
         ) : null}
       </div>
 
@@ -171,7 +185,7 @@ export function BreakBlockForm({
             {...register("startTime", { required: "Start time is required" })}
           />
           {errors.startTime ? (
-            <p className="tbk-error">{errors.startTime.message}</p>
+            <p className="tbk-error" role="alert">{errors.startTime.message}</p>
           ) : null}
         </div>
         <div className="tbk-field">
@@ -185,7 +199,7 @@ export function BreakBlockForm({
             {...register("endTime", { required: "End time is required" })}
           />
           {errors.endTime ? (
-            <p className="tbk-error">{errors.endTime.message}</p>
+            <p className="tbk-error" role="alert">{errors.endTime.message}</p>
           ) : null}
         </div>
       </div>
@@ -236,9 +250,13 @@ export function BreakBlockForm({
         <button
           type="button"
           className="tbk-button-secondary tbk-button-small"
+          disabled={isSubmitting}
           onClick={() => {
             const now = new Date();
-            const todayStr = now.toISOString().split("T")[0];
+            // Local calendar day, like the local start time below
+            const todayStr = [now.getFullYear(), now.getMonth() + 1, now.getDate()]
+              .map((n) => String(n).padStart(2, "0"))
+              .join("-");
             setValue("title", "Closed for the day");
             setValue("date", todayStr);
             setValue("startTime", now.toTimeString().slice(0, 5));

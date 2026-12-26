@@ -1,3 +1,5 @@
+"use client";
+
 import React, { useCallback, useState } from "react";
 import { cn } from "../utils/cn.js";
 
@@ -44,12 +46,18 @@ export function WalkInToggle({
   style,
 }: WalkInToggleProps) {
   const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const handleToggle = useCallback(async () => {
     if (isLoading) return;
     setIsLoading(true);
+    setError(null);
     try {
       await onToggle(!isAccepting);
+    } catch (err) {
+      setError(
+        err instanceof Error && err.message ? err.message : "Walk-ins could not be switched.",
+      );
     } finally {
       setIsLoading(false);
     }
@@ -106,6 +114,12 @@ export function WalkInToggle({
           <span className="tbk-toggle-thumb" />
         </button>
       </div>
+
+      {error && (
+        <div className="tbk-alert tbk-alert-error" role="alert">
+          {error}
+        </div>
+      )}
 
       {isAccepting && queueCount > 0 && (
         <div className="tbk-walkin-toggle-queue">

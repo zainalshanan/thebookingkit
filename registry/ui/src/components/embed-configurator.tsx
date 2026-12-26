@@ -1,4 +1,6 @@
-import React, { useState, useMemo, useCallback } from "react";
+"use client";
+
+import React, { useEffect, useRef, useState, useMemo, useCallback } from "react";
 import { cn } from "../utils/cn.js";
 
 /** Embed mode option */
@@ -18,6 +20,12 @@ export interface EmbedConfiguratorProps {
   providerId: string;
   /** Base URL of the The Booking Kit instance */
   baseUrl: string;
+  /**
+   * URL of the embed script you host. The kit ships no script yet, only the
+   * markup it is called with. Default: `{baseUrl}/embed/thebookingkit-embed.js`,
+   * the same as `generateEmbedSnippet()` in `@thebookingkit/core`.
+   */
+  scriptUrl?: string;
   /** Additional CSS class name */
   className?: string;
   /** Inline styles */
@@ -43,23 +51,36 @@ export function EmbedConfigurator({
   eventTypes,
   providerId,
   baseUrl,
+  scriptUrl = `${baseUrl.trim().replace(/\/+$/, "")}/embed/thebookingkit-embed.js`,
   className,
   style,
 }: EmbedConfiguratorProps) {
-  const [selectedSlug, setSelectedSlug] = useState(
-    eventTypes[0]?.slug ?? "",
-  );
+  const [chosenSlug, setSelectedSlug] = useState("");
+  // Derived, so event types that load later (or disappear) are handled
+  const selectedSlug = eventTypes.some((et) => et.slug === chosenSlug)
+    ? chosenSlug
+    : (eventTypes[0]?.slug ?? "");
   const [mode, setMode] = useState<EmbedModeOption>("inline");
   const [primaryColor, setPrimaryColor] = useState("#6366f1");
+  /** What is in the hex field; only complete colors reach the snippet */
+  const [colorText, setColorText] = useState(primaryColor);
   const [copied, setCopied] = useState<string | null>(null);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const copiedTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(copiedTimer.current), []);
+
+  const handleColorChange = (value: string) => {
+    setColorText(value);
+    if (/^#[0-9a-f]{6}$/i.test(value)) setPrimaryColor(value);
+  };
 
   const snippets = useMemo(() => {
     if (!selectedSlug) return { inline: "", popup: "", float: "" };
 
     const baseAttrs = [
-      `src="${baseUrl}/embed/tbk-embed.js"`,
-      `data-provider="${providerId}"`,
-      `data-event-type="${selectedSlug}"`,
+      `src="${escapeAttribute(scriptUrl)}"`,
+      `data-provider="${escapeAttribute(providerId)}"`,
+      `data-event-type="${escapeAttribute(selectedSlug)}"`,
       `data-color-primary="${primaryColor}"`,
     ];
 
@@ -68,16 +89,20 @@ export function EmbedConfigurator({
       popup: `<script\n  ${[...baseAttrs, 'data-mode="popup"'].join("\n  ")}\n  async\n></script>`,
       float: `<script\n  ${[...baseAttrs, 'data-mode="float"'].join("\n  ")}\n  async\n></script>`,
     };
-  }, [selectedSlug, providerId, baseUrl, primaryColor]);
+  }, [selectedSlug, providerId, scriptUrl, primaryColor]);
 
   const handleCopy = useCallback(
     async (text: string, key: string) => {
       try {
         await navigator.clipboard.writeText(text);
+        setCopyFailed(false);
         setCopied(key);
-        setTimeout(() => setCopied(null), 2000);
+        clearTimeout(copiedTimer.current);
+        copiedTimer.current = setTimeout(() => setCopied(null), 2000);
       } catch {
-        // Clipboard API not available
+        // No permission, or no clipboard at all on a page without https
+        setCopied(null);
+        setCopyFailed(true);
       }
     },
     [],
@@ -119,13 +144,15 @@ export function EmbedConfigurator({
               id="embed-color"
               type="color"
               value={primaryColor}
-              onChange={(e) => setPrimaryColor(e.target.value)}
+              onChange={(e) => handleColorChange(e.target.value)}
             />
             <input
               type="text"
               className="tbk-input"
-              value={primaryColor}
-              onChange={(e) => setPrimaryColor(e.target.value)}
+              aria-label="Primary color hex value"
+              value={colorText}
+              onChange={(e) => handleColorChange(e.target.value)}
+              onBlur={() => setColorText(primaryColor)}
               pattern="^#[0-9A-Fa-f]{6}$"
             />
           </div>
@@ -137,6 +164,8 @@ export function EmbedConfigurator({
         {(["inline", "popup", "float"] as EmbedModeOption[]).map((m) => (
           <button
             key={m}
+            type="button"
+            aria-pressed={mode === m}
             className={cn(
               "tbk-embed-tab",
               mode === m && "tbk-embed-tab-active",
@@ -164,12 +193,19 @@ export function EmbedConfigurator({
           <code>{snippets[mode]}</code>
         </pre>
         <button
+          type="button"
           className="tbk-button-secondary tbk-copy-btn"
           onClick={() => handleCopy(snippets[mode], mode)}
         >
           {copied === mode ? "Copied!" : "Copy"}
         </button>
       </div>
+
+      {copyFailed && (
+        <p className="tbk-error" role="alert">
+          The code could not be copied. Select it and copy it by hand.
+        </p>
+      )}
 
       {/* All snippets at a glance */}
       <details className="tbk-embed-all-snippets">
@@ -179,6 +215,7 @@ export function EmbedConfigurator({
             <div className="tbk-embed-snippet-header">
               <strong>{m}</strong>
               <button
+                type="button"
                 className="tbk-button-secondary"
                 onClick={() => handleCopy(snippets[m], m)}
               >
@@ -193,4 +230,13 @@ export function EmbedConfigurator({
       </details>
     </div>
   );
+}
+
+/** Escape a value for a double-quoted HTML attribute */
+function escapeAttribute(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }

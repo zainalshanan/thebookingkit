@@ -81,9 +81,28 @@ jobs:
               .catch(err => { console.error('Table verification failed:', err.message); process.exit(1); });
           "
 
-      - name: Run custom SQL migrations
+      # Migrate the way an npm consumer does: from the packed tarball,
+      # installed outside the workspace. Fails if the SQL files are not shipped.
+      - name: Run custom SQL migrations from the packed package
+        run: |
+          consumer="$(mktemp -d)"
+          npm pack -w @thebookingkit/db --pack-destination "$consumer"
+          cd "$consumer"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund ./thebookingkit-db-*.tgz
+          npx --no-install thebookingkit-db-migrate
+
+      - name: Run custom SQL migrations again (idempotency)
         working-directory: packages/db
         run: node --import tsx/esm src/migrate.ts
+
+      - name: Drizzle schema and SQL migrations agree
+        working-directory: packages/db
+        run: |
+          # After both have run, push must have nothing left to change.
+          npx drizzle-kit push --verbose < /dev/null | tee push.log
+          grep -q "No changes detected" push.log
+          rm push.log
 
       - name: Run DB integration tests
         working-directory: packages/db

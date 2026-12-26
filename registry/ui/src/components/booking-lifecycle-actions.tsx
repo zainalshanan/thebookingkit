@@ -1,3 +1,5 @@
+"use client";
+
 import React, { useState } from "react";
 import { cn } from "../utils/cn.js";
 import type { BookingStatus } from "./booking-status-badge.js";
@@ -24,12 +26,7 @@ export interface BookingLifecycleActionsProps {
   style?: React.CSSProperties;
 }
 
-type ActionMode =
-  | "idle"
-  | "confirm-reject-reason"
-  | "cancel-reason"
-  | "processing"
-  | "done";
+type ActionMode = "idle" | "processing" | "done";
 
 /**
  * Booking lifecycle action buttons for the provider's admin dashboard.
@@ -51,7 +48,13 @@ type ActionMode =
  * />
  * ```
  */
-export function BookingLifecycleActions({
+export function BookingLifecycleActions(props: BookingLifecycleActionsProps) {
+  // Start over for another booking, and once the parent reports a new status:
+  // a booking that was just confirmed can now be cancelled.
+  return <ActionsForStatus key={`${props.bookingId}:${props.status}`} {...props} />;
+}
+
+function ActionsForStatus({
   bookingId,
   status,
   onConfirm,
@@ -73,6 +76,7 @@ export function BookingLifecycleActions({
     status === "cancelled" ||
     status === "rejected" ||
     status === "completed" ||
+    status === "rescheduled" ||
     status === "no_show";
 
   if (isTerminal || mode === "done") {
@@ -87,11 +91,18 @@ export function BookingLifecycleActions({
     setError(null);
     try {
       await fn();
-      onSuccess?.(action, bookingId);
-      setMode("done");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Action failed.");
+      // A typed reason stays in place for another attempt
+      setError(err instanceof Error && err.message ? err.message : "Action failed.");
       setMode("idle");
+      return;
+    }
+    setMode("done");
+    try {
+      onSuccess?.(action, bookingId);
+    } catch (err) {
+      // The action itself went through: offering it again would run it twice
+      console.error(err);
     }
   };
 
@@ -107,25 +118,22 @@ export function BookingLifecycleActions({
     } else if (pendingAction === "cancel") {
       handleAction("cancelled", () => onCancel!(bookingId, reason || undefined));
     }
-    setReason("");
-    setPendingAction(null);
   };
 
   const openReasonPrompt = (action: "reject" | "cancel") => {
     setPendingAction(action);
-    setMode(action === "reject" ? "confirm-reject-reason" : "cancel-reason");
     setReason("");
+    setError(null);
   };
 
   const cancelPrompt = () => {
-    setMode("idle");
     setPendingAction(null);
     setReason("");
+    setError(null);
   };
 
   const isProcessing = mode === "processing";
-  const showReasonPrompt =
-    mode === "confirm-reject-reason" || mode === "cancel-reason";
+  const showReasonPrompt = pendingAction !== null;
 
   return (
     <div
@@ -151,16 +159,14 @@ export function BookingLifecycleActions({
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             rows={3}
+            disabled={isProcessing}
+            autoFocus
             placeholder="Add a reason..."
           />
           <div className="tbk-reason-actions">
             <button
               type="button"
-              className={cn(
-                pendingAction === "reject"
-                  ? "tbk-button-danger"
-                  : "tbk-button-danger",
-              )}
+              className="tbk-button-danger"
               onClick={handleReasonSubmit}
               disabled={isProcessing}
             >

@@ -1,4 +1,6 @@
-import React, { useState } from "react";
+"use client";
+
+import React, { useEffect, useId, useRef, useState } from "react";
 import { cn } from "../utils/cn.js";
 
 /** Block density mode */
@@ -29,13 +31,24 @@ export interface KioskSettingsValues {
     location: boolean;
     notes: boolean;
   };
+  /**
+   * `fields` under the name core's `KioskSettings` uses. Set by `onSave`, so
+   * that the saved values work with `resolveKioskSettings()` as they are.
+   */
+  compactFields?: Partial<KioskSettingsValues["fields"]>;
 }
 
 /** Props for the KioskSettingsPanel component */
 export interface KioskSettingsPanelProps {
-  /** Current settings */
-  settings: KioskSettingsValues;
-  /** Called when settings are saved */
+  /**
+   * Current settings: saved values, or the result of `resolveKioskSettings()`
+   * from core. Fields that neither mentions are off.
+   */
+  settings: Omit<KioskSettingsValues, "fields"> & Partial<Pick<KioskSettingsValues, "fields">>;
+  /**
+   * Called when settings are saved. Settings the panel does not show (such as
+   * `slotHeightPx`) are passed through.
+   */
   onSave: (settings: KioskSettingsValues) => Promise<void>;
   /** Called when the panel is closed */
   onClose: () => void;
@@ -51,7 +64,10 @@ export interface KioskSettingsPanelProps {
  * Slide-out settings panel for configuring the kiosk display.
  *
  * Allows providers to configure which fields appear on calendar blocks,
- * block density, color coding mode, working hours, and auto-lock.
+ * block density, color coding mode, working hours, and auto-lock. Hand the
+ * result to KioskCalendar as `defaultView`, `showFields={settings.fields}`,
+ * `blockDensity`, `colorMode={settings.colorCoding}`, `dayStartHour` and
+ * `dayEndHour`.
  *
  * @example
  * ```tsx
@@ -63,16 +79,63 @@ export interface KioskSettingsPanelProps {
  * />
  * ```
  */
-export function KioskSettingsPanel({
+export function KioskSettingsPanel(props: KioskSettingsPanelProps) {
+  if (!props.isOpen) return null;
+  // The draft starts from the saved settings whenever the panel opens or the
+  // settings themselves change, but survives parent re-renders.
+  return <SettingsDialog key={JSON.stringify(props.settings)} {...props} />;
+}
+
+function SettingsDialog({
   settings: initialSettings,
   onSave,
   onClose,
-  isOpen,
   className,
   style,
 }: KioskSettingsPanelProps) {
-  const [settings, setSettings] = useState(initialSettings);
+  const [settings, setSettings] = useState<KioskSettingsValues>(() => ({
+    ...initialSettings,
+    fields: { ...NO_FIELDS, ...initialSettings.compactFields, ...initialSettings.fields },
+  }));
   const [isSaving, setIsSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const id = useId();
+
+  // Move focus into the dialog, and back to where it was on close
+  useEffect(() => {
+    const previous = document.activeElement;
+    panelRef.current?.focus();
+    return () => {
+      if (previous instanceof HTMLElement) previous.focus();
+    };
+  }, []);
+
+  const handleClose = () => {
+    if (!isSaving) onClose();
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.stopPropagation();
+      handleClose();
+      return;
+    }
+    if (e.key !== "Tab" || !panelRef.current) return;
+    const focusable = panelRef.current.querySelectorAll<HTMLElement>(
+      "button:not(:disabled), input:not(:disabled), select:not(:disabled)",
+    );
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey && (active === first || active === panelRef.current)) {
+      e.preventDefault();
+      last?.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first?.focus();
+    }
+  };
 
   const update = <K extends keyof KioskSettingsValues>(
     key: K,
@@ -89,16 +152,22 @@ export function KioskSettingsPanel({
   };
 
   const handleSave = async () => {
+    const problem = findProblem(settings);
+    setError(problem);
+    if (problem) return;
+
     setIsSaving(true);
     try {
-      await onSave(settings);
+      await onSave({ ...settings, compactFields: settings.fields });
       onClose();
+    } catch (err) {
+      setError(
+        err instanceof Error && err.message ? err.message : "The settings could not be saved.",
+      );
     } finally {
       setIsSaving(false);
     }
   };
-
-  if (!isOpen) return null;
 
   return (
     <div
@@ -107,12 +176,16 @@ export function KioskSettingsPanel({
     >
       <div
         className="tbk-kiosk-settings-backdrop"
-        onClick={onClose}
+        onClick={handleClose}
         aria-hidden="true"
       />
       <aside
+        ref={panelRef}
         className="tbk-kiosk-settings-panel"
         role="dialog"
+        aria-modal="true"
+        tabIndex={-1}
+        onKeyDown={handleKeyDown}
         aria-label="Kiosk settings"
       >
         <div className="tbk-kiosk-settings-header">
@@ -120,7 +193,8 @@ export function KioskSettingsPanel({
           <button
             type="button"
             className="tbk-popover-close"
-            onClick={onClose}
+            onClick={handleClose}
+            disabled={isSaving}
             aria-label="Close settings"
           >
             &times;
@@ -130,13 +204,13 @@ export function KioskSettingsPanel({
         <div className="tbk-kiosk-settings-body">
           {/* Default View */}
           <div className="tbk-field">
-            <label className="tbk-label">Default View</label>
-            <div className="tbk-radio-group">
+            <span id={`${id}-view`} className="tbk-label">Default View</span>
+            <div className="tbk-radio-group" role="radiogroup" aria-labelledby={`${id}-view`}>
               {(["day", "3day", "week"] as KioskView[]).map((v) => (
                 <label key={v} className="tbk-radio-label">
                   <input
                     type="radio"
-                    name="defaultView"
+                    name={`${id}-defaultView`}
                     value={v}
                     checked={settings.defaultView === v}
                     onChange={() => update("defaultView", v)}
@@ -149,8 +223,9 @@ export function KioskSettingsPanel({
 
           {/* Block Density */}
           <div className="tbk-field">
-            <label className="tbk-label">Block Density</label>
+            <label htmlFor={`${id}-density`} className="tbk-label">Block Density</label>
             <select
+              id={`${id}-density`}
               className="tbk-select"
               value={settings.blockDensity}
               onChange={(e) =>
@@ -165,8 +240,9 @@ export function KioskSettingsPanel({
 
           {/* Color Coding */}
           <div className="tbk-field">
-            <label className="tbk-label">Color Coding</label>
+            <label htmlFor={`${id}-color`} className="tbk-label">Color Coding</label>
             <select
+              id={`${id}-color`}
               className="tbk-select"
               value={settings.colorCoding}
               onChange={(e) =>
@@ -221,7 +297,7 @@ export function KioskSettingsPanel({
                 className="tbk-input"
                 min={0}
                 max={23}
-                value={settings.dayStartHour}
+                value={numberValue(settings.dayStartHour)}
                 onChange={(e) =>
                   update("dayStartHour", parseInt(e.target.value, 10))
                 }
@@ -237,7 +313,7 @@ export function KioskSettingsPanel({
                 className="tbk-input"
                 min={1}
                 max={24}
-                value={settings.dayEndHour}
+                value={numberValue(settings.dayEndHour)}
                 onChange={(e) =>
                   update("dayEndHour", parseInt(e.target.value, 10))
                 }
@@ -258,7 +334,7 @@ export function KioskSettingsPanel({
               className="tbk-input"
               min={0}
               max={60}
-              value={settings.autoLockMinutes}
+              value={numberValue(settings.autoLockMinutes)}
               onChange={(e) =>
                 update("autoLockMinutes", parseInt(e.target.value, 10))
               }
@@ -276,6 +352,12 @@ export function KioskSettingsPanel({
             </label>
           </div>
         </div>
+
+        {error && (
+          <div className="tbk-alert tbk-alert-error" role="alert">
+            {error}
+          </div>
+        )}
 
         <div className="tbk-kiosk-settings-footer">
           <button
@@ -298,4 +380,30 @@ export function KioskSettingsPanel({
       </aside>
     </div>
   );
+}
+
+const NO_FIELDS: KioskSettingsValues["fields"] = {
+  customerName: false,
+  customerEmail: false,
+  customerPhone: false,
+  serviceName: false,
+  bookingStatus: false,
+  price: false,
+  location: false,
+  notes: false,
+};
+
+/** An emptied number field holds NaN, which must render as an empty field */
+function numberValue(value: number): number | "" {
+  return Number.isNaN(value) ? "" : value;
+}
+
+/** Why these settings cannot be saved, by the rules of `validateKioskSettings` in core */
+function findProblem(settings: KioskSettingsValues): string | null {
+  const { dayStartHour, dayEndHour, autoLockMinutes } = settings;
+  if (!(dayStartHour >= 0 && dayStartHour <= 23)) return "Start hour must be between 0 and 23.";
+  if (!(dayEndHour >= 1 && dayEndHour <= 24)) return "End hour must be between 1 and 24.";
+  if (dayEndHour <= dayStartHour) return "End hour must be later than the start hour.";
+  if (!(autoLockMinutes >= 0)) return "Auto-lock timeout must be 0 or more minutes.";
+  return null;
 }

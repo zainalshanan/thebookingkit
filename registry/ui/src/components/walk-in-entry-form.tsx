@@ -1,6 +1,9 @@
-import React, { useEffect, useState } from "react";
+"use client";
+
+import React, { useEffect, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import { cn } from "../utils/cn.js";
+import { formatAmount } from "../utils/currency.js";
 
 /** A provider currently accepting walk-ins */
 export interface WalkInProvider {
@@ -103,6 +106,8 @@ export function WalkInEntryForm({
     watch,
     formState: { errors, isSubmitting },
     setError,
+    getValues,
+    setValue,
     reset,
   } = useForm<WalkInEntryFormValues>({
     defaultValues: {
@@ -111,11 +116,38 @@ export function WalkInEntryForm({
     },
   });
 
+  // The form's own defaults are read once, which is too early when services or
+  // providers are still loading on the first render. Also moves on when the
+  // selected provider stops accepting, as the select itself already does.
+  const firstEventTypeId = eventTypes[0]?.id ?? "";
+  const eventTypeIds = eventTypes.map((et) => et.id).join();
+  const acceptingIds = acceptingProviders.map((p) => p.id).join();
+  useEffect(() => {
+    if (!eventTypes.some((et) => et.id === getValues("eventTypeId"))) {
+      setValue("eventTypeId", firstEventTypeId);
+    }
+    if (!acceptingProviders.some((p) => p.id === getValues("providerId"))) {
+      setValue("providerId", initialProviderId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [eventTypeIds, acceptingIds]);
+
+  // Another resource column was clicked while the form is open
+  const appliedProviderId = useRef(defaultProviderId);
+  useEffect(() => {
+    if (appliedProviderId.current === defaultProviderId) return;
+    appliedProviderId.current = defaultProviderId;
+    if (initialProviderId) setValue("providerId", initialProviderId);
+  }, [defaultProviderId, initialProviderId, setValue]);
+
   // Load recent customers from localStorage
   useEffect(() => {
     try {
       const stored = localStorage.getItem(RECENT_CUSTOMERS_KEY);
-      if (stored) setRecentNames(JSON.parse(stored));
+      const names: unknown = stored ? JSON.parse(stored) : [];
+      if (Array.isArray(names)) {
+        setRecentNames(names.filter((n): n is string => typeof n === "string"));
+      }
     } catch {
       // Ignore localStorage errors
     }
@@ -139,12 +171,20 @@ export function WalkInEntryForm({
     (et) => et.id === selectedEventTypeId,
   );
 
-  // Notify parent when service selection changes
+  // Notify parent when service selection changes. The callback is read from a ref:
+  // a parent that passes an inline function and stores the duration in state
+  // would otherwise be notified on each of its own renders, forever.
+  const onServiceChangeRef = useRef(onServiceChange);
   useEffect(() => {
-    if (selectedEventType && onServiceChange) {
-      onServiceChange(selectedEventType.id, selectedEventType.durationMinutes);
+    onServiceChangeRef.current = onServiceChange;
+  });
+  const selectedId = selectedEventType?.id;
+  const selectedDuration = selectedEventType?.durationMinutes;
+  useEffect(() => {
+    if (selectedId !== undefined && selectedDuration !== undefined) {
+      onServiceChangeRef.current?.(selectedId, selectedDuration);
     }
-  }, [selectedEventTypeId, selectedEventType, onServiceChange]);
+  }, [selectedId, selectedDuration]);
 
   const handleFormSubmit = async (values: WalkInEntryFormValues) => {
     // Validate provider is accepting
@@ -170,7 +210,7 @@ export function WalkInEntryForm({
 
   const handleAddAnother = () => {
     setResult(null);
-    reset();
+    reset({ eventTypeId: firstEventTypeId, providerId: initialProviderId });
   };
 
   // Show success state
@@ -246,7 +286,7 @@ export function WalkInEntryForm({
           </datalist>
         )}
         {errors.customerName ? (
-          <p className="tbk-error">{errors.customerName.message}</p>
+          <p className="tbk-error" role="alert">{errors.customerName.message}</p>
         ) : null}
       </div>
 
@@ -273,8 +313,16 @@ export function WalkInEntryForm({
             type="email"
             className="tbk-input"
             placeholder="email@example.com"
-            {...register("customerEmail")}
+            {...register("customerEmail", {
+              pattern: {
+                value: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
+                message: "Please enter a valid email address",
+              },
+            })}
           />
+          {errors.customerEmail ? (
+            <p className="tbk-error" role="alert">{errors.customerEmail.message}</p>
+          ) : null}
         </div>
       </div>
 
@@ -298,14 +346,14 @@ export function WalkInEntryForm({
           selectedEventType.priceCents > 0 && (
             <p className="tbk-field-hint">
               Price:{" "}
-              {formatPrice(
+              {formatAmount(
                 selectedEventType.priceCents,
-                selectedEventType.currency,
+                selectedEventType.currency ?? "USD",
               )}
             </p>
           )}
         {errors.eventTypeId ? (
-          <p className="tbk-error">{errors.eventTypeId.message}</p>
+          <p className="tbk-error" role="alert">{errors.eventTypeId.message}</p>
         ) : null}
       </div>
 
@@ -328,11 +376,11 @@ export function WalkInEntryForm({
               </option>
             ))}
           </select>
-          {errors.providerId ? (
-            <p className="tbk-error">{errors.providerId.message}</p>
-          ) : null}
         </div>
       )}
+      {errors.providerId ? (
+        <p className="tbk-error" role="alert">{errors.providerId.message}</p>
+      ) : null}
 
       {/* Notes */}
       <div className="tbk-field">
@@ -381,11 +429,4 @@ export function WalkInEntryForm({
       )}
     </form>
   );
-}
-
-/** Format cents to a display price */
-function formatPrice(cents: number, currency?: string): string {
-  const amount = (cents / 100).toFixed(2);
-  const symbol = currency === "GBP" ? "\u00A3" : currency === "EUR" ? "\u20AC" : "$";
-  return `${symbol}${amount}`;
 }

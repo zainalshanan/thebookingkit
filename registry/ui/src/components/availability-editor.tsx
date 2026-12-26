@@ -1,14 +1,13 @@
+"use client";
+
 import React, { useState, useCallback } from "react";
+import type { TimeRange, WeeklySchedule } from "../utils/availability-rules.js";
 import { cn } from "../utils/cn.js";
 
-/** A time range for a day of the week */
-export interface TimeRange {
-  startTime: string; // "HH:mm"
-  endTime: string;   // "HH:mm"
-}
-
-/** Weekly availability schedule */
-export type WeeklySchedule = Record<string, TimeRange[]>;
+// Kept here for existing imports. Server code must import from utils/availability-rules:
+// everything exported from a "use client" file is a client reference there.
+export { scheduleToRRules } from "../utils/availability-rules.js";
+export type { TimeRange, WeeklySchedule } from "../utils/availability-rules.js";
 
 /** Props for the AvailabilityEditor component */
 export interface AvailabilityEditorProps {
@@ -45,7 +44,8 @@ const DAYS_OF_WEEK = [
  *
  * Providers define their available hours for each day of the week.
  * Multiple time ranges per day are supported (e.g., 9-12 and 1-5).
- * Generates RRULE-compatible schedules.
+ * Turn the schedule into RRULE rules for storage with `scheduleToRRules()` from
+ * `utils/availability-rules`, which also works in server code.
  *
  * @example
  * ```tsx
@@ -71,10 +71,7 @@ export function AvailabilityEditor({
     (day: string) => {
       const existing = value[day] ?? [];
       const lastEnd = existing.length > 0 ? existing[existing.length - 1].endTime : "09:00";
-      onChange({
-        ...value,
-        [day]: [...existing, { startTime: lastEnd, endTime: "17:00" }],
-      });
+      onChange({ ...value, [day]: [...existing, nextRange(lastEnd)] });
     },
     [value, onChange],
   );
@@ -113,6 +110,14 @@ export function AvailabilityEditor({
     [value, onChange],
   );
 
+  const hasErrors = DAYS_OF_WEEK.some((day) =>
+    (value[day.key] ?? []).some((range) => rangeError(range) !== null),
+  );
+  const timezoneOptions =
+    !timezone || COMMON_TIMEZONES.includes(timezone)
+      ? COMMON_TIMEZONES
+      : [timezone, ...COMMON_TIMEZONES];
+
   return (
     <div className={cn("tbk-availability-editor", className)} style={style}>
       {timezone && (
@@ -125,7 +130,7 @@ export function AvailabilityEditor({
               className="tbk-timezone-select"
               aria-label="Provider timezone"
             >
-              {COMMON_TIMEZONES.map((tz) => (
+              {timezoneOptions.map((tz) => (
                 <option key={tz} value={tz}>{tz.replace(/_/g, " ")}</option>
               ))}
             </select>
@@ -174,6 +179,9 @@ export function AvailabilityEditor({
                     >
                       &times;
                     </button>
+                    {rangeError(range) && (
+                      <p className="tbk-error" role="alert">{rangeError(range)}</p>
+                    )}
                   </div>
                 ))}
                 <div className="tbk-day-actions">
@@ -205,7 +213,7 @@ export function AvailabilityEditor({
           type="button"
           className="tbk-button-primary"
           onClick={() => onSave(value)}
-          disabled={isSaving}
+          disabled={isSaving || hasErrors}
         >
           {isSaving ? "Saving..." : "Save Availability"}
         </button>
@@ -215,50 +223,27 @@ export function AvailabilityEditor({
 }
 
 /**
- * Convert a WeeklySchedule to RRULE strings for storage.
- *
- * Groups days with the same time ranges into single RRULE strings.
+ * What is wrong with a time range, or null. An end before the start is an
+ * overnight shift and 00:00–00:00 a full day, but any other equal pair is a
+ * mistake the slot engine would read as 24 hours of availability.
  */
-export function scheduleToRRules(
-  schedule: WeeklySchedule,
-): Array<{ rrule: string; startTime: string; endTime: string }> {
-  const dayMap: Record<string, string> = {
-    monday: "MO",
-    tuesday: "TU",
-    wednesday: "WE",
-    thursday: "TH",
-    friday: "FR",
-    saturday: "SA",
-    sunday: "SU",
-  };
-
-  // Group days by their time ranges
-  const groups = new Map<string, { days: string[]; startTime: string; endTime: string }>();
-
-  for (const [dayKey, ranges] of Object.entries(schedule)) {
-    const rruleDay = dayMap[dayKey];
-    if (!rruleDay) continue;
-
-    for (const range of ranges) {
-      const key = `${range.startTime}-${range.endTime}`;
-      const existing = groups.get(key);
-      if (existing) {
-        existing.days.push(rruleDay);
-      } else {
-        groups.set(key, {
-          days: [rruleDay],
-          startTime: range.startTime,
-          endTime: range.endTime,
-        });
-      }
-    }
+function rangeError({ startTime, endTime }: TimeRange): string | null {
+  if (!startTime || !endTime) return "Enter a start and an end time.";
+  if (startTime === endTime && startTime !== "00:00") {
+    return "The start and end time must differ.";
   }
+  return null;
+}
 
-  return Array.from(groups.values()).map((group) => ({
-    rrule: `FREQ=WEEKLY;BYDAY=${group.days.join(",")}`,
-    startTime: group.startTime,
-    endTime: group.endTime,
-  }));
+/** Default range that begins where the previous one ends and stays within the day */
+function nextRange(lastEnd: string): TimeRange {
+  if (!lastEnd || lastEnd >= "23:59") return { startTime: "09:00", endTime: "17:00" };
+  if (lastEnd < "17:00") return { startTime: lastEnd, endTime: "17:00" };
+  const [h, m] = lastEnd.split(":");
+  return {
+    startTime: lastEnd,
+    endTime: h === "23" ? "23:59" : `${String(Number(h) + 1).padStart(2, "0")}:${m}`,
+  };
 }
 
 const COMMON_TIMEZONES = [

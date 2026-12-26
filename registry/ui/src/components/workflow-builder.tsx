@@ -1,4 +1,6 @@
-import React, { useState, useCallback } from "react";
+"use client";
+
+import React, { useRef, useState, useCallback } from "react";
 import { cn } from "../utils/cn.js";
 
 /** Trigger option for the workflow builder */
@@ -13,20 +15,34 @@ export interface ActionTypeOption {
   label: string;
 }
 
-/** A condition in the builder */
+/** A condition in the builder, the shape of the server's `WorkflowCondition` */
 export interface BuilderCondition {
   field: string;
   operator: string;
-  value: string;
+  /** A list for the "in" operator, otherwise a single value */
+  value: string | string[];
 }
 
-/** An action in the builder */
+/**
+ * An action in the builder: its type with the settings next to it, the shape of
+ * the server's `WorkflowAction`, e.g. `{ type: "send_sms", to, body }`. Settings
+ * the builder has no field for (webhook headers) are kept as they are.
+ */
 export interface BuilderAction {
   type: string;
-  config: Record<string, string>;
+  [setting: string]: unknown;
 }
 
-/** The complete workflow form values */
+/** An action as this component saved it up to 0.5.0 */
+export interface LegacyBuilderAction {
+  type: string;
+  config: Record<string, unknown>;
+}
+
+/**
+ * The complete workflow form values. Pass them to `validateWorkflow()` from
+ * `@thebookingkit/server` before storing them.
+ */
 export interface WorkflowFormValues {
   name: string;
   trigger: string;
@@ -47,16 +63,24 @@ export interface WorkflowLogDisplay {
 
 /** Props for the WorkflowBuilder component */
 export interface WorkflowBuilderProps {
-  /** Initial values for editing an existing workflow */
-  initialValues?: Partial<WorkflowFormValues>;
+  /**
+   * Initial values for editing an existing workflow. Actions saved as
+   * `{ type, config }` by earlier versions are read too, and saved flat.
+   */
+  initialValues?: Partial<Omit<WorkflowFormValues, "actions">> & {
+    actions?: Array<BuilderAction | LegacyBuilderAction>;
+  };
   /** Available trigger options */
   triggers?: TriggerOption[];
   /** Available action type options */
   actionTypes?: ActionTypeOption[];
   /** Available condition field options */
   conditionFields?: { value: string; label: string }[];
-  /** Called when the workflow is saved */
-  onSave: (values: WorkflowFormValues) => void;
+  /**
+   * Called when the workflow is saved. If it returns a promise, the form stays
+   * locked until it settles and a rejection is shown.
+   */
+  onSave: (values: WorkflowFormValues) => void | Promise<void>;
   /** Called when cancelled */
   onCancel?: () => void;
   /** Execution history logs */
@@ -75,7 +99,11 @@ const DEFAULT_TRIGGERS: TriggerOption[] = [
   { value: "before_event", label: "Before Event Start" },
   { value: "after_event", label: "After Event End" },
   { value: "payment_received", label: "Payment Received" },
+  { value: "payment_failed", label: "Payment Failed" },
+  { value: "deposit_collected", label: "Deposit Collected" },
+  { value: "deposit_refunded", label: "Deposit Refunded" },
   { value: "no_show_confirmed", label: "No-Show Confirmed" },
+  { value: "form_submitted", label: "Form Submitted" },
 ];
 
 const DEFAULT_ACTION_TYPES: ActionTypeOption[] = [
@@ -103,7 +131,13 @@ const DEFAULT_ACTION_TYPES: ActionTypeOption[] = [
  * />
  * ```
  */
-export function WorkflowBuilder({
+export function WorkflowBuilder(props: WorkflowBuilderProps) {
+  // The fields are filled once per workflow: start over when another one is
+  // edited or it finishes loading, but not when the parent merely re-renders.
+  return <WorkflowForm key={JSON.stringify(props.initialValues)} {...props} />;
+}
+
+function WorkflowForm({
   initialValues,
   triggers = DEFAULT_TRIGGERS,
   actionTypes = DEFAULT_ACTION_TYPES,
@@ -123,10 +157,11 @@ export function WorkflowBuilder({
     initialValues?.trigger ?? triggers[0]?.value ?? "",
   );
   const [conditions, setConditions] = useState<BuilderCondition[]>(
-    initialValues?.conditions ?? [],
+    // An unconditional workflow can be stored as {} (the column's default)
+    Array.isArray(initialValues?.conditions) ? initialValues.conditions : [],
   );
   const [actions, setActions] = useState<BuilderAction[]>(
-    initialValues?.actions ?? [{ type: "send_email", config: {} }],
+    initialValues?.actions?.map(flattenAction) ?? [{ type: "send_email" }],
   );
   const [isActive, setIsActive] = useState(initialValues?.isActive ?? true);
 
@@ -153,7 +188,7 @@ export function WorkflowBuilder({
   const addAction = useCallback(() => {
     setActions((prev) => [
       ...prev,
-      { type: actionTypes[0]?.value ?? "send_email", config: {} },
+      { type: actionTypes[0]?.value ?? "send_email" },
     ]);
   }, [actionTypes]);
 
@@ -161,33 +196,54 @@ export function WorkflowBuilder({
     setActions((prev) => prev.filter((_, i) => i !== index));
   }, []);
 
-  const updateAction = useCallback(
-    (index: number, updates: Partial<BuilderAction>) => {
-      setActions((prev) =>
-        prev.map((a, i) => (i === index ? { ...a, ...updates } : a)),
-      );
-    },
-    [],
-  );
+  // Another type has other settings, so nothing is carried over
+  const changeActionType = useCallback((index: number, type: string) => {
+    setActions((prev) => prev.map((a, i) => (i === index ? { type } : a)));
+  }, []);
 
   const updateActionConfig = useCallback(
     (index: number, key: string, value: string) => {
       setActions((prev) =>
-        prev.map((a, i) =>
-          i === index ? { ...a, config: { ...a.config, [key]: value } } : a,
-        ),
+        prev.map((a, i) => (i === index ? { ...a, [key]: value } : a)),
       );
     },
     [],
   );
 
-  const handleSubmit = useCallback(
-    (e: React.FormEvent) => {
-      e.preventDefault();
-      onSave({ name, trigger, conditions, actions, isActive });
-    },
-    [name, trigger, conditions, actions, isActive, onSave],
-  );
+  const [error, setError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const inFlight = useRef(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (inFlight.current) return;
+
+    const invalid = actions.findIndex((action) => actionProblem(action) !== null);
+    if (invalid !== -1) {
+      setError(`Action ${invalid + 1} ${actionProblem(actions[invalid])}`);
+      return;
+    }
+
+    inFlight.current = true;
+    setIsSaving(true);
+    setError(null);
+    try {
+      await onSave({
+        name,
+        trigger,
+        conditions: conditions.map(normalizeCondition),
+        actions,
+        isActive,
+      });
+    } catch (err) {
+      setError(
+        err instanceof Error && err.message ? err.message : "The workflow could not be saved.",
+      );
+    } finally {
+      inFlight.current = false;
+      setIsSaving(false);
+    }
+  };
 
   return (
     <div className={cn("tbk-workflow-builder", className)} style={style}>
@@ -213,6 +269,7 @@ export function WorkflowBuilder({
           <legend className="tbk-legend">1. Trigger</legend>
           <select
             className="tbk-select"
+            aria-label="Trigger"
             value={trigger}
             onChange={(e) => setTrigger(e.target.value)}
           >
@@ -231,6 +288,7 @@ export function WorkflowBuilder({
             <div key={idx} className="tbk-condition-row">
               <select
                 className="tbk-select"
+                aria-label={`Condition ${idx + 1} field`}
                 value={condition.field}
                 onChange={(e) =>
                   updateCondition(idx, { field: e.target.value })
@@ -245,6 +303,7 @@ export function WorkflowBuilder({
 
               <select
                 className="tbk-select"
+                aria-label={`Condition ${idx + 1} operator`}
                 value={condition.operator}
                 onChange={(e) =>
                   updateCondition(idx, { operator: e.target.value })
@@ -253,22 +312,31 @@ export function WorkflowBuilder({
                 <option value="equals">equals</option>
                 <option value="not_equals">not equals</option>
                 <option value="contains">contains</option>
+                <option value="in">is one of</option>
               </select>
 
               <input
                 type="text"
                 className="tbk-input"
-                value={condition.value}
+                value={
+                  Array.isArray(condition.value)
+                    ? condition.value.join(", ")
+                    : condition.value
+                }
                 onChange={(e) =>
                   updateCondition(idx, { value: e.target.value })
                 }
-                placeholder="Value"
+                placeholder={
+                  condition.operator === "in" ? "Values, separated by commas" : "Value"
+                }
+                aria-label={`Condition ${idx + 1} value`}
               />
 
               <button
                 type="button"
                 className="tbk-button-danger"
                 onClick={() => removeCondition(idx)}
+                aria-label={`Remove condition ${idx + 1}`}
               >
                 Remove
               </button>
@@ -291,13 +359,9 @@ export function WorkflowBuilder({
               <div className="tbk-action-header">
                 <select
                   className="tbk-select"
+                  aria-label={`Action ${idx + 1} type`}
                   value={action.type}
-                  onChange={(e) =>
-                    updateAction(idx, {
-                      type: e.target.value,
-                      config: {},
-                    })
-                  }
+                  onChange={(e) => changeActionType(idx, e.target.value)}
                 >
                   {actionTypes.map((at) => (
                     <option key={at.value} value={at.value}>
@@ -311,6 +375,7 @@ export function WorkflowBuilder({
                     type="button"
                     className="tbk-button-danger"
                     onClick={() => removeAction(idx)}
+                    aria-label={`Remove action ${idx + 1}`}
                   >
                     Remove
                   </button>
@@ -324,7 +389,8 @@ export function WorkflowBuilder({
                     type="text"
                     className="tbk-input"
                     placeholder="To (customer, host, or email)"
-                    value={action.config.to ?? ""}
+                    aria-label={`Action ${idx + 1} recipient`}
+                    value={setting(action, "to")}
                     onChange={(e) =>
                       updateActionConfig(idx, "to", e.target.value)
                     }
@@ -333,7 +399,8 @@ export function WorkflowBuilder({
                     type="text"
                     className="tbk-input"
                     placeholder="Subject"
-                    value={action.config.subject ?? ""}
+                    aria-label={`Action ${idx + 1} subject`}
+                    value={setting(action, "subject")}
                     onChange={(e) =>
                       updateActionConfig(idx, "subject", e.target.value)
                     }
@@ -341,7 +408,8 @@ export function WorkflowBuilder({
                   <textarea
                     className="tbk-textarea"
                     placeholder="Body template (use {booking.title}, {attendee.name}, etc.)"
-                    value={action.config.body ?? ""}
+                    aria-label={`Action ${idx + 1} body`}
+                    value={setting(action, "body")}
                     onChange={(e) =>
                       updateActionConfig(idx, "body", e.target.value)
                     }
@@ -355,7 +423,8 @@ export function WorkflowBuilder({
                     type="text"
                     className="tbk-input"
                     placeholder="To (phone number or field key)"
-                    value={action.config.to ?? ""}
+                    aria-label={`Action ${idx + 1} recipient`}
+                    value={setting(action, "to")}
                     onChange={(e) =>
                       updateActionConfig(idx, "to", e.target.value)
                     }
@@ -363,7 +432,8 @@ export function WorkflowBuilder({
                   <textarea
                     className="tbk-textarea"
                     placeholder="Message template"
-                    value={action.config.body ?? ""}
+                    aria-label={`Action ${idx + 1} message`}
+                    value={setting(action, "body")}
                     onChange={(e) =>
                       updateActionConfig(idx, "body", e.target.value)
                     }
@@ -377,7 +447,8 @@ export function WorkflowBuilder({
                     type="url"
                     className="tbk-input"
                     placeholder="Webhook URL"
-                    value={action.config.url ?? ""}
+                    aria-label={`Action ${idx + 1} webhook URL`}
+                    value={setting(action, "url")}
                     onChange={(e) =>
                       updateActionConfig(idx, "url", e.target.value)
                     }
@@ -389,7 +460,8 @@ export function WorkflowBuilder({
                 <div className="tbk-action-config">
                   <select
                     className="tbk-select"
-                    value={action.config.status ?? ""}
+                    aria-label={`Action ${idx + 1} status`}
+                    value={setting(action, "status")}
                     onChange={(e) =>
                       updateActionConfig(idx, "status", e.target.value)
                     }
@@ -424,10 +496,16 @@ export function WorkflowBuilder({
           </label>
         </div>
 
+        {error && (
+          <div className="tbk-alert tbk-alert-error" role="alert">
+            {error}
+          </div>
+        )}
+
         {/* Submit */}
         <div className="tbk-form-actions">
-          <button type="submit" className="tbk-button-primary">
-            Save Workflow
+          <button type="submit" className="tbk-button-primary" disabled={isSaving}>
+            {isSaving ? "Saving..." : "Save Workflow"}
           </button>
           {onCancel && (
             <button
@@ -478,4 +556,55 @@ export function WorkflowBuilder({
       )}
     </div>
   );
+}
+
+/** A setting as text for its form field */
+function setting(action: BuilderAction, key: string): string {
+  const value = action[key];
+  return typeof value === "string" ? value : "";
+}
+
+/** Read an action saved as `{ type, config }` as well as a flat one */
+function flattenAction(action: BuilderAction | LegacyBuilderAction): BuilderAction {
+  const { config, ...rest } = action;
+  return typeof config === "object" && config !== null ? { ...config, ...rest } : { ...action };
+}
+
+/** "is one of" takes a list; the other operators a single value */
+function normalizeCondition(condition: BuilderCondition): BuilderCondition {
+  const { operator, value } = condition;
+  if (operator === "in" && !Array.isArray(value)) {
+    return { ...condition, value: value.split(",").map((v) => v.trim()).filter(Boolean) };
+  }
+  if (operator !== "in" && Array.isArray(value)) {
+    return { ...condition, value: value.join(", ") };
+  }
+  return condition;
+}
+
+/** What a built-in action still needs, by the same rules the server applies */
+function actionProblem(action: BuilderAction): string | null {
+  const config = {
+    to: setting(action, "to"),
+    subject: setting(action, "subject"),
+    body: setting(action, "body"),
+    url: setting(action, "url"),
+    status: setting(action, "status"),
+  };
+  switch (action.type) {
+    case "send_email":
+      return config.to && config.subject && config.body
+        ? null
+        : "needs a recipient, a subject and a body.";
+    case "send_sms":
+      return config.to && config.body ? null : "needs a recipient and a message.";
+    case "fire_webhook":
+      return /^https:\/\/./i.test(config.url)
+        ? null
+        : "needs a webhook URL that starts with https://";
+    case "update_status":
+      return config.status ? null : "needs a status.";
+    default:
+      return null;
+  }
 }

@@ -23,8 +23,10 @@ export interface ComponentRegistryEntry {
   dependencies: string[];
   /** npm packages the component requires (beyond react) */
   npmDependencies: Record<string, string>;
+  /** npm packages needed only to type-check the component */
+  npmDevDependencies?: Record<string, string>;
   /** Category for grouping */
-  category: "customer" | "admin" | "payment" | "routing" | "team" | "embed" | "walk-in" | "kiosk" | "utility";
+  category: "customer" | "admin" | "payment" | "routing" | "team" | "embed" | "walk-in" | "kiosk" | "hook" | "utility";
 }
 
 // ---------------------------------------------------------------------------
@@ -39,7 +41,7 @@ export const COMPONENT_REGISTRY: ComponentRegistryEntry[] = [
     description: "Date picker for selecting a booking date",
     sourcePath: "components/booking-calendar.tsx",
     dependencies: [],
-    npmDependencies: { "react-day-picker": "^9.6.0", "date-fns": "^3.6.0" },
+    npmDependencies: { "react-day-picker": "^9.6.0", "date-fns": "^4.4.0" },
     category: "customer",
   },
   {
@@ -65,7 +67,7 @@ export const COMPONENT_REGISTRY: ComponentRegistryEntry[] = [
     displayName: "BookingConfirmation",
     description: "Success screen after a booking is created",
     sourcePath: "components/booking-confirmation.tsx",
-    dependencies: [],
+    dependencies: ["booking-questions"],
     npmDependencies: {},
     category: "customer",
   },
@@ -111,7 +113,8 @@ export const COMPONENT_REGISTRY: ComponentRegistryEntry[] = [
     description: "Calendar view of all bookings for a provider",
     sourcePath: "components/admin-schedule-view.tsx",
     dependencies: ["booking-status-badge"],
-    npmDependencies: { "react-big-calendar": "^1.8.7", "date-fns": "^3.6.0" },
+    npmDependencies: { "react-big-calendar": "^1.8.7", "date-fns": "^4.4.0" },
+    npmDevDependencies: { "@types/react-big-calendar": "^1.8.9" },
     category: "admin",
   },
   {
@@ -119,7 +122,7 @@ export const COMPONENT_REGISTRY: ComponentRegistryEntry[] = [
     displayName: "BookingLifecycleActions",
     description: "Confirm/reject/cancel/no-show action buttons",
     sourcePath: "components/booking-lifecycle-actions.tsx",
-    dependencies: [],
+    dependencies: ["booking-status-badge"],
     npmDependencies: {},
     category: "admin",
   },
@@ -155,6 +158,15 @@ export const COMPONENT_REGISTRY: ComponentRegistryEntry[] = [
     displayName: "PaymentHistory",
     description: "Payment history table with filtering and revenue summary",
     sourcePath: "components/payment-history.tsx",
+    dependencies: [],
+    npmDependencies: {},
+    category: "payment",
+  },
+  {
+    name: "event-type-deposit-fields",
+    displayName: "EventTypeDepositFields",
+    description: "Fieldset for a fixed or percentage deposit per event type",
+    sourcePath: "components/event-type-deposit-fields.tsx",
     dependencies: [],
     npmDependencies: {},
     category: "payment",
@@ -229,7 +241,7 @@ export const COMPONENT_REGISTRY: ComponentRegistryEntry[] = [
     description: "Form for adding walk-in customers to the queue",
     sourcePath: "components/walk-in-entry-form.tsx",
     dependencies: [],
-    npmDependencies: {},
+    npmDependencies: { "react-hook-form": "^7.54.0" },
     category: "walk-in",
   },
   {
@@ -281,10 +293,11 @@ export const COMPONENT_REGISTRY: ComponentRegistryEntry[] = [
   {
     name: "kiosk-calendar",
     displayName: "KioskCalendar",
-    description: "Multi-provider day/week calendar with drag-and-drop rescheduling and off-hours dimming",
+    description: "Multi-provider day, 3-day and week calendar with drag-and-drop rescheduling and off-hours dimming",
     sourcePath: "components/kiosk-calendar.tsx",
     dependencies: ["booking-status-badge"],
-    npmDependencies: { "react-big-calendar": "^1.8.7", "date-fns": "^3.6.0" },
+    npmDependencies: { "react-big-calendar": "^1.8.7", "date-fns": "^4.4.0" },
+    npmDevDependencies: { "@types/react-big-calendar": "^1.8.9" },
     category: "kiosk",
   },
   {
@@ -299,7 +312,7 @@ export const COMPONENT_REGISTRY: ComponentRegistryEntry[] = [
   {
     name: "kiosk-shell",
     displayName: "KioskShell",
-    description: "Full-screen kiosk shell with header and provider tabs",
+    description: "Full-screen kiosk shell with a header, fullscreen mode and optional PIN",
     sourcePath: "components/kiosk-shell.tsx",
     dependencies: ["kiosk-calendar", "kiosk-settings-panel"],
     npmDependencies: {},
@@ -311,8 +324,27 @@ export const COMPONENT_REGISTRY: ComponentRegistryEntry[] = [
     description: "Form for adding break or block-off periods to the schedule",
     sourcePath: "components/break-block-form.tsx",
     dependencies: [],
-    npmDependencies: {},
+    npmDependencies: { "react-hook-form": "^7.54.0" },
     category: "kiosk",
+  },
+  // Hooks
+  {
+    name: "use-availability",
+    displayName: "useAvailability",
+    description: "Hook that loads available slots for a provider and date",
+    sourcePath: "hooks/use-availability.ts",
+    dependencies: [],
+    npmDependencies: {},
+    category: "hook",
+  },
+  {
+    name: "use-provider",
+    displayName: "useProvider",
+    description: "Hook that loads the signed-in provider's profile",
+    sourcePath: "hooks/use-provider.ts",
+    dependencies: [],
+    npmDependencies: {},
+    category: "hook",
   },
 ];
 
@@ -341,39 +373,17 @@ export function findComponent(
 export function resolveComponentDependencies(name: string): string[] {
   const resolved = new Set<string>();
   const visiting = new Set<string>();
-  const queue = [name];
 
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    if (resolved.has(current)) continue;
-    if (visiting.has(current)) {
-      // Circular dependency detected — skip to avoid infinite loop.
-      console.warn(`Circular dependency detected for component "${current}", skipping.`);
-      continue;
-    }
-
+  const visit = (current: string): void => {
     const entry = findComponent(current);
-    if (!entry) continue;
-
+    if (!entry || visiting.has(current)) return;
     visiting.add(current);
-
-    for (const dep of entry.dependencies) {
-      if (!resolved.has(dep)) {
-        queue.unshift(dep);
-      }
-    }
-
+    entry.dependencies.forEach(visit);
     resolved.add(current);
-    visiting.delete(current);
-  }
+  };
+  visit(name);
 
-  const result = [...resolved];
-  const idx = result.indexOf(name);
-  if (idx > -1) {
-    result.splice(idx, 1);
-    result.push(name);
-  }
-  return result;
+  return [...resolved];
 }
 
 /**

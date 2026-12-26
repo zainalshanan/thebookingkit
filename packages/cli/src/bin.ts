@@ -4,41 +4,56 @@
  * The Booking Kit CLI — add components, scaffold configs, run migrations.
  *
  * Usage:
- *   npx thebookingkit init          Scaffold thebookingkit.config.ts and .env.local
- *   npx thebookingkit add <name>    Add one or more components to your project
- *   npx thebookingkit list          List all available components
- *   npx thebookingkit diff          Show locally modified components
- *   npx thebookingkit update        Re-fetch components from the registry
- *   npx thebookingkit doctor        Health-check your Booking Kit setup
- *   npx thebookingkit migrate       Run pending database migrations
+ *   npx @thebookingkit/cli init           Scaffold thebookingkit.config.ts and .env.local
+ *   npx @thebookingkit/cli add <name>     Add one or more components to your project
+ *   npx @thebookingkit/cli list           List all available components
+ *   npx @thebookingkit/cli diff           Show locally modified components
+ *   npx @thebookingkit/cli update         Re-fetch components from the registry
+ *   npx @thebookingkit/cli doctor         Health-check your Booking Kit setup
+ *   npx @thebookingkit/cli migrate        Apply the @thebookingkit/db SQL migrations
  */
 
-import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as readline from "node:readline";
 import { Command } from "commander";
-
-const __cliDir = dirname(fileURLToPath(import.meta.url));
-const pkg = JSON.parse(readFileSync(join(__cliDir, "../package.json"), "utf-8")) as { version: string; name: string };
 import {
+  COMPONENT_REGISTRY,
   findComponent,
-  resolveComponentDependencies,
   listComponents,
+  type ComponentRegistryEntry,
 } from "./registry.js";
 import {
-  createManifestEntry,
+  checksumOf,
   hasLocalModifications,
   getDefaultManifest,
   validateManifest,
   type BookingKitManifest,
 } from "./manifest.js";
 import { generateThebookingkitConfig, generateEnvTemplate } from "./config.js";
+import { REGISTRY_BASE_URL, parseRegistryUrl } from "./fetch.js";
+import { Installer, installedFile, type InstallResult } from "./installer.js";
+import {
+  CliError,
+  defaultComponentsDir,
+  detectPackageManager,
+  importFromProject,
+  installCommand,
+  isInside,
+  readDatabaseUrl,
+  readPackageJson,
+  sourceRoot,
+} from "./project.js";
+
+const __cliDir = dirname(fileURLToPath(import.meta.url));
+const pkg = JSON.parse(readFileSync(join(__cliDir, "../package.json"), "utf-8")) as { version: string; name: string };
 
 const MANIFEST_FILE = ".thebookingkit-manifest.json";
-const DEFAULT_COMPONENTS_DIR = "src/components/thebookingkit";
-const REGISTRY_BASE_URL = "https://docs.thebookingkit.dev/registry";
+
+/** Creates the tables without a drizzle.config.ts, which a new project does not have. */
+const CREATE_TABLES_COMMAND =
+  "npx drizzle-kit push --dialect postgresql --schema node_modules/@thebookingkit/db/dist/schema/index.js --url <DATABASE_URL>";
 
 const program = new Command();
 
@@ -78,34 +93,6 @@ function createSpinner(label: string): { stop: (finalMsg?: string) => void } {
       if (finalMsg) process.stdout.write(`${finalMsg}\n`);
     },
   };
-}
-
-// ---------------------------------------------------------------------------
-// Package manager detection
-// ---------------------------------------------------------------------------
-
-/**
- * Detect the active package manager by checking for lockfiles in `cwd`.
- *
- * @param cwd - Project root directory
- * @returns The package manager name
- */
-function detectPackageManager(cwd: string): "pnpm" | "yarn" | "bun" | "npm" {
-  if (existsSync(join(cwd, "pnpm-lock.yaml"))) return "pnpm";
-  if (existsSync(join(cwd, "yarn.lock"))) return "yarn";
-  if (existsSync(join(cwd, "bun.lockb"))) return "bun";
-  return "npm";
-}
-
-/**
- * Return the install subcommand for a given package manager.
- *
- * @param pm - Package manager name
- * @returns Install subcommand string
- */
-function installCommand(pm: "pnpm" | "yarn" | "bun" | "npm"): string {
-  if (pm === "npm") return "npm install";
-  return `${pm} add`;
 }
 
 // ---------------------------------------------------------------------------
@@ -164,6 +151,63 @@ function writeManifest(manifestPath: string, manifest: BookingKitManifest): void
 }
 
 // ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+/** Resolve a components directory, refusing one outside the project. */
+function resolveComponentsDir(cwd: string, dir: string): string {
+  const path = resolve(cwd, dir);
+  if (!isInside(cwd, path)) {
+    throw new CliError(
+      `Invalid components directory: "${dir}" resolves outside the current working directory.`,
+    );
+  }
+  return path;
+}
+
+/** Warn when the command is probably being run from the wrong directory. */
+function warnWithoutPackageJson(cwd: string): void {
+  if (!readPackageJson(cwd)) {
+    console.warn(`Warning: no package.json in ${cwd}. Run this from your project root.`);
+  }
+}
+
+/**
+ * Print the install command for every npm package the written files need and
+ * the project does not declare yet.
+ */
+function reportPackages(cwd: string, results: InstallResult[]): void {
+  const projectPkg = readPackageJson(cwd) as
+    | { dependencies?: object; devDependencies?: object; peerDependencies?: object }
+    | undefined;
+  const declared = {
+    ...projectPkg?.peerDependencies,
+    ...projectPkg?.devDependencies,
+    ...projectPkg?.dependencies,
+  };
+
+  const written = results.filter((r) => r.status !== "modified" && r.status !== "untracked");
+  const imported = new Set(["@thebookingkit/core", ...written.flatMap((r) => r.packages)]);
+  for (const name of ["react", "react-dom", "next"]) imported.delete(name);
+
+  const ranges = Object.assign({}, ...COMPONENT_REGISTRY.map((c) => c.npmDependencies)) as Record<string, string>;
+  const missing = [...imported]
+    .filter((name) => !Object.hasOwn(declared, name))
+    .map((name) => (ranges[name] ? `${name}@${ranges[name]}` : name));
+  const missingDev = Object.entries(
+    Object.assign({}, ...written.map((r) => findComponent(r.name)?.npmDevDependencies)) as Record<string, string>,
+  )
+    .filter(([name]) => !Object.hasOwn(declared, name))
+    .map(([name, range]) => `${name}@${range}`);
+
+  if (missing.length === 0 && missingDev.length === 0) return;
+  const pm = detectPackageManager(cwd);
+  console.log("\nInstall required dependencies:");
+  if (missing.length > 0) console.log(`  ${installCommand(pm, missing)}`);
+  if (missingDev.length > 0) console.log(`  ${installCommand(pm, missingDev, true)}`);
+}
+
+// ---------------------------------------------------------------------------
 // init
 // ---------------------------------------------------------------------------
 
@@ -174,6 +218,8 @@ program
   .option("--jobs <adapter>", "Job adapter (inngest, trigger, bullmq, none)")
   .option("--email <adapter>", "Email adapter (resend, sendgrid, ses, none)")
   .action(async (options) => {
+    warnWithoutPackageJson(resolve("."));
+
     // Determine whether we need interactive prompts.
     const isInteractive = !options.auth && !options.jobs && !options.email;
 
@@ -208,12 +254,15 @@ program
     }
 
     const configPath = resolve("thebookingkit.config.ts");
+    const componentsDirName = defaultComponentsDir(resolve("."));
     if (existsSync(configPath)) {
       console.log("thebookingkit.config.ts already exists, skipping.");
     } else {
       let content: string;
       try {
         content = generateThebookingkitConfig({
+          componentsDir: componentsDirName,
+          typesOutput: `${sourceRoot(resolve("."))}types/thebookingkit.ts`,
           authAdapter: auth as Parameters<typeof generateThebookingkitConfig>[0]["authAdapter"],
           jobAdapter: jobs as Parameters<typeof generateThebookingkitConfig>[0]["jobAdapter"],
           emailAdapter: email as Parameters<typeof generateThebookingkitConfig>[0]["emailAdapter"],
@@ -278,18 +327,18 @@ program
       }
     }
 
-    const componentsDir = resolve(DEFAULT_COMPONENTS_DIR);
+    const componentsDir = resolveComponentsDir(resolve("."), componentsDirName);
     if (!existsSync(componentsDir)) {
       try {
         mkdirSync(componentsDir, { recursive: true });
       } catch (err) {
         console.error(
-          `Failed to create ${DEFAULT_COMPONENTS_DIR}/: ${err instanceof Error ? err.message : String(err)}\n` +
+          `Failed to create ${componentsDirName}/: ${err instanceof Error ? err.message : String(err)}\n` +
           `Check that you have write permission in this directory.`,
         );
         process.exit(1);
       }
-      console.log(`Created ${DEFAULT_COMPONENTS_DIR}/`);
+      console.log(`Created ${componentsDirName}/`);
     }
 
     const manifestPath = resolve(MANIFEST_FILE);
@@ -300,8 +349,10 @@ program
 
     console.log("\nThe Booking Kit initialized! Next steps:");
     console.log("  1. Update .env.local with your database URL");
-    console.log("  2. Run: npx thebookingkit add booking-calendar");
-    console.log("  3. Run: npx thebookingkit migrate");
+    console.log("  2. Run: npx @thebookingkit/cli add booking-calendar");
+    const install = installCommand(detectPackageManager(resolve(".")), ["@thebookingkit/db", "drizzle-kit"]);
+    console.log(`  3. Create the tables: ${install}, then\n     ${CREATE_TABLES_COMMAND}`);
+    console.log("  4. Add constraints and triggers: npx @thebookingkit/cli migrate");
   });
 
 // ---------------------------------------------------------------------------
@@ -312,224 +363,81 @@ program
   .command("add")
   .argument("<components...>", "Component name(s) (e.g., booking-calendar time-slot-picker)")
   .description("Add one or more Booking Kit components to your project")
-  .option("-d, --dir <path>", "Components directory", DEFAULT_COMPONENTS_DIR)
-  .option("-f, --force", "Overwrite existing files", false)
+  .option("-d, --dir <path>", "Components directory (default: componentsDir from thebookingkit.config.ts)")
+  .option("-f, --force", "Overwrite the named components even if they already exist or were modified", false)
   .option("--registry <url>", "Registry URL", REGISTRY_BASE_URL)
   .option("--dry-run", "Show what would be written without writing any files", false)
-  .action(async (componentNames: string[], options) => {
-    const isDryRun: boolean = options.dryRun as boolean;
-
-    // Validate registry URL — only https:// is permitted.
-    const registryUrl: string = options.registry as string;
-    if (!registryUrl.startsWith("https://")) {
-      console.error(
-        `Invalid --registry URL "${registryUrl}": only https:// URLs are permitted.`,
-      );
-      process.exit(1);
-    }
+  .action(async (
+    componentNames: string[],
+    options: { dir?: string; force: boolean; registry: string; dryRun: boolean },
+  ) => {
+    const cwd = resolve(".");
+    const registryUrl = parseRegistryUrl(options.registry);
 
     // Validate all requested component names before doing any work.
-    for (const componentName of componentNames) {
-      const entry = findComponent(componentName);
-      if (!entry) {
-        console.error(`Unknown component: "${componentName}"`);
-        console.error("Run 'npx thebookingkit list' to see available components.");
-        process.exit(1);
+    const requested = componentNames.map((name) => {
+      const component = findComponent(name);
+      if (!component) {
+        throw new CliError(
+          `Unknown component: "${name}"\n` +
+          "Run 'npx @thebookingkit/cli list' to see available components.",
+        );
       }
-    }
+      return component.sourcePath;
+    });
 
-    // Collect the deduplicated install list across all requested components.
-    const installSet = new Set<string>();
-    for (const componentName of componentNames) {
-      for (const dep of resolveComponentDependencies(componentName)) {
-        installSet.add(dep);
-      }
-    }
-    const toInstall = [...installSet];
-
-    if (toInstall.length > componentNames.length) {
-      const extraDeps = toInstall.filter((n) => !componentNames.includes(n));
-      console.log(
-        `Installing ${componentNames.join(", ")} with ${extraDeps.length} dependenc${extraDeps.length === 1 ? "y" : "ies"}: ${extraDeps.join(", ")}`,
-      );
-    }
-
-    if (isDryRun) {
-      console.log("[dry-run] The following files would be written:");
-    }
-
-    // Load manifest
     const manifestPath = resolve(MANIFEST_FILE);
-    const manifest: BookingKitManifest = readManifest(manifestPath);
+    const manifest = readManifest(manifestPath);
+    const dir = resolveComponentsDir(cwd, options.dir ?? defaultComponentsDir(cwd));
+    warnWithoutPackageJson(cwd);
 
-    const componentsDir = resolve(options.dir as string);
-    const cwd = resolve(".");
-    if (!componentsDir.startsWith(cwd + "/") && componentsDir !== cwd) {
-      console.error(
-        `Invalid --dir path: "${options.dir as string}" resolves outside the current working directory.`,
-      );
-      process.exit(1);
-    }
-    if (!isDryRun && !existsSync(componentsDir)) {
-      try {
-        mkdirSync(componentsDir, { recursive: true });
-      } catch (err) {
-        console.error(
-          `Failed to create components directory: ${err instanceof Error ? err.message : String(err)}\n` +
-          `Check that you have write permission in this directory.`,
-        );
-        process.exit(1);
-      }
-    }
-
-    // Collect all npm deps needed
-    const allNpmDeps: Record<string, string> = {};
-
-    // Determine which components actually need to be fetched (skip locally
-    // modified ones unless --force is used). Build fetch tasks for parallelism.
-    type FetchTask = {
-      name: string;
-      comp: ReturnType<typeof findComponent> & object;
-      destPath: string;
-    };
-
-    const tasks: FetchTask[] = [];
-
-    for (const name of toInstall) {
-      const comp = findComponent(name);
-      if (!comp) {
-        console.error(
-          `Component "${name}" was listed as a dependency but is not in the registry.`,
-        );
-        process.exit(1);
-      }
-      const destPath = join(componentsDir, `${name}.tsx`);
-
-      if (existsSync(destPath) && !options.force) {
-        const existing = manifest.components[name];
-        if (existing) {
-          const currentChecksum = sha256(readFileSync(destPath, "utf-8"));
-          if (hasLocalModifications(existing, currentChecksum)) {
-            console.log(`Skipping ${name} (locally modified). Use --force to overwrite.`);
-            continue;
-          }
-        }
-      }
-
-      // Collect npm deps eagerly (we know the component exists).
-      Object.assign(allNpmDeps, comp.npmDependencies);
-
-      if (isDryRun) {
-        const relDest = relative(cwd, destPath);
-        console.log(`  [dry-run] Would write: ${relDest}`);
-        continue;
-      }
-
-      tasks.push({ name, comp, destPath });
-    }
-
-    if (!isDryRun && tasks.length > 0) {
-      // Fetch all component sources in parallel.
-      const spinner = createSpinner(
-        tasks.length === 1
-          ? `Fetching ${tasks[0].name}`
-          : `Fetching ${tasks.length} components`,
-      );
-
-      type FetchResult =
-        | { name: string; destPath: string; source: string; comp: FetchTask["comp"] }
-        | { name: string; error: Error };
-
-      const results = await Promise.all(
-        tasks.map(async ({ name, comp, destPath }): Promise<FetchResult> => {
-          try {
-            const source = await fetchComponentSource(comp.sourcePath, registryUrl);
-            return { name, destPath, source, comp };
-          } catch (err) {
-            return { name, error: err instanceof Error ? err : new Error(String(err)) };
-          }
-        }),
-      );
-
+    const installer = new Installer({
+      cwd,
+      manifest,
+      registryUrl,
+      version: pkg.version,
+      dryRun: options.dryRun,
+    });
+    const spinner = createSpinner(
+      componentNames.length > 3
+        ? `Fetching ${componentNames.length} components`
+        : `Fetching ${componentNames.join(", ")}`,
+    );
+    try {
+      await installer.install(requested, {
+        dir,
+        force: options.force,
+        relocate: options.dir !== undefined,
+        companions: true,
+      });
+    } finally {
       spinner.stop();
-
-      for (const result of results) {
-        if ("error" in result) {
-          // Persist what we have so far before bailing.
-          writeManifest(manifestPath, manifest);
-          const suggestion = result.error.message.includes("404")
-            ? "Run 'npx thebookingkit list' to verify the component name."
-            : result.error.message.includes("fetch") || result.error.message.toLowerCase().includes("network")
-            ? "Check your internet connection and retry."
-            : "Check your internet connection or retry. Run 'npx thebookingkit list' to verify the component name.";
-          console.error(`Failed to fetch ${result.name}: ${result.error.message}`);
-          console.error(`Suggestion: ${suggestion}`);
-          process.exit(1);
-        }
-
-        const { name, destPath, source, comp } = result;
-
-        // Write file
-        const dir = dirname(destPath);
-        if (!existsSync(dir)) {
-          try {
-            mkdirSync(dir, { recursive: true });
-          } catch (err) {
-            console.error(
-              `Failed to create directory ${dir}: ${err instanceof Error ? err.message : String(err)}\n` +
-              `Check that you have write permission.`,
-            );
-            process.exit(1);
-          }
-        }
-        try {
-          writeFileSync(destPath, source);
-        } catch (err) {
-          console.error(
-            `Failed to write ${destPath}: ${err instanceof Error ? err.message : String(err)}\n` +
-            `Check that you have write permission.`,
-          );
-          process.exit(1);
-        }
-
-        // Update manifest with relative path
-        const checksum = sha256(source);
-        const relativeDest = relative(cwd, destPath);
-        manifest.components[name] = createManifestEntry(
-          name,
-          pkg.version,
-          relativeDest,
-          checksum,
-        );
-
-        // Collect npm deps
-        Object.assign(allNpmDeps, comp.npmDependencies);
-
-        console.log(`  Added ${name}.tsx`);
-      }
-
-      // Save manifest
-      writeManifest(manifestPath, manifest);
+      if (!options.dryRun && installer.results.size > 0) writeManifest(manifestPath, manifest);
     }
 
-    if (isDryRun) {
+    const results = [...installer.results.entries()];
+    if (options.dryRun) console.log("[dry-run] The following files would be written:");
+    for (const [path, { name, path: file, status }] of results) {
+      if (status === "modified" || status === "untracked") {
+        const reason = status === "modified" ? "locally modified" : `${file} already exists`;
+        console.log(
+          requested.includes(path)
+            ? `Skipping ${name} (${reason}). Use --force to overwrite.`
+            : `  Kept ${file} (${reason})`,
+        );
+      } else if (options.dryRun) {
+        if (status !== "unchanged") console.log(`  [dry-run] Would write: ${file}`);
+      } else {
+        const verb = { added: "Added", updated: "Updated", unchanged: "Already up to date:" }[status];
+        console.log(`  ${verb} ${file}`);
+      }
+    }
+
+    if (options.dryRun) {
       console.log("[dry-run] No files were written.");
       return;
     }
-
-    // Report npm deps with the correct package manager command.
-    const pm = detectPackageManager(cwd);
-    const installCmd = installCommand(pm);
-    const depsToInstall = Object.entries(allNpmDeps);
-    if (depsToInstall.length > 0) {
-      console.log("\nInstall required dependencies:");
-      console.log(
-        `  ${installCmd} @thebookingkit/core ${depsToInstall.map(([n, v]) => `${n}@${v}`).join(" ")}`,
-      );
-    } else {
-      console.log("\nInstall required dependency:");
-      console.log(`  ${installCmd} @thebookingkit/core`);
-    }
+    reportPackages(cwd, results.map(([, result]) => result));
   });
 
 // ---------------------------------------------------------------------------
@@ -541,18 +449,17 @@ program
   .description("List all available Booking Kit components")
   .option("-c, --category <category>", "Filter by category")
   .option("--json", "Output registry as JSON", false)
-  .action((options) => {
-    const components = options.category
-      ? listComponents(options.category as Parameters<typeof listComponents>[0])
-      : listComponents();
+  .action((options: { category?: string; json: boolean }) => {
+    const categories = [...new Set(COMPONENT_REGISTRY.map((c) => c.category))];
+    if (options.category && !categories.includes(options.category as ComponentRegistryEntry["category"])) {
+      throw new CliError(
+        `Unknown category "${options.category}". Available: ${categories.join(", ")}.`,
+      );
+    }
+    const components = listComponents(options.category as ComponentRegistryEntry["category"] | undefined);
 
     if (options.json) {
       process.stdout.write(JSON.stringify(components, null, 2) + "\n");
-      return;
-    }
-
-    if (components.length === 0) {
-      console.log(`No components found${options.category ? ` in category "${options.category as string}"` : ""}.`);
       return;
     }
 
@@ -575,7 +482,7 @@ program
     }
 
     console.log(`\n${components.length} components available`);
-    console.log("Run 'npx thebookingkit add <name>' to add a component.");
+    console.log("Run 'npx @thebookingkit/cli add <name>' to add a component.");
   });
 
 // ---------------------------------------------------------------------------
@@ -592,7 +499,7 @@ program
 
     const entries = Object.values(manifest.components);
     if (entries.length === 0) {
-      console.log("No components installed yet. Run 'npx thebookingkit add <name>' first.");
+      console.log("No components installed yet. Run 'npx @thebookingkit/cli add <name>' first.");
       return;
     }
 
@@ -600,10 +507,7 @@ program
     let missingCount = 0;
 
     for (const entry of entries) {
-      // Support both relative and legacy absolute paths
-      const absPath = entry.installedPath.startsWith("/")
-        ? entry.installedPath
-        : resolve(cwd, entry.installedPath);
+      const absPath = installedFile(cwd, entry);
 
       if (!existsSync(absPath)) {
         console.log(`  MISSING   ${entry.name}  (expected at ${entry.installedPath})`);
@@ -611,7 +515,7 @@ program
         continue;
       }
 
-      const currentChecksum = sha256(readFileSync(absPath, "utf-8"));
+      const currentChecksum = checksumOf(readFileSync(absPath, "utf-8"));
       if (hasLocalModifications(entry, currentChecksum)) {
         console.log(`  MODIFIED  ${entry.name}  (${entry.installedPath})`);
         modifiedCount++;
@@ -637,127 +541,78 @@ program
   .option("-f, --force", "Overwrite even locally modified components", false)
   .option("--registry <url>", "Registry URL", REGISTRY_BASE_URL)
   .option("--dry-run", "Show what would be updated without writing files", false)
-  .action(async (componentArgs: string[], options) => {
-    const isDryRun: boolean = options.dryRun as boolean;
-    const registryUrl: string = options.registry as string;
-    if (!registryUrl.startsWith("https://")) {
-      console.error(
-        `Invalid --registry URL "${registryUrl}": only https:// URLs are permitted.`,
-      );
-      process.exit(1);
-    }
-
+  .action(async (
+    componentArgs: string[],
+    options: { force: boolean; registry: string; dryRun: boolean },
+  ) => {
+    const cwd = resolve(".");
+    const registryUrl = parseRegistryUrl(options.registry);
     const manifestPath = resolve(MANIFEST_FILE);
     const manifest = readManifest(manifestPath);
-    const cwd = resolve(".");
 
     const installedNames = Object.keys(manifest.components);
+    for (const name of componentArgs) {
+      if (!installedNames.includes(name)) {
+        throw new CliError(
+          `"${name}" is not installed. Run 'npx @thebookingkit/cli add ${name}' first.`,
+        );
+      }
+    }
     if (installedNames.length === 0) {
-      console.log("No components installed yet. Run 'npx thebookingkit add <name>' first.");
+      console.log("No components installed yet. Run 'npx @thebookingkit/cli add <name>' first.");
       return;
     }
 
-    // Determine which components to update.
-    let targetNames: string[];
-    if (componentArgs.length > 0) {
-      for (const name of componentArgs) {
-        if (!manifest.components[name]) {
-          console.error(`"${name}" is not installed. Run 'npx thebookingkit add ${name}' first.`);
-          process.exit(1);
-        }
-      }
-      targetNames = componentArgs;
-    } else {
-      targetNames = installedNames;
-    }
+    const installer = new Installer({
+      cwd,
+      manifest,
+      registryUrl,
+      version: pkg.version,
+      dryRun: options.dryRun,
+    });
+    const targets = componentArgs.length > 0 ? componentArgs : installedNames;
+    const failed: string[] = [];
 
-    for (const name of targetNames) {
+    for (const name of targets) {
       const entry = manifest.components[name];
-      if (!entry) continue;
-
-      const comp = findComponent(name);
-      if (!comp) {
+      const sourcePath = findComponent(name)?.sourcePath ?? entry.sourcePath;
+      if (!sourcePath) {
         console.warn(`  WARN  "${name}" is in the manifest but not found in the registry. Skipping.`);
         continue;
       }
-
-      const absPath = entry.installedPath.startsWith("/")
-        ? entry.installedPath
-        : resolve(cwd, entry.installedPath);
-
-      // Check for local modifications.
-      if (existsSync(absPath) && !options.force) {
-        const currentChecksum = sha256(readFileSync(absPath, "utf-8"));
-        if (hasLocalModifications(entry, currentChecksum)) {
-          console.log(
-            `  SKIP  ${name} — locally modified. Use --force to overwrite.`,
-          );
-          continue;
-        }
-      }
-
-      if (isDryRun) {
-        const relPath = entry.installedPath;
-        console.log(`  [dry-run] Would update: ${relPath}`);
-        continue;
-      }
-
-      const spinner = createSpinner(`Fetching ${name}`);
-      let source: string;
       try {
-        source = await fetchComponentSource(comp.sourcePath, registryUrl);
+        const dir = dirname(installedFile(cwd, entry));
+        await installer.install([sourcePath], { dir, force: options.force });
       } catch (err) {
-        spinner.stop();
-        const msg = err instanceof Error ? err.message : String(err);
-        const suggestion = msg.includes("404")
-          ? "Run 'npx thebookingkit list' to verify the component name."
-          : "Check your internet connection and retry.";
-        console.error(`Failed to fetch ${name}: ${msg}`);
-        console.error(`Suggestion: ${suggestion}`);
-        continue;
+        if (!(err instanceof CliError)) throw err;
+        console.error(`Failed to update ${name}: ${err.message}`);
+        failed.push(name);
       }
-      spinner.stop();
+    }
+    if (!options.dryRun) writeManifest(manifestPath, manifest);
 
-      // Write to the stored path.
-      const dir = dirname(absPath);
-      if (!existsSync(dir)) {
-        try {
-          mkdirSync(dir, { recursive: true });
-        } catch (err) {
-          console.error(
-            `Failed to create directory ${dir}: ${err instanceof Error ? err.message : String(err)}`,
-          );
-          continue;
-        }
+    const results = [...installer.results.values()];
+    for (const { name, path, status } of results) {
+      if (status === "modified") {
+        console.log(`  SKIP  ${name} — locally modified. Use --force to overwrite.`);
+      } else if (status === "untracked") {
+        console.log(`  Kept ${path} (already exists)`);
+      } else if (status === "unchanged") {
+        console.log(`  Already up to date: ${path}`);
+      } else if (options.dryRun) {
+        console.log(`  [dry-run] Would update: ${path}`);
+      } else {
+        console.log(`  ${status === "added" ? "Added" : "Updated"} ${path}`);
       }
-      try {
-        writeFileSync(absPath, source);
-      } catch (err) {
-        console.error(
-          `Failed to write ${absPath}: ${err instanceof Error ? err.message : String(err)}\n` +
-          `Check that you have write permission.`,
-        );
-        continue;
-      }
-
-      const checksum = sha256(source);
-      const relativeDest = absPath.startsWith(cwd)
-        ? relative(cwd, absPath)
-        : entry.installedPath;
-      manifest.components[name] = createManifestEntry(
-        name,
-        pkg.version,
-        relativeDest,
-        checksum,
-      );
-
-      console.log(`  Updated ${name}.tsx`);
     }
 
-    if (!isDryRun) {
-      writeManifest(manifestPath, manifest);
-    } else {
+    if (options.dryRun) {
       console.log("[dry-run] No files were written.");
+    } else {
+      reportPackages(cwd, results);
+    }
+    if (failed.length > 0) {
+      throw new CliError(`${failed.length} component(s) could not be updated: ${failed.join(", ")}`);
     }
   });
 
@@ -789,29 +644,20 @@ program
     check(
       "thebookingkit.config.ts exists",
       existsSync(resolve("thebookingkit.config.ts")),
-      "Run 'npx thebookingkit init' to create it.",
+      "Run 'npx @thebookingkit/cli init' to create it.",
     );
 
     // 2. @thebookingkit/core in package.json?
-    const pkgJsonPath = resolve("package.json");
-    let hasCoreInstalled = false;
-    if (existsSync(pkgJsonPath)) {
-      try {
-        const pkgJson = JSON.parse(readFileSync(pkgJsonPath, "utf-8")) as {
-          dependencies?: Record<string, string>;
-          devDependencies?: Record<string, string>;
-        };
-        hasCoreInstalled =
-          "@thebookingkit/core" in (pkgJson.dependencies ?? {}) ||
-          "@thebookingkit/core" in (pkgJson.devDependencies ?? {});
-      } catch {
-        // unparseable package.json — will fail the check below
-      }
-    }
+    const pkgJson = readPackageJson(cwd) as
+      | { dependencies?: Record<string, string>; devDependencies?: Record<string, string> }
+      | undefined;
+    const hasCoreInstalled =
+      "@thebookingkit/core" in (pkgJson?.dependencies ?? {}) ||
+      "@thebookingkit/core" in (pkgJson?.devDependencies ?? {});
     check(
       "@thebookingkit/core is in package.json",
       hasCoreInstalled,
-      "Run: npm install @thebookingkit/core",
+      `Run: ${installCommand(detectPackageManager(cwd), ["@thebookingkit/core"])}`,
     );
 
     // 3. Manifest and installed files.
@@ -819,7 +665,7 @@ program
     check(
       `${MANIFEST_FILE} exists`,
       existsSync(manifestPath),
-      "Run 'npx thebookingkit init' to create it.",
+      "Run 'npx @thebookingkit/cli init' to create it.",
     );
 
     if (existsSync(manifestPath)) {
@@ -831,25 +677,23 @@ program
       }
 
       for (const entry of entries) {
-        const absPath = entry.installedPath.startsWith("/")
-          ? entry.installedPath
-          : resolve(cwd, entry.installedPath);
+        const absPath = installedFile(cwd, entry);
 
         const fileExists = existsSync(absPath);
         check(
           `${entry.name} file present (${entry.installedPath})`,
           fileExists,
-          `Run 'npx thebookingkit add ${entry.name}' to reinstall.`,
+          `Run 'npx @thebookingkit/cli add ${entry.name}' to reinstall.`,
         );
 
         if (fileExists) {
-          const currentChecksum = sha256(readFileSync(absPath, "utf-8"));
-          const modified = hasLocalModifications(entry, currentChecksum);
-          check(
-            `${entry.name} checksum clean`,
-            !modified,
-            "File has local modifications. This is fine but 'npx thebookingkit update' may overwrite your changes.",
-          );
+          const currentChecksum = checksumOf(readFileSync(absPath, "utf-8"));
+          // Editing components is the point of owning them, so this never fails.
+          if (hasLocalModifications(entry, currentChecksum)) {
+            console.log(`  INFO  ${entry.name} has local modifications; 'update' skips it unless --force is passed.`);
+          } else {
+            check(`${entry.name} checksum clean`, true);
+          }
         }
       }
     }
@@ -864,71 +708,62 @@ program
 
 program
   .command("migrate")
-  .description("Run pending Booking Kit database migrations")
-  .action(() => {
-    console.log("Migration support requires @thebookingkit/db.");
-    console.log("Run: npx drizzle-kit push");
-    console.log("Or:  npx drizzle-kit migrate");
-  });
+  .description("Apply the SQL migrations shipped with @thebookingkit/db (constraints, triggers, functions)")
+  .action(async () => {
+    const cwd = resolve(".");
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Fetch a component's source file from the local registry (development) or
- * the remote registry URL (production). A 10-second network timeout is applied
- * via `AbortSignal.timeout`.
- *
- * @param sourcePath - Relative path within the registry (e.g., "components/foo.tsx")
- * @param registryBaseUrl - Base URL of the remote component registry
- * @returns The component source code as a string
- */
-async function fetchComponentSource(
-  sourcePath: string,
-  registryBaseUrl: string,
-): Promise<string> {
-  // Guard against path traversal in registry-supplied sourcePath values.
-  const normalised = sourcePath.replace(/\\/g, "/");
-  if (normalised.split("/").some((segment) => segment === "..")) {
-    throw new Error(
-      `Refusing to use sourcePath "${sourcePath}" — path traversal segments ("..") are not allowed.`,
-    );
-  }
-
-  // In development: try to read from local registry/ui/src/
-  const localPath = resolve("registry", "ui", "src", sourcePath);
-  if (existsSync(localPath)) {
-    return readFileSync(localPath, "utf-8");
-  }
-
-  // In production: fetch from registry URL with a 10-second timeout.
-  const url = `${registryBaseUrl}/${sourcePath}`;
-  const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-  if (!response.ok) {
-    if (response.status === 404) {
-      throw new Error(
-        `HTTP 404 fetching ${url} — component not found in the registry.\n` +
-        `Suggestion: Run 'npx thebookingkit list' to verify the component name.`,
+    const db = await importFromProject(cwd, "@thebookingkit/db");
+    if (!db) {
+      throw new CliError(
+        "@thebookingkit/db is not installed in this project.\n" +
+        `Run: ${installCommand(detectPackageManager(cwd), ["@thebookingkit/db"])}`,
       );
     }
-    throw new Error(`HTTP ${response.status} fetching ${url}`);
-  }
-  return response.text();
-}
+    if (typeof db.runCustomMigrations !== "function") {
+      throw new CliError("The installed @thebookingkit/db does not export runCustomMigrations. Upgrade it.");
+    }
 
-/**
- * Compute the SHA-256 hex digest of a string.
- *
- * @param content - String to hash
- * @returns Hex-encoded SHA-256 digest
- */
-function sha256(content: string): string {
-  return createHash("sha256").update(content).digest("hex");
+    const databaseUrl = readDatabaseUrl(cwd);
+    if (!databaseUrl) {
+      throw new CliError("DATABASE_URL is not set. Add it to .env.local or the environment.");
+    }
+
+    try {
+      await (db.runCustomMigrations as (databaseUrl: string) => Promise<void>)(databaseUrl);
+    } catch (err) {
+      console.error(`Migration failed: ${describeMigrationError(err)}`);
+      // A connection left open by the failed run would keep the process alive.
+      process.exit(1);
+    }
+  });
+
+/** Explain a migration failure, with the next step for the common causes. */
+function describeMigrationError(err: unknown): string {
+  const { code, message } = err as { code?: string; message?: string };
+  // A refused connection is an AggregateError with an empty message.
+  const text = message || code || String(err);
+  switch (code) {
+    case "ENOENT":
+      return `${text}\nThe installed @thebookingkit/db does not include its SQL migrations. Upgrade it to the latest version.`;
+    case "42P01": // undefined_table
+      return `${text}\nThe Booking Kit tables do not exist yet. Create them first, then run migrate again:\n  ${CREATE_TABLES_COMMAND}`;
+    case "ECONNREFUSED":
+    case "ENOTFOUND":
+      return `${text}\nIs Postgres running, and is DATABASE_URL correct?`;
+    default:
+      return text;
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Run
 // ---------------------------------------------------------------------------
 
-program.parse();
+try {
+  await program.parseAsync();
+} catch (err) {
+  // exitCode instead of exit(): exiting while fetch still closes its sockets
+  // aborts the process on Windows.
+  process.exitCode = 1;
+  console.error(err instanceof CliError ? err.message : err);
+}

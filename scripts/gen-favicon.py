@@ -18,6 +18,9 @@ BG       = (15, 15, 26)          # #0f0f1a  — primary dark
 RED      = (233, 69, 96)         # #e94560  — brand accent
 RED_DIM  = (180, 45, 68)         # slightly darker for depth on small bars
 
+PUBLIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "apps", "demo", "public")
+
+
 def draw_favicon(size: int) -> Image.Image:
     """
     Render the favicon at the given square pixel size.
@@ -100,11 +103,11 @@ def build_png_previews(out_dir: str):
 
 
 if __name__ == "__main__":
-    ico_path = "/Users/zain/Desktop/slotkit/apps/demo/public/favicon.ico"
-    preview_dir = "/Users/zain/Desktop/slotkit/apps/demo/public/favicon-previews"
+    ico_path = os.path.join(PUBLIC_DIR, "favicon.ico")
+    preview_dir = os.path.join(PUBLIC_DIR, "favicon-previews")
 
     # Ensure the public dir exists
-    os.makedirs("/Users/zain/Desktop/slotkit/apps/demo/public", exist_ok=True)
+    os.makedirs(PUBLIC_DIR, exist_ok=True)
 
     build_ico(ico_path)
     build_png_previews(preview_dir)

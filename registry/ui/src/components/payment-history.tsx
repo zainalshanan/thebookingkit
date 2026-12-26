@@ -1,5 +1,8 @@
+"use client";
+
 import React, { useMemo, useState } from "react";
 import { cn } from "../utils/cn.js";
+import { formatAmount } from "../utils/currency.js";
 
 /** A payment record for display */
 export interface PaymentDisplayRecord {
@@ -9,9 +12,22 @@ export interface PaymentDisplayRecord {
   customerEmail?: string;
   amountCents: number;
   currency: string;
-  status: "pending" | "succeeded" | "failed" | "refunded" | "partially_refunded";
+  status:
+    | "pending"
+    | "authorized"
+    | "succeeded"
+    | "failed"
+    | "refunded"
+    | "partially_refunded"
+    | "released";
   paymentType: "prepayment" | "deposit" | "no_show_hold" | "cancellation_fee";
   refundAmountCents: number;
+  /**
+   * PaymentIntent of the charge. A cancellation fee that shares it with a
+   * prepayment or deposit was kept back from that charge, so it is listed but
+   * not added to the revenue a second time.
+   */
+  stripePaymentIntentId?: string | null;
   createdAt: Date;
 }
 
@@ -19,6 +35,8 @@ export interface PaymentDisplayRecord {
 export interface PaymentHistoryProps {
   /** Payment records to display */
   payments: PaymentDisplayRecord[];
+  /** IANA timezone for dates and the date filter (default: the browser's) */
+  timezone?: string;
   /** Called when a row is clicked */
   onPaymentClick?: (payment: PaymentDisplayRecord) => void;
   /** Called when the booking link is clicked */
@@ -45,6 +63,7 @@ export interface PaymentHistoryProps {
  */
 export function PaymentHistory({
   payments,
+  timezone,
   onPaymentClick,
   onBookingClick,
   className,
@@ -67,44 +86,69 @@ export function PaymentHistory({
     }
 
     if (dateFrom) {
-      const from = new Date(dateFrom);
-      result = result.filter((p) => p.createdAt >= from);
+      result = result.filter((p) => toDateKey(p.createdAt, timezone) >= dateFrom);
     }
 
     if (dateTo) {
-      const to = new Date(dateTo);
-      to.setHours(23, 59, 59, 999);
-      result = result.filter((p) => p.createdAt <= to);
+      result = result.filter((p) => toDateKey(p.createdAt, timezone) <= dateTo);
     }
 
     return result;
-  }, [payments, statusFilter, typeFilter, dateFrom, dateTo]);
+  }, [payments, statusFilter, typeFilter, dateFrom, dateTo, timezone]);
 
-  const summary = useMemo(() => {
-    let totalRevenue = 0;
-    let totalRefunded = 0;
-    let depositRevenue = 0;
+  // One set of totals per currency: amounts in different currencies (or with
+  // different smallest units) cannot be added together.
+  const totals = useMemo(() => {
+    const byCurrency = new Map<string, CurrencyTotals>();
+    const chargedIntents = new Set(
+      payments
+        .filter((p) => p.paymentType !== "cancellation_fee")
+        .map((p) => p.stripePaymentIntentId),
+    );
 
     for (const p of filteredPayments) {
+      const currency = p.currency.toUpperCase();
+      const t = byCurrency.get(currency) ?? {
+        currency,
+        revenue: 0,
+        refunded: 0,
+        net: 0,
+        deposits: 0,
+      };
+      byCurrency.set(currency, t);
+
+      const isRetainedFee =
+        p.paymentType === "cancellation_fee" &&
+        !!p.stripePaymentIntentId &&
+        chargedIntents.has(p.stripePaymentIntentId);
+      if (isRetainedFee) continue;
+
       if (p.status === "succeeded" || p.status === "partially_refunded") {
-        totalRevenue += p.amountCents;
-        if (p.paymentType === "deposit") {
-          depositRevenue += p.amountCents;
-        }
+        t.revenue += p.amountCents;
+        t.net += p.amountCents;
+        if (p.paymentType === "deposit") t.deposits += p.amountCents;
       }
-      totalRefunded += p.refundAmountCents;
+      // A full refund returns money that was collected first: it nets to zero.
+      if (p.status === "refunded") t.net += p.amountCents;
+      t.refunded += p.refundAmountCents;
+      t.net -= p.refundAmountCents;
     }
 
-    return {
-      totalRevenue,
-      totalRefunded,
-      depositRevenue,
-      netRevenue: totalRevenue - totalRefunded,
-      count: filteredPayments.length,
-    };
-  }, [filteredPayments]);
+    return byCurrency.size > 0
+      ? [...byCurrency.values()]
+      : [
+          {
+            currency: payments[0]?.currency ?? "USD",
+            revenue: 0,
+            refunded: 0,
+            net: 0,
+            deposits: 0,
+          },
+        ];
+  }, [payments, filteredPayments]);
 
-  const currency = payments[0]?.currency ?? "USD";
+  const formatTotals = (key: "revenue" | "refunded" | "net" | "deposits") =>
+    totals.map((t) => formatAmount(t[key], t.currency)).join(" + ");
 
   return (
     <div
@@ -116,25 +160,25 @@ export function PaymentHistory({
         <div className="tbk-summary-card">
           <span className="tbk-summary-label">Total Revenue</span>
           <span className="tbk-summary-value">
-            {formatAmount(summary.totalRevenue, currency)}
+            {formatTotals("revenue")}
           </span>
         </div>
         <div className="tbk-summary-card">
           <span className="tbk-summary-label">Total Refunded</span>
           <span className="tbk-summary-value">
-            {formatAmount(summary.totalRefunded, currency)}
+            {formatTotals("refunded")}
           </span>
         </div>
         <div className="tbk-summary-card">
           <span className="tbk-summary-label">Net Revenue</span>
           <span className="tbk-summary-value">
-            {formatAmount(summary.netRevenue, currency)}
+            {formatTotals("net")}
           </span>
         </div>
         <div className="tbk-summary-card">
           <span className="tbk-summary-label">Deposit Revenue</span>
           <span className="tbk-summary-value">
-            {formatAmount(summary.depositRevenue, currency)}
+            {formatTotals("deposits")}
           </span>
         </div>
       </div>
@@ -156,6 +200,8 @@ export function PaymentHistory({
             <option value="refunded">Refunded</option>
             <option value="partially_refunded">Partially Refunded</option>
             <option value="pending">Pending</option>
+            <option value="authorized">Authorized</option>
+            <option value="released">Released</option>
             <option value="failed">Failed</option>
           </select>
         </div>
@@ -231,10 +277,17 @@ export function PaymentHistory({
                   key={payment.id}
                   className="tbk-payment-row"
                   onClick={() => onPaymentClick?.(payment)}
-                  role={onPaymentClick ? "button" : undefined}
-                  tabIndex={onPaymentClick ? 0 : undefined}
                 >
-                  <td>{payment.createdAt.toLocaleDateString()}</td>
+                  <td>
+                    {/* The click bubbles to the row, which is mouse-only */}
+                    {onPaymentClick ? (
+                      <button type="button" className="tbk-link-button">
+                        {formatDate(payment.createdAt, timezone)}
+                      </button>
+                    ) : (
+                      formatDate(payment.createdAt, timezone)
+                    )}
+                  </td>
                   <td>
                     {payment.customerName ?? payment.customerEmail ?? "—"}
                   </td>
@@ -262,6 +315,7 @@ export function PaymentHistory({
                   <td>
                     {onBookingClick ? (
                       <button
+                        type="button"
                         className="tbk-link-button"
                         onClick={(e) => {
                           e.stopPropagation();
@@ -284,16 +338,29 @@ export function PaymentHistory({
   );
 }
 
-function formatAmount(amountCents: number, currency: string): string {
-  const amount = amountCents / 100;
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency: currency.toUpperCase(),
-    }).format(amount);
-  } catch {
-    return `${currency.toUpperCase()} ${amount.toFixed(2)}`;
-  }
+interface CurrencyTotals {
+  currency: string;
+  revenue: number;
+  refunded: number;
+  net: number;
+  deposits: number;
+}
+
+function formatDate(date: Date, timezone?: string): string {
+  return date.toLocaleDateString("en-US", { timeZone: timezone });
+}
+
+/** Calendar day in `timezone` as YYYY-MM-DD, comparable with a date input's value */
+function toDateKey(date: Date, timezone?: string): string {
+  const [m, d, y] = date
+    .toLocaleDateString("en-US", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      timeZone: timezone,
+    })
+    .split("/");
+  return `${y}-${m}-${d}`;
 }
 
 function formatPaymentType(type: string): string {
@@ -323,6 +390,10 @@ function formatStatus(status: string): string {
       return "Pending";
     case "failed":
       return "Failed";
+    case "authorized":
+      return "Authorized";
+    case "released":
+      return "Released";
     default:
       return status;
   }

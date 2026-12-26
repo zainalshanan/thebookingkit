@@ -1,4 +1,6 @@
-import React from "react";
+"use client";
+
+import React, { useEffect, useRef } from "react";
 import { useForm } from "react-hook-form";
 import { cn } from "../utils/cn.js";
 
@@ -66,6 +68,8 @@ export function ManualBookingForm({
   const {
     register,
     handleSubmit,
+    getValues,
+    setValue,
     formState: { errors, isSubmitting },
     setError,
   } = useForm<ManualBookingFormValues>({
@@ -74,6 +78,26 @@ export function ManualBookingForm({
       ...defaultValues,
     },
   });
+
+  // Follow changed prefilled values (e.g. another slot was clicked while the
+  // form is open) without touching the fields that did not change.
+  const appliedDefaults = useRef(defaultValues);
+  useEffect(() => {
+    const previous = appliedDefaults.current;
+    appliedDefaults.current = defaultValues;
+    for (const key of Object.keys(defaultValues ?? {}) as (keyof ManualBookingFormValues)[]) {
+      const value = defaultValues?.[key];
+      if (value !== undefined && value !== previous?.[key]) setValue(key, value);
+    }
+  }, [defaultValues, setValue]);
+
+  // The form's own defaults are read once, which is too early when the services
+  // are still loading on the first render.
+  useEffect(() => {
+    if (eventTypes.length > 0 && !getValues("eventTypeId")) {
+      setValue("eventTypeId", eventTypes[0].id);
+    }
+  }, [eventTypes, getValues, setValue]);
 
   const handleFormSubmit = async (values: ManualBookingFormValues) => {
     try {
@@ -104,6 +128,7 @@ export function ManualBookingForm({
           className="tbk-select"
           {...register("eventTypeId", { required: "Please select a service" })}
         >
+          {eventTypes.length === 0 && <option value="">No services available</option>}
           {eventTypes.map((et) => (
             <option key={et.id} value={et.id}>
               {et.title} ({et.durationMinutes} min)
@@ -111,7 +136,7 @@ export function ManualBookingForm({
           ))}
         </select>
         {errors.eventTypeId ? (
-          <p className="tbk-error">{errors.eventTypeId.message}</p>
+          <p className="tbk-error" role="alert">{errors.eventTypeId.message}</p>
         ) : null}
       </div>
 
@@ -127,7 +152,7 @@ export function ManualBookingForm({
           {...register("date", { required: "Please select a date" })}
         />
         {errors.date ? (
-          <p className="tbk-error">{errors.date.message}</p>
+          <p className="tbk-error" role="alert">{errors.date.message}</p>
         ) : null}
       </div>
 
@@ -143,7 +168,7 @@ export function ManualBookingForm({
           {...register("startTime", { required: "Please select a start time" })}
         />
         {errors.startTime ? (
-          <p className="tbk-error">{errors.startTime.message}</p>
+          <p className="tbk-error" role="alert">{errors.startTime.message}</p>
         ) : null}
       </div>
 
@@ -163,7 +188,7 @@ export function ManualBookingForm({
           {...register("customerName", { required: "Customer name is required" })}
         />
         {errors.customerName ? (
-          <p className="tbk-error">{errors.customerName.message}</p>
+          <p className="tbk-error" role="alert">{errors.customerName.message}</p>
         ) : null}
       </div>
 
@@ -186,7 +211,7 @@ export function ManualBookingForm({
           })}
         />
         {errors.customerEmail ? (
-          <p className="tbk-error">{errors.customerEmail.message}</p>
+          <p className="tbk-error" role="alert">{errors.customerEmail.message}</p>
         ) : null}
       </div>
 

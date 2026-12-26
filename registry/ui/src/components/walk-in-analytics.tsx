@@ -61,7 +61,8 @@ export function WalkInAnalytics({
   className,
   style,
 }: WalkInAnalyticsProps) {
-  const scheduledBookings = totalBookings - data.totalWalkIns;
+  const scheduledBookings = Math.max(0, totalBookings - data.totalWalkIns);
+  const walkInRatio = Math.min(1, Math.max(0, data.walkInRatio || 0));
 
   return (
     <div className={cn("tbk-walkin-analytics", className)} style={style}>
@@ -107,14 +108,14 @@ export function WalkInAnalytics({
           <div
             className="tbk-analytics-ratio-walkin"
             style={{
-              width: `${data.walkInRatio * 100}%`,
+              width: `${walkInRatio * 100}%`,
             }}
             title={`Walk-ins: ${data.totalWalkIns}`}
           />
           <div
             className="tbk-analytics-ratio-scheduled"
             style={{
-              width: `${(1 - data.walkInRatio) * 100}%`,
+              width: `${(1 - walkInRatio) * 100}%`,
             }}
             title={`Scheduled: ${scheduledBookings}`}
           />
@@ -183,9 +184,16 @@ export function WalkInAnalytics({
 
 function renderHourlyChart(distribution: Record<number, number>) {
   const max = Math.max(1, ...Object.values(distribution));
-  const hours = Array.from({ length: 24 }, (_, i) => i);
-  // Only show hours 6-22 for readability
-  const displayHours = hours.filter((h) => h >= 6 && h <= 22);
+  const busyHours = Object.keys(distribution)
+    .map(Number)
+    .filter((h) => distribution[h] > 0);
+  // Hours 6-22 for readability, extended when a late-night shop has more
+  const firstHour = Math.min(6, ...busyHours);
+  const lastHour = Math.max(22, ...busyHours);
+  const displayHours = Array.from(
+    { length: lastHour - firstHour + 1 },
+    (_, i) => firstHour + i,
+  );
 
   return (
     <div className="tbk-bar-chart" role="img" aria-label="Hourly walk-in distribution">

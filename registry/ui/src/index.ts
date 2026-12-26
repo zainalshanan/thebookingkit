@@ -24,7 +24,7 @@ export { PaymentHistory, type PaymentHistoryProps, type PaymentDisplayRecord } f
 export { EventTypeDepositFields, type EventTypeDepositFieldsProps } from "./components/event-type-deposit-fields.js";
 
 // Workflow Components
-export { WorkflowBuilder, type WorkflowBuilderProps, type WorkflowFormValues, type WorkflowLogDisplay, type TriggerOption, type ActionTypeOption } from "./components/workflow-builder.js";
+export { WorkflowBuilder, type WorkflowBuilderProps, type WorkflowFormValues, type BuilderAction, type BuilderCondition, type LegacyBuilderAction, type WorkflowLogDisplay, type TriggerOption, type ActionTypeOption } from "./components/workflow-builder.js";
 
 // Webhook Components
 export { WebhookManager, type WebhookManagerProps, type WebhookDisplay, type WebhookDeliveryLog } from "./components/webhook-manager.js";
@@ -51,10 +51,11 @@ export { WalkInToggle, type WalkInToggleProps } from "./components/walk-in-toggl
 export { WalkInAnalytics, type WalkInAnalyticsProps, type WalkInAnalyticsData } from "./components/walk-in-analytics.js";
 
 // Kiosk Mode Components (E-20)
-export { KioskCalendar, type KioskCalendarProps, type KioskEvent, type KioskColorMode, type KioskScheduleEntry } from "./components/kiosk-calendar.js";
+export { KioskCalendar, type KioskCalendarProps, type KioskEvent, type KioskColorMode, type KioskCalendarView, type KioskScheduleEntry } from "./components/kiosk-calendar.js";
 export { KioskSettingsPanel, type KioskSettingsPanelProps, type KioskSettingsValues, type BlockDensity, type ColorCoding, type KioskView } from "./components/kiosk-settings-panel.js";
 export { BreakBlockForm, type BreakBlockFormProps, type BreakBlockFormValues, type BlockType } from "./components/break-block-form.js";
 export { KioskShell, type KioskShellProps } from "./components/kiosk-shell.js";
 
 // Utilities
 export { cn } from "./utils/cn.js";
+export type { ScheduleRule } from "./utils/availability-rules.js";
