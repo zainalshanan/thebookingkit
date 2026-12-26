@@ -6,7 +6,7 @@
  */
 
 import { validateExternalUrl } from "./url-validation.js";
-import { escapeHtml } from "./email-templates.js";
+import { escapeHtml, sanitizeHeaderValue } from "./email-templates.js";
 import { formatTime, formatDate } from "./date-formatters.js";
 
 // ---------------------------------------------------------------------------
@@ -74,7 +74,10 @@ export interface WebhookActionConfig {
   type: "fire_webhook";
   /** Target URL */
   url: string;
-  /** Payload template (JSON string with template variables) */
+  /**
+   * Payload template (JSON string with template variables). Resolve it with
+   * `resolveTemplateVariables(payload, context, { escapeForJson: true })`.
+   */
   payload?: string;
   /** HTTP method (default: POST) */
   method?: "POST" | "PUT" | "PATCH";
@@ -125,6 +128,8 @@ export interface WorkflowContext {
   status?: string;
   startsAt?: Date;
   endsAt?: Date;
+  /** IANA timezone for dates in messages. Without it the server's is used. */
+  timezone?: string;
   hostName?: string;
   eventTitle?: string;
   eventDuration?: number;
@@ -177,29 +182,38 @@ export const TEMPLATE_VARIABLES = [
 /**
  * Resolve template variables in a string using workflow context.
  *
- * Missing variables are replaced with empty strings.
+ * Missing variables are replaced with empty strings. Substituted values are
+ * never scanned for further placeholders.
  *
  * @param template - The template string with `{variable}` placeholders
  * @param context - The workflow context with booking/event data
  * @param options - Optional resolution options
  * @param options.escapeForHtml - When true, HTML-escape substituted values (use for email bodies)
+ * @param options.escapeForJson - When true, JSON-escape substituted values (use for webhook payloads)
+ * @param options.singleLine - When true, collapse line breaks and other control characters
+ *   in substituted values (use for email subjects)
  * @returns The resolved string
  */
 export function resolveTemplateVariables(
   template: string,
   context: WorkflowContext,
-  options?: { escapeForHtml?: boolean },
+  options?: {
+    escapeForHtml?: boolean;
+    escapeForJson?: boolean;
+    singleLine?: boolean;
+  },
 ): string {
   // Pass the booking's IANA timezone through to the formatters so output is
   // locale-correct regardless of the server's TZ environment variable.
   const timeZone = typeof context.timezone === "string" ? context.timezone : undefined;
+  // Job queues serialize payloads as JSON, so Dates can arrive as ISO strings.
+  const startsAt = context.startsAt && new Date(context.startsAt);
+  const endsAt = context.endsAt && new Date(context.endsAt);
   const rawVars: Record<string, string> = {
     "{booking.title}": context.eventTitle ?? "",
-    "{booking.startTime}": context.startsAt
-      ? formatTime(context.startsAt, timeZone)
-      : "",
-    "{booking.endTime}": context.endsAt ? formatTime(context.endsAt, timeZone) : "",
-    "{booking.date}": context.startsAt ? formatDate(context.startsAt, timeZone) : "",
+    "{booking.startTime}": startsAt ? formatTime(startsAt, timeZone) : "",
+    "{booking.endTime}": endsAt ? formatTime(endsAt, timeZone) : "",
+    "{booking.date}": startsAt ? formatDate(startsAt, timeZone) : "",
     "{attendee.name}": context.customerName ?? "",
     "{attendee.email}": context.customerEmail ?? "",
     "{host.name}": context.hostName ?? "",
@@ -210,13 +224,14 @@ export function resolveTemplateVariables(
     "{booking.managementUrl}": context.managementUrl ?? "",
   };
 
-  let result = template;
-  for (const [key, value] of Object.entries(rawVars)) {
-    const safeValue = options?.escapeForHtml ? escapeHtml(value) : value;
-    result = result.replaceAll(key, safeValue);
-  }
-
-  return result;
+  return template.replace(/\{\w+\.\w+\}/g, (placeholder) => {
+    let value = rawVars[placeholder];
+    if (value === undefined) return placeholder;
+    if (options?.singleLine) value = sanitizeHeaderValue(value);
+    if (options?.escapeForHtml) value = escapeHtml(value);
+    if (options?.escapeForJson) value = JSON.stringify(value).slice(1, -1);
+    return value;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -252,9 +267,21 @@ export const DEFAULT_TEMPLATES = {
 // ---------------------------------------------------------------------------
 
 /**
+ * Whether stored conditions are empty. The `workflows.conditions` column
+ * defaults to `{}`, so "no conditions" is not always an empty array.
+ */
+function hasNoConditions(conditions: unknown): boolean {
+  return (
+    conditions == null ||
+    (typeof conditions === "object" && Object.keys(conditions).length === 0)
+  );
+}
+
+/**
  * Evaluate whether a workflow's conditions are met for the given context.
  *
  * If no conditions are defined, returns true (unconditional trigger).
+ * Malformed conditions (not an array) never match.
  * All conditions must match (AND logic).
  *
  * @param conditions - Array of workflow conditions
@@ -265,7 +292,8 @@ export function evaluateConditions(
   conditions: WorkflowCondition[],
   context: WorkflowContext,
 ): boolean {
-  if (conditions.length === 0) return true;
+  if (hasNoConditions(conditions)) return true;
+  if (!Array.isArray(conditions)) return false;
 
   return conditions.every((condition) => {
     const fieldValue = String(context[condition.field] ?? "");
@@ -353,6 +381,11 @@ export function validateWorkflow(workflow: WorkflowDefinition): void {
     validateAction(action);
   }
 
+  if (hasNoConditions(workflow.conditions)) return;
+  if (!Array.isArray(workflow.conditions)) {
+    throw new WorkflowValidationError("Workflow conditions must be an array");
+  }
+
   for (const condition of workflow.conditions) {
     if (!condition.field || condition.field.trim().length === 0) {
       throw new WorkflowValidationError("Condition field is required");
@@ -361,6 +394,12 @@ export function validateWorkflow(workflow: WorkflowDefinition): void {
     if (!["equals", "not_equals", "contains", "in"].includes(condition.operator)) {
       throw new WorkflowValidationError(
         `Invalid condition operator: "${condition.operator}"`,
+      );
+    }
+
+    if (condition.value == null) {
+      throw new WorkflowValidationError(
+        `Condition on "${condition.field}" requires a value`,
       );
     }
   }

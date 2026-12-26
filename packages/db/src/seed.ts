@@ -106,10 +106,19 @@ async function seed() {
   console.log("  Created availability rules (Mon-Fri 9-5 for both providers)");
 
   // --- Availability Overrides for Alice ---
+  // Override dates are UTC midnight of the calendar day. Use upcoming days so
+  // the seeded overrides are visible in the calendar.
+  const upcoming = (weekday: number) => {
+    const date = new Date();
+    date.setUTCHours(0, 0, 0, 0);
+    date.setUTCDate(date.getUTCDate() + 7 + ((weekday - date.getUTCDay() + 7) % 7));
+    return date;
+  };
+
   // Override 1: Blocked day (vacation)
   await db.insert(availabilityOverrides).values({
     providerId: alice.id,
-    date: new Date("2026-04-15"),
+    date: upcoming(3),
     isUnavailable: true,
     reason: "Personal day off",
   });
@@ -117,7 +126,7 @@ async function seed() {
   // Override 2: Extended hours on a Saturday
   await db.insert(availabilityOverrides).values({
     providerId: alice.id,
-    date: new Date("2026-04-18"),
+    date: upcoming(6),
     startTime: "10:00",
     endTime: "14:00",
     isUnavailable: false,

@@ -23,8 +23,8 @@
  * const rows = await db.select().from(bookings)
  *   .where(and(
  *     eq(bookings.barberId, barberId),
- *     gte(bookings.startsAt, bounds.gte),
  *     lte(bookings.startsAt, bounds.lte),
+ *     gt(bookings.endsAt, bounds.gte),   // keeps bookings that began the day before
  *   )).all();
  *
  * const rules = intersectSchedulesToRules(
@@ -67,7 +67,8 @@
  * double booking impossible:
  *
  * ```ts
- * const lock = new D1BookingLock(rawDb);
+ * // `db` is the { run(sql, params) } adapter described on `GuardDb`
+ * const lock = new D1BookingLock(db);
  * await lock.withLock(`${barberId}:${dateStr}`, async () => {
  *   const existing = await fetchBookings(...);
  *   const ok = isSlotAvailable(rules, [], d1BookingRowsToInputs(existing), start, end);
@@ -112,14 +113,18 @@ export {
 // Atomic overlap guard (authoritative double-booking prevention)
 export {
   buildInsertIfFree,
+  buildUpdateIfFree,
   insertBookingIfFree,
   insertBookingOrThrow,
+  updateBookingIfFree,
   extractChanges,
   GuardResultError,
   D1_INACTIVE_STATUSES,
   type BookingGuardColumns,
   type InsertIfFreeOptions,
   type InsertIfFreeResult,
+  type UpdateIfFreeOptions,
+  type UpdateIfFreeResult,
   type GuardedStatement,
   type GuardDb,
 } from "./booking-guard.js";
@@ -162,6 +167,7 @@ export {
   CUSTOMER_DDL,
   WALK_IN_DDL,
   ALL_DDL,
+  MIGRATION_0002_DEPOSITS_DDL,
   type MigrationColumn,
   type TableMigrationPlan,
 } from "./migration.js";

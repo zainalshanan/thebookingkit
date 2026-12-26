@@ -66,6 +66,7 @@ export {
   computeBookingLimits,
   filterSlotsByLimits,
   type BookingLimitsConfig,
+  type FilterSlotsByLimitsOptions,
   type LimitStatus,
 } from "./booking-limits.js";
 
@@ -239,6 +240,7 @@ export {
   applySlotRelease,
   computeWindowFillRates,
   type SlotReleaseResult,
+  type SlotFillSample,
 } from "./slot-release.js";
 
 // Embed

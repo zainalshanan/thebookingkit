@@ -88,7 +88,13 @@ interface Lease {
   acquiredAt: number;
 }
 
-/** Minimum shape of the DB client required by D1BookingLock. */
+/**
+ * Minimum shape of the DB client required by D1BookingLock.
+ *
+ * Neither a raw D1 binding (no `run` method) nor a Drizzle instance (its `run`
+ * ignores `params`) satisfies this. Use the same adapter as `GuardDb`:
+ * `{ run: (sql, params = []) => env.DB.prepare(sql).bind(...params).run() }`.
+ */
 export interface LockDb {
   /** Execute a raw SQL statement (for INSERT, UPDATE and DELETE on the lock table). */
   run(sql: string, params?: unknown[]): Promise<unknown>;
@@ -699,10 +705,29 @@ export function isUniqueConstraintError(error: unknown): boolean {
     text.includes("primary key must be unique") ||
     text.includes("sqlite_constraint_primarykey") ||
     text.includes("sqlite_constraint_unique") ||
-    // node:sqlite extended result codes: 1555 = SQLITE_CONSTRAINT_PRIMARYKEY,
-    // 2067 = SQLITE_CONSTRAINT_UNIQUE. Surfaced as numeric `errcode`.
-    text.includes("1555") ||
-    text.includes("2067")
+    hasUniqueErrcode(error)
+  );
+}
+
+/**
+ * Detect node:sqlite's extended result codes for a uniqueness violation:
+ * 1555 = SQLITE_CONSTRAINT_PRIMARYKEY, 2067 = SQLITE_CONSTRAINT_UNIQUE.
+ *
+ * Compared exactly against the code fields, never searched for in message text:
+ * Drizzle's "Failed query" message embeds the bound params, so a lock key such
+ * as "barber-2067:…" would make every driver fault look like lock contention.
+ */
+function hasUniqueErrcode(error: unknown, depth = 0): boolean {
+  if (depth > 8 || typeof error !== "object" || error === null) return false;
+  for (const field of ["errcode", "code"]) {
+    const code = asText(readProp(error, field));
+    if (code === "1555" || code === "2067") return true;
+  }
+  if (hasUniqueErrcode(readProp(error, "cause"), depth + 1)) return true;
+  const nested = readProp(error, "errors");
+  return (
+    Array.isArray(nested) &&
+    nested.some((item) => hasUniqueErrcode(item, depth + 1))
   );
 }
 

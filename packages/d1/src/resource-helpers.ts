@@ -221,7 +221,8 @@ export function d1ResourceOverrideRowsToInputs(
  * CREATE TABLE IF NOT EXISTS booking_locks (
  *   lock_key   TEXT PRIMARY KEY,
  *   expires_at TEXT NOT NULL,
- *   created_at TEXT NOT NULL
+ *   created_at TEXT NOT NULL,
+ *   holder     TEXT
  * );
  * ```
  *
@@ -243,7 +244,7 @@ export class D1ResourceBookingLock extends D1BookingLock {
   /**
    * Create a new D1ResourceBookingLock.
    *
-   * @param db - Any object exposing `run(sql, params)` (raw D1 client or Drizzle db).
+   * @param db - Any object exposing `run(sql, params)` (see `GuardDb` for the D1 and Drizzle adapters).
    * @param options - Optional lock configuration (tableName, lockTtlMs, maxRetries, baseDelayMs).
    *   Defaults match D1BookingLock defaults. The default `tableName` is "booking_locks"
    *   — the same table used by D1BookingLock so both provider and resource locks can
@@ -348,26 +349,12 @@ export function createD1ResourceBookingLock(
  * await insertResourceBookingIfFree(db, { provider_id: "p1", resource_id: "t2", ... });
  * ```
  *
- * A single statement can only guard one scope atomically. When both must hold,
- * run the provider-scoped guard first and the resource-scoped guard second, and
- * delete the first row if the second is refused:
+ * When both must be free, name the provider column in `additionalScopes`. Both
+ * checks then run inside the same atomic statement:
  *
  * ```ts
- * const byProvider = await insertBookingIfFree(db, values);
- * if (!byProvider.inserted) throw new BookingConflictError();
- *
- * const byResource = await insertBookingIfFree(db, values, {
- *   columns: { scope: "resource_id" },
- *   excludeId: values.id,          // ignore the row we just wrote
- * });
- * if (!byResource.inserted) {
- *   await db.run(`DELETE FROM bookings WHERE id = ?`, [values.id]);
- *   throw new BookingConflictError();
- * }
+ * await insertResourceBookingIfFree(db, values, { additionalScopes: ["provider_id"] });
  * ```
- *
- * Simpler still, apply `BOOKINGS_UNIQUE_SLOT_DDL`, whose two partial unique
- * indexes cover provider and resource independently at the schema level.
  *
  * @param db - Any object exposing `run(sql, params)` that returns the driver result.
  * @param values - Column/value pairs to insert. Must include `resource_id`,

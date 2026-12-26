@@ -154,6 +154,11 @@ export function formatSeatCount(
   return `${bookedSeats}/${maxSeats} seats`;
 }
 
+/** Canonical form of an email address for equality checks */
+function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
 /**
  * Validate a seat reservation request.
  *
@@ -172,10 +177,11 @@ export function validateSeatReservation(
     throw new SeatError("No seats available");
   }
 
-  // Check for duplicate
+  // Check for duplicate — the same mailbox typed differently is still a duplicate
+  const email = normalizeEmail(attendeeEmail);
   const alreadyBooked = attendees.some(
     (a) =>
-      a.attendeeEmail === attendeeEmail && a.status === "confirmed",
+      normalizeEmail(a.attendeeEmail) === email && a.status === "confirmed",
   );
   if (alreadyBooked) {
     throw new SeatError("Attendee already has a confirmed seat");

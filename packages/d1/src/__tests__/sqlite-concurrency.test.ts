@@ -27,8 +27,10 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
   buildInsertIfFree,
+  buildUpdateIfFree,
   insertBookingIfFree,
   insertBookingOrThrow,
+  updateBookingIfFree,
   type GuardDb,
 } from "../booking-guard.js";
 import { insertResourceBookingIfFree } from "../resource-helpers.js";
@@ -38,6 +40,9 @@ import {
   BOOKINGS_UNIQUE_SLOT_DDL,
   BOOKING_LOCKS_DDL,
   BOOKING_LOCKS_HOLDER_MIGRATION_SQL,
+  buildMigrationSql,
+  findLegacyRows,
+  migrateRowDates,
 } from "../migration.js";
 
 // ---------------------------------------------------------------------------
@@ -979,5 +984,240 @@ describeSqlite("D1BookingLock against real SQLite", () => {
 
     expect(maxInside).toBe(1);
     expect(lockRows()).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Guarding more than one scope, and guarding updates
+// ---------------------------------------------------------------------------
+
+describeSqlite("Combined scopes and stored values (real SQLite)", () => {
+  let sqlite: Sqlite;
+
+  beforeEach(() => {
+    sqlite = new DatabaseSync!(":memory:");
+    sqlite.exec(MINIMAL_BOOKINGS_DDL);
+  });
+
+  afterEach(() => sqlite.close());
+
+  it("guards provider and resource in one statement under concurrency", async () => {
+    const db = yieldingDb(sqlite);
+    const attempt = (id: string, provider_id: string, resource_id: string) =>
+      insertResourceBookingIfFree(db, values({ id, provider_id, resource_id }), {
+        additionalScopes: ["provider_id"],
+      });
+
+    const results = await Promise.all([
+      attempt("a", "prov_1", "table_1"),
+      attempt("b", "prov_1", "table_2"), // same provider
+      attempt("c", "prov_2", "table_1"), // same resource
+      attempt("d", "prov_2", "table_2"), // free of "a" on both
+    ]);
+
+    expect(results.map((r) => r.inserted)).toEqual([true, false, false, true]);
+    expect(countBookings(sqlite)).toBe(2);
+  });
+
+  it("requires every additional scope to be present in values", () => {
+    expect(() =>
+      buildInsertIfFree(values(), { additionalScopes: ["resource_id"] }),
+    ).toThrow(/missing the scope column "resource_id"/);
+    expect(() =>
+      buildInsertIfFree(values({ Resource_ID: "r", resource_id: "r" }), {
+        additionalScopes: ["resource_id"],
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      buildInsertIfFree(values(), { additionalScopes: ['x" = 1 OR "y'] }),
+    ).toThrow(RangeError);
+  });
+
+  it("encodes Date values in every column, as the documented example relies on", async () => {
+    sqlite.exec("ALTER TABLE bookings ADD COLUMN created_at TEXT");
+    const { inserted } = await insertBookingIfFree(
+      makeDb(sqlite),
+      values({ created_at: SLOT_START }),
+    );
+    expect(inserted).toBe(true);
+    expect(sqlite.prepare("SELECT created_at FROM bookings").all()).toEqual([
+      { created_at: SLOT_START.toISOString() },
+    ]);
+  });
+
+  it("rejects an inverted or empty booking hidden inside a wide conflictWindow", () => {
+    const conflictWindow = {
+      startsAt: new Date("2026-06-15T08:00:00.000Z"),
+      endsAt: new Date("2026-06-15T11:00:00.000Z"),
+    };
+    expect(() =>
+      buildInsertIfFree(values({ starts_at: SLOT_END, ends_at: SLOT_START }), { conflictWindow }),
+    ).toThrow(RangeError);
+    expect(() =>
+      buildInsertIfFree(values({ ends_at: SLOT_START }), { conflictWindow }),
+    ).toThrow(RangeError);
+  });
+
+  it("migrated rows block; the same rows unmigrated would not", async () => {
+    // 09:00-09:30Z written with a +10:00 offset.
+    const row = {
+      id: "old",
+      provider_id: "prov_1",
+      starts_at: "2026-06-15T19:00:00+10:00",
+      ends_at: "2026-06-15 09:30:00",
+    };
+    const columns = [{ name: "starts_at" }, { name: "ends_at" }];
+    seed(sqlite, row);
+    expect(findLegacyRows([row], columns)).toHaveLength(1);
+
+    const { sql, params } = buildMigrationSql(
+      "bookings",
+      "id",
+      row.id,
+      migrateRowDates(row, columns),
+    );
+    sqlite.prepare(sql).run(...params);
+
+    expect((await insertBookingIfFree(makeDb(sqlite), values())).inserted).toBe(false);
+  });
+});
+
+describeSqlite("updateBookingIfFree (real SQLite)", () => {
+  let sqlite: Sqlite;
+  let db: ReturnType<typeof makeDb>;
+
+  const at = (time: string) => `2026-06-15T${time}:00.000Z`;
+  const row = (id: string, from: string, to: string, extra: object = {}) =>
+    seed(sqlite, {
+      id,
+      provider_id: "prov_1",
+      starts_at: at(from),
+      ends_at: at(to),
+      ...extra,
+    });
+  const read = (id: string) =>
+    sqlite.prepare("SELECT * FROM bookings WHERE id = ?").all(id)[0] as Record<string, unknown>;
+
+  beforeEach(() => {
+    sqlite = new DatabaseSync!(":memory:");
+    sqlite.exec(MINIMAL_BOOKINGS_DDL);
+    db = makeDb(sqlite);
+  });
+
+  afterEach(() => sqlite.close());
+
+  it("refuses to reactivate a cancelled booking whose slot was rebooked", async () => {
+    row("old", "09:00", "09:30", { status: "cancelled" });
+    row("new", "09:15", "09:45");
+
+    expect((await updateBookingIfFree(db, "old", { status: "confirmed" })).updated).toBe(false);
+    expect(read("old").status).toBe("cancelled");
+
+    sqlite.prepare("DELETE FROM bookings WHERE id = 'new'").run();
+    expect((await updateBookingIfFree(db, "old", { status: "confirmed" })).updated).toBe(true);
+    expect(read("old").status).toBe("confirmed");
+  });
+
+  it("moves a booking, ignoring itself but not its neighbours", async () => {
+    row("move", "09:00", "09:30");
+    row("next", "10:00", "10:30");
+    const move = (from: string, to: string) =>
+      updateBookingIfFree(db, "move", {
+        starts_at: new Date(at(from)),
+        ends_at: new Date(at(to)),
+      });
+
+    expect((await move("09:15", "09:45")).updated).toBe(true); // overlaps its old slot
+    expect((await move("09:30", "10:00")).updated).toBe(true); // back-to-back
+    expect((await move("09:45", "10:15")).updated).toBe(false);
+    expect(read("move").starts_at).toBe(at("09:30"));
+  });
+
+  it("checks the target provider when reassigning", async () => {
+    row("a", "09:00", "09:30");
+    row("b", "09:00", "09:30", { provider_id: "prov_2" });
+
+    expect((await updateBookingIfFree(db, "a", { provider_id: "prov_2" })).updated).toBe(false);
+    expect((await updateBookingIfFree(db, "a", { provider_id: "prov_3" })).updated).toBe(true);
+  });
+
+  it("checks additional scopes from the stored row, and NULL never conflicts", async () => {
+    row("a", "09:00", "09:30", { status: "cancelled", resource_id: "table_1" });
+    row("b", "09:00", "09:30", { provider_id: "prov_2", resource_id: "table_1" });
+    row("c", "11:00", "11:30", { status: "cancelled" });
+    row("d", "11:00", "11:30", { provider_id: "prov_2" });
+    const options = { additionalScopes: ["resource_id"] };
+    const confirm = { status: "confirmed" };
+
+    expect((await updateBookingIfFree(db, "a", confirm, options)).updated).toBe(false);
+    expect((await updateBookingIfFree(db, "c", confirm, options)).updated).toBe(true);
+  });
+
+  it("does not guard an update that leaves the booking inactive", async () => {
+    // Two rows already overlap; cancelling one must always be possible.
+    row("a", "09:00", "09:30");
+    row("b", "09:00", "09:30");
+    row("c", "09:00", "09:30", { status: "cancelled" });
+
+    expect((await updateBookingIfFree(db, "a", { status: "cancelled" })).updated).toBe(true);
+    // Status not in values: the stored inactive status is honoured.
+    expect(
+      (await updateBookingIfFree(db, "c", { starts_at: SLOT_START, ends_at: SLOT_END })).updated,
+    ).toBe(true);
+  });
+
+  it("honours a buffer window and treats NULL status and NULL id rows as blocking", async () => {
+    row("move", "12:00", "12:30");
+    row("busy", "09:00", "09:30", { status: null });
+    sqlite
+      .prepare("INSERT INTO bookings VALUES (NULL, 'prov_1', NULL, ?, ?, 'confirmed')")
+      .run(at("15:00"), at("15:30"));
+    const times = { starts_at: at("09:30"), ends_at: at("10:00") };
+
+    const buffered = await updateBookingIfFree(db, "move", times, {
+      conflictWindow: { startsAt: at("09:15"), endsAt: at("10:15") },
+    });
+    expect(buffered.updated).toBe(false);
+    expect(
+      (await updateBookingIfFree(db, "move", { starts_at: at("15:00"), ends_at: at("15:30") }))
+        .updated,
+    ).toBe(false);
+    expect((await updateBookingIfFree(db, "move", times)).updated).toBe(true);
+  });
+
+  it("admits one winner when several bookings race into the same slot", async () => {
+    for (let i = 0; i < 8; i++) {
+      row(`bk_${i}`, `1${i}:00`, `1${i}:30`);
+    }
+    const racing = yieldingDb(sqlite);
+    const results = await Promise.all(
+      Array.from({ length: 8 }, (_, i) =>
+        updateBookingIfFree(racing, `bk_${i}`, { starts_at: SLOT_START, ends_at: SLOT_END }),
+      ),
+    );
+    expect(results.filter((r) => r.updated)).toHaveLength(1);
+  });
+
+  it("reports false for an unknown id", async () => {
+    expect((await updateBookingIfFree(db, "nope", { status: "confirmed" })).updated).toBe(false);
+  });
+
+  it("rejects input that would leave the update unguarded", () => {
+    const bad: Array<() => unknown> = [
+      () => buildUpdateIfFree("", { status: "confirmed" }),
+      () => buildUpdateIfFree(null as unknown as string, { status: "confirmed" }),
+      () => buildUpdateIfFree("a", {}),
+      () => buildUpdateIfFree("a", { starts_at: SLOT_START }),
+      () => buildUpdateIfFree("a", { starts_at: SLOT_END, ends_at: SLOT_START }),
+      () => buildUpdateIfFree("a", { id: "b" }),
+      () => buildUpdateIfFree("a", { provider_id: null }),
+      () => buildUpdateIfFree("a", { STATUS: "confirmed" }),
+      () => buildUpdateIfFree("a", { 'status" = 1 --': "x" }),
+      () =>
+        buildUpdateIfFree("a", { status: "confirmed" }, {
+          conflictWindow: { startsAt: SLOT_START, endsAt: SLOT_END },
+        }),
+    ];
+    for (const build of bad) expect(build).toThrow(RangeError);
   });
 });

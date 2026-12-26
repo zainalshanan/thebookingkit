@@ -48,7 +48,18 @@ export interface PaymentRecord {
   stripePaymentIntentId: string | null;
   amountCents: number;
   currency: string;
-  status: "pending" | "succeeded" | "failed" | "refunded" | "partially_refunded";
+  /**
+   * Values match the `payment_status` database enum. `"authorized"` and
+   * `"released"` only occur on no-show holds; neither counts as revenue.
+   */
+  status:
+    | "pending"
+    | "authorized"
+    | "succeeded"
+    | "failed"
+    | "refunded"
+    | "partially_refunded"
+    | "released";
   /** Discriminates between prepayment, no-show hold, and cancellation charges */
   paymentType: PaymentType;
   refundAmountCents: number;
@@ -73,7 +84,11 @@ export interface PaymentSummary {
   totalRevenueCents: number;
   /** Total refunded in cents */
   totalRefundedCents: number;
-  /** Net revenue (total - refunds) */
+  /**
+   * Money actually kept: collected minus refunded, over every collected
+   * payment. Unlike `totalRevenueCents` this includes fully refunded payments,
+   * which net to zero, so it is not always `total - refunds`.
+   */
   netRevenueCents: number;
   /** Revenue from deposit-type payments (subset of totalRevenueCents) */
   depositRevenueCents: number;
@@ -136,14 +151,14 @@ export function validateCancellationPolicy(policy: CancellationPolicy): void {
   const seenHours = new Set<number>();
 
   for (const tier of policy) {
-    if (typeof tier.hoursBefore !== "number" || tier.hoursBefore < 0) {
+    if (!Number.isFinite(tier.hoursBefore) || tier.hoursBefore < 0) {
       throw new PaymentValidationError(
         `Invalid hoursBefore: ${tier.hoursBefore}. Must be >= 0`,
       );
     }
 
     if (
-      typeof tier.feePercentage !== "number" ||
+      !Number.isFinite(tier.feePercentage) ||
       tier.feePercentage < 0 ||
       tier.feePercentage > 100
     ) {
@@ -173,8 +188,10 @@ export function validateCancellationPolicy(policy: CancellationPolicy): void {
 /**
  * Evaluate a cancellation policy to determine the fee for a cancellation.
  *
- * The policy tiers are checked from longest notice to shortest.
- * The first tier where the remaining hours is <= `hoursBefore` is matched.
+ * The policy tiers are checked from longest notice to shortest, whatever order
+ * they are passed in. The first tier where the remaining hours is >=
+ * `hoursBefore` is matched. When the notice is shorter than every tier, the
+ * shortest-notice tier applies.
  *
  * Example policy:
  * ```
@@ -185,7 +202,7 @@ export function validateCancellationPolicy(policy: CancellationPolicy): void {
  * ]
  * ```
  *
- * @param policy - The cancellation policy tiers (sorted descending by hoursBefore)
+ * @param policy - The cancellation policy tiers
  * @param bookingStartsAt - When the booking starts
  * @param cancelledAt - When the cancellation is happening
  * @param originalAmountCents - The original payment amount in cents
@@ -198,7 +215,7 @@ export function evaluateCancellationFee(
   cancelledAt: Date,
   originalAmountCents: number,
 ): CancellationFeeResult {
-  if (originalAmountCents < 0) {
+  if (!Number.isFinite(originalAmountCents) || originalAmountCents < 0) {
     throw new PaymentValidationError("Original amount must be >= 0");
   }
 
@@ -209,15 +226,22 @@ export function evaluateCancellationFee(
   const hoursRemaining =
     (bookingStartsAt.getTime() - cancelledAt.getTime()) / (1000 * 60 * 60);
 
+  if (Number.isNaN(hoursRemaining)) {
+    throw new PaymentValidationError("Booking start and cancellation time must be valid dates");
+  }
+
   if (hoursRemaining < 0) {
     throw new PaymentValidationError("Cannot cancel a booking that has already started");
   }
 
-  // Walk tiers from longest notice to shortest
-  // Find the tier where hoursRemaining is >= tier.hoursBefore
-  let matchedTier = policy[policy.length - 1]; // default to shortest notice tier
+  // Walk tiers from longest notice to shortest. Sort a copy: an ascending policy
+  // would otherwise match its 0-hour tier for every cancellation.
+  const tiers = [...policy].sort((a, b) => b.hoursBefore - a.hoursBefore);
 
-  for (const tier of policy) {
+  // Find the tier where hoursRemaining is >= tier.hoursBefore
+  let matchedTier = tiers[tiers.length - 1]; // default to shortest notice tier
+
+  for (const tier of tiers) {
     if (hoursRemaining >= tier.hoursBefore) {
       matchedTier = tier;
       break;
@@ -243,6 +267,12 @@ export function evaluateCancellationFee(
 /**
  * Compute an aggregated payment summary from a list of payment records.
  *
+ * A `cancellation_fee` row that shares its `stripePaymentIntentId` with a
+ * prepayment or deposit records money kept back from that charge, not a second
+ * charge, so it is counted in `countByType` but adds no revenue.
+ *
+ * Amounts are summed as-is: pass records of a single currency.
+ *
  * @param payments - Array of payment records
  * @returns Aggregated summary with revenue, refunds, and counts
  */
@@ -258,7 +288,14 @@ export function computePaymentSummary(
   };
   let totalRevenueCents = 0;
   let totalRefundedCents = 0;
+  let netRevenueCents = 0;
   let depositRevenueCents = 0;
+
+  const chargedIntents = new Set(
+    payments
+      .filter((p) => p.paymentType !== "cancellation_fee")
+      .map((p) => p.stripePaymentIntentId),
+  );
 
   for (const payment of payments) {
     countByStatus[payment.status] =
@@ -266,20 +303,30 @@ export function computePaymentSummary(
     countByType[payment.paymentType] =
       (countByType[payment.paymentType] || 0) + 1;
 
+    const isRetainedFee =
+      payment.paymentType === "cancellation_fee" &&
+      payment.stripePaymentIntentId !== null &&
+      chargedIntents.has(payment.stripePaymentIntentId);
+    if (isRetainedFee) continue;
+
     if (payment.status === "succeeded" || payment.status === "partially_refunded") {
+      netRevenueCents += payment.amountCents;
       totalRevenueCents += payment.amountCents;
       if (payment.paymentType === "deposit") {
         depositRevenueCents += payment.amountCents;
       }
     }
 
+    if (payment.status === "refunded") netRevenueCents += payment.amountCents;
+
+    netRevenueCents -= payment.refundAmountCents;
     totalRefundedCents += payment.refundAmountCents;
   }
 
   return {
     totalRevenueCents,
     totalRefundedCents,
-    netRevenueCents: totalRevenueCents - totalRefundedCents,
+    netRevenueCents,
     depositRevenueCents,
     countByStatus,
     countByType,
@@ -337,12 +384,12 @@ export function computeDepositAmount(
   const pct = cfg.depositPercentage ?? 0;
   const fixed = cfg.depositCents ?? 0;
 
-  if (typeof pct !== "number" || pct < 0 || pct > 100) {
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
     throw new PaymentValidationError(
       `Invalid depositPercentage: ${pct}. Must be 0–100`,
     );
   }
-  if (typeof fixed !== "number" || fixed < 0) {
+  if (!Number.isFinite(fixed) || fixed < 0) {
     throw new PaymentValidationError(
       `Invalid depositCents: ${fixed}. Must be >= 0`,
     );
@@ -396,9 +443,22 @@ export function validateCurrency(currency: string): void {
 }
 
 /**
- * Format a payment amount in cents to a display string.
+ * Currencies whose smallest unit is the whole currency unit. ISK and UGX are
+ * absent on purpose: Stripe still takes them as two-decimal amounts.
+ */
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  "BIF", "CLP", "DJF", "GNF", "JPY", "KMF", "KRW", "MGA",
+  "PYG", "RWF", "VND", "VUV", "XAF", "XOF", "XPF",
+]);
+
+/** Currencies whose smallest unit is one thousandth of the currency unit. */
+const THREE_DECIMAL_CURRENCIES = new Set(["BHD", "JOD", "KWD", "OMR", "TND"]);
+
+/**
+ * Format a payment amount to a display string.
  *
- * @param amountCents - Amount in cents
+ * @param amountCents - Amount in the currency's smallest unit, as sent to the
+ *   payment provider (cents for USD, whole yen for JPY, fils for KWD)
  * @param currency - ISO 4217 currency code
  * @returns Formatted string like "$25.00"
  */
@@ -406,14 +466,20 @@ export function formatPaymentAmount(
   amountCents: number,
   currency: string,
 ): string {
-  const amount = amountCents / 100;
+  const code = currency.toUpperCase();
+  const decimals = ZERO_DECIMAL_CURRENCIES.has(code)
+    ? 0
+    : THREE_DECIMAL_CURRENCIES.has(code)
+      ? 3
+      : 2;
+  const amount = amountCents / 10 ** decimals;
   try {
     return new Intl.NumberFormat("en-US", {
       style: "currency",
-      currency: currency.toUpperCase(),
+      currency: code,
     }).format(amount);
   } catch {
     // Fallback for unsupported currencies
-    return `${currency.toUpperCase()} ${amount.toFixed(2)}`;
+    return `${code} ${amount.toFixed(decimals)}`;
   }
 }

@@ -5,7 +5,7 @@ import {
 
 /** Options for the serialization retry wrapper */
 export interface SerializableRetryOptions {
-  /** Maximum number of retries on serialization failure. Default: 3 */
+  /** Maximum number of retries on serialization failure or deadlock. Default: 3 */
   maxRetries?: number;
   /** Base delay in milliseconds for exponential backoff. Default: 50 */
   baseDelayMs?: number;
@@ -14,9 +14,11 @@ export interface SerializableRetryOptions {
 /**
  * Postgres SQLSTATE codes we handle:
  * - 40001: serialization_failure (SERIALIZABLE transaction contention)
+ * - 40P01: deadlock_detected (two concurrent inserts into an EXCLUDE
+ *   constraint can wait on each other; Postgres aborts one of them)
  * - 23P01: exclusion_violation (EXCLUDE constraint — slot already taken)
  */
-const SERIALIZATION_FAILURE = "40001";
+const RETRYABLE_CODES = new Set(["40001", "40P01"]);
 const EXCLUSION_VIOLATION = "23P01";
 
 /**
@@ -37,18 +39,23 @@ function getPostgresErrorCode(error: unknown, depth = 0): string | undefined {
 /**
  * Wraps a database operation in serialization retry logic.
  *
- * If the operation fails with SQLSTATE 40001 (serialization_failure),
- * retries up to `maxRetries` times with jittered exponential backoff.
+ * If the operation fails with SQLSTATE 40001 (serialization_failure) or
+ * 40P01 (deadlock_detected), retries up to `maxRetries` times with jittered
+ * exponential backoff.
  *
  * If the operation fails with SQLSTATE 23P01 (exclusion_violation),
  * immediately throws a `BookingConflictError` (no retry — the slot is taken).
+ *
+ * This only retries: `fn` must open the transaction itself and choose its
+ * isolation level. `fn` runs again from the start on every retry, so keep side
+ * effects such as emails or payments out of it.
  *
  * @example
  * ```ts
  * const booking = await withSerializableRetry(
  *   () => db.transaction(async (tx) => {
- *     // insert booking in SERIALIZABLE isolation
- *   }),
+ *     // check availability, insert booking
+ *   }, { isolationLevel: "serializable" }),
  *   { maxRetries: 3 }
  * );
  * ```
@@ -57,7 +64,8 @@ export async function withSerializableRetry<T>(
   fn: () => Promise<T>,
   options?: SerializableRetryOptions,
 ): Promise<T> {
-  const maxRetries = options?.maxRetries ?? 3;
+  // NaN or a negative count means "no retries", never "do not run"
+  const maxRetries = Math.max(0, options?.maxRetries ?? 3) || 0;
   const baseDelayMs = options?.baseDelayMs ?? 50;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -71,16 +79,18 @@ export async function withSerializableRetry<T>(
         throw new BookingConflictError();
       }
 
-      // Serialization failure — retry with backoff
-      if (code === SERIALIZATION_FAILURE && attempt < maxRetries) {
+      const retryable = code !== undefined && RETRYABLE_CODES.has(code);
+
+      // Serialization failure or deadlock — retry with backoff
+      if (retryable && attempt < maxRetries) {
         const delay = baseDelayMs * Math.pow(2, attempt);
         const jitter = Math.random() * delay;
         await new Promise((resolve) => setTimeout(resolve, delay + jitter));
         continue;
       }
 
-      // All retries exhausted for serialization failure
-      if (code === SERIALIZATION_FAILURE) {
+      // All retries exhausted
+      if (retryable) {
         throw new SerializationRetryExhaustedError(maxRetries);
       }
 

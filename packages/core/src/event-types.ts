@@ -44,6 +44,9 @@ const MIN_DURATION = 5;
 /** Maximum duration in minutes */
 const MAX_DURATION = 480;
 
+/** Longest address an SMTP path can carry (RFC 5321) */
+const MAX_EMAIL_LENGTH = 254;
+
 /**
  * Validate event type configuration fields.
  * Throws EventTypeValidationError on invalid input.
@@ -72,6 +75,20 @@ export function validateEventType(input: {
         "slug",
         "Slug must contain only lowercase letters, numbers, and hyphens.",
       );
+    }
+  }
+
+  for (const field of [
+    "durationMinutes",
+    "bufferBefore",
+    "bufferAfter",
+    "minimumNoticeMinutes",
+    "maxFutureDays",
+    "maxSeats",
+  ] as const) {
+    // NaN passes every range check below, and these are integer columns
+    if (input[field] !== undefined && !Number.isInteger(input[field])) {
+      throw new EventTypeValidationError(field, `${field} must be a whole number.`);
     }
   }
 
@@ -183,6 +200,8 @@ export function generateSlug(title: string): string {
 
 /**
  * Validate custom question responses against the question definitions.
+ * An answer of the wrong type is an error, so this is safe to run on a parsed
+ * request body. A required checkbox must be ticked.
  * Returns an array of validation errors (empty if all valid).
  */
 export function validateQuestionResponses(
@@ -194,43 +213,74 @@ export function validateQuestionResponses(
   for (const q of questions) {
     const value = responses[q.key];
 
-    const isEmpty = value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0);
-    if (q.isRequired && isEmpty) {
-      errors.push(`"${q.label}" is required.`);
+    // The answers come from an untrusted request body, so their runtime shape
+    // may not match the declared type.
+    const isEmpty =
+      value === undefined ||
+      value === null ||
+      (typeof value === "string" && value.trim() === "") ||
+      (Array.isArray(value) && value.length === 0) ||
+      (q.type === "checkbox" && value === false);
+    if (isEmpty) {
+      if (q.isRequired) errors.push(`"${q.label}" is required.`);
       continue;
     }
 
-    if (isEmpty) continue;
+    switch (q.type) {
+      case "email":
+        // Length first: the pattern backtracks quadratically on long input
+        if (
+          typeof value !== "string" ||
+          value.length > MAX_EMAIL_LENGTH ||
+          !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)
+        ) {
+          errors.push(`"${q.label}" must be a valid email address.`);
+        }
+        break;
 
-    if (q.type === "email" && typeof value === "string") {
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) {
-        errors.push(`"${q.label}" must be a valid email address.`);
-      }
-    }
+      case "phone":
+        if (typeof value !== "string" || !/^[+]?[\d\s()-]{7,20}$/.test(value)) {
+          errors.push(`"${q.label}" must be a valid phone number.`);
+        }
+        break;
 
-    if (q.type === "phone" && typeof value === "string") {
-      if (!/^[+]?[\d\s()-]{7,20}$/.test(value)) {
-        errors.push(`"${q.label}" must be a valid phone number.`);
-      }
-    }
+      case "number":
+        if (
+          !["string", "number"].includes(typeof value) ||
+          !Number.isFinite(Number(value))
+        ) {
+          errors.push(`"${q.label}" must be a number.`);
+        }
+        break;
 
-    if (q.type === "number" && typeof value === "string") {
-      if (isNaN(Number(value))) {
-        errors.push(`"${q.label}" must be a number.`);
-      }
-    }
+      case "single_select":
+        if (typeof value !== "string" || (q.options && !q.options.includes(value))) {
+          errors.push(`"${q.label}" must be one of: ${(q.options ?? []).join(", ")}.`);
+        }
+        break;
 
-    if (q.type === "single_select" && typeof value === "string" && q.options) {
-      if (!q.options.includes(value)) {
-        errors.push(`"${q.label}" must be one of: ${q.options.join(", ")}.`);
+      case "multi_select": {
+        const selected: unknown[] = Array.isArray(value) ? value : [value];
+        const invalid = selected.filter(
+          (v) => typeof v !== "string" || (q.options && !q.options.includes(v)),
+        );
+        if (invalid.length > 0) {
+          const listed = invalid.map((v) => (typeof v === "string" ? v : JSON.stringify(v)));
+          errors.push(`"${q.label}" contains invalid options: ${listed.join(", ")}.`);
+        }
+        break;
       }
-    }
 
-    if (q.type === "multi_select" && Array.isArray(value) && q.options) {
-      const invalid = value.filter((v) => !q.options!.includes(v));
-      if (invalid.length > 0) {
-        errors.push(`"${q.label}" contains invalid options: ${invalid.join(", ")}.`);
-      }
+      case "checkbox":
+        if (typeof value !== "boolean" && typeof value !== "string") {
+          errors.push(`"${q.label}" must be checked or unchecked.`);
+        }
+        break;
+
+      default:
+        if (typeof value === "object") {
+          errors.push(`"${q.label}" must be text.`);
+        }
     }
   }
 

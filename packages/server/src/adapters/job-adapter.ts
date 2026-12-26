@@ -1,6 +1,6 @@
 /**
  * Background job adapter interface.
- * Default implementation uses Inngest. Swap to Trigger.dev,
+ * No implementation ships with the package. Implement it for Inngest, Trigger.dev,
  * BullMQ, or Vercel Cron by implementing this interface.
  */
 export interface JobAdapter {

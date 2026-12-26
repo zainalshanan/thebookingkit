@@ -8,6 +8,7 @@ import {
   jsonb,
   varchar,
   index,
+  check,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import {
@@ -26,6 +27,11 @@ import {
   bookingSourceEnum,
   walkInStatusEnum,
 } from "./enums.js";
+
+// CHECK constraints and indexes declared here are mirrored in
+// migrations/0008_integrity_constraints.sql. Keep both in sync: `drizzle-kit
+// push` drops any CHECK or index the SQL migrations create that is not declared
+// here (it leaves EXCLUDE constraints, triggers and functions alone).
 
 // ---------------------------------------------------------------------------
 // Shared column helpers
@@ -155,6 +161,15 @@ export const eventTypes = pgTable(
   },
   (table) => [
     index("event_types_provider_id_idx").on(table.providerId),
+    index("event_types_team_id_idx").on(table.teamId),
+    check(
+      "event_types_scheduling_chk",
+      sql`${table.durationMinutes} > 0 AND ${table.bufferBefore} >= 0 AND ${table.bufferAfter} >= 0 AND ${table.maxSeats} >= 1`,
+    ),
+    check(
+      "event_types_amounts_chk",
+      sql`${table.priceCents} >= 0 AND ${table.noShowFeeCents} >= 0 AND ${table.depositCents} >= 0 AND ${table.depositPercentage} BETWEEN 0 AND 100`,
+    ),
   ],
 );
 
@@ -286,6 +301,11 @@ export const bookings = pgTable(
     index("bookings_status_idx").on(table.status),
     index("bookings_resource_id_idx").on(table.resourceId),
     index("bookings_provider_starts_at_idx").on(table.providerId, table.startsAt),
+    index("bookings_team_id_idx").on(table.teamId),
+    index("bookings_recurring_booking_id_idx").on(table.recurringBookingId),
+    // An empty range overlaps nothing, so without this the EXCLUDE constraints
+    // would let zero-length bookings through.
+    check("bookings_time_range_chk", sql`${table.endsAt} > ${table.startsAt}`),
   ],
 );
 
@@ -369,7 +389,14 @@ export const payments = pgTable(
     metadata: jsonb("metadata").default({}),
     ...timestamps(),
   },
-  (table) => [index("payments_booking_id_idx").on(table.bookingId)],
+  (table) => [
+    index("payments_booking_id_idx").on(table.bookingId),
+    index("payments_stripe_payment_intent_id_idx").on(table.stripePaymentIntentId),
+    check(
+      "payments_amounts_chk",
+      sql`${table.amountCents} >= 0 AND ${table.refundAmountCents} >= 0`,
+    ),
+  ],
 );
 
 // ---------------------------------------------------------------------------
@@ -437,6 +464,7 @@ export const workflowLogs = pgTable(
   },
   (table) => [
     index("workflow_logs_workflow_id_idx").on(table.workflowId),
+    index("workflow_logs_booking_id_idx").on(table.bookingId),
   ],
 );
 
@@ -527,6 +555,7 @@ export const resources = pgTable(
   (table) => [
     index("resources_organization_id_idx").on(table.organizationId),
     index("resources_type_idx").on(table.type),
+    check("resources_capacity_chk", sql`${table.capacity} >= 1`),
   ],
 );
 

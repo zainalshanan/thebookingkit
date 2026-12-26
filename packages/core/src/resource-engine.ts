@@ -13,19 +13,15 @@
  * - `getResourcePoolSummary`     — admin dashboard utilization snapshot
  */
 
-import { addMinutes, areIntervalsOverlapping } from "date-fns";
-import { fromZonedTime } from "date-fns-tz";
-import { parseRecurrence } from "./rrule-parser.js";
 import {
-  expandRules,
-  applyOverrides,
-  generateCandidateSlots,
-  formatDateOnly,
-  formatDateInTimezone,
+  checkAvailabilityWindow,
+  computeCandidateSlots,
   formatInTimezone,
   getActiveBookings,
+  requiredGapMinutes,
+  resolveProviderTimezone,
 } from "./slot-pipeline.js";
-import { applySlotRelease } from "./slot-release.js";
+import { applySlotRelease, type SlotFillSample } from "./slot-release.js";
 import { ResourceUnavailableError } from "./errors.js";
 import type {
   DateRange,
@@ -46,14 +42,13 @@ import type {
 /**
  * Pre-processed booking boundary used in the hot capacity-check loop.
  *
- * Storing pre-buffered epoch millisecond boundaries avoids repeated
- * `addMinutes` calls (which allocate new Date objects) and `areIntervalsOverlapping`
- * calls (which take object literal arguments) on every candidate slot.
+ * Storing pre-buffered epoch millisecond boundaries avoids allocating Dates and
+ * interval objects on every candidate slot.
  */
 interface BufferedBooking {
-  /** bufferedStart in epoch ms: booking.startsAt - bufferBefore */
+  /** Booking start in epoch ms, minus the required gap */
   bufferedStartMs: number;
-  /** bufferedEnd in epoch ms: booking.endsAt + bufferAfter */
+  /** Booking end in epoch ms, plus the required gap */
   bufferedEndMs: number;
   /** Raw booking start in epoch ms (used for direct-overlap detection) */
   startsAtMs: number;
@@ -66,37 +61,40 @@ interface BufferedBooking {
 /**
  * Pre-process a resource's active bookings into epoch-millisecond boundaries.
  *
- * Called once per resource before the candidate-slot loop, eliminating
- * per-slot `addMinutes` allocations and `areIntervalsOverlapping` objects.
- *
  * @param bookings - All bookings for the resource
- * @param bufferBeforeMs - Buffer in milliseconds to subtract from each booking start
- * @param bufferAfterMs - Buffer in milliseconds to add to each booking end
+ * @param bufferBefore - Minutes to keep free before each booking
+ * @param bufferAfter - Minutes to keep free after each booking
  * @returns Pre-computed boundary objects for every active booking
  */
 function precomputeActiveBookings(
   bookings: BookingInput[],
-  bufferBeforeMs: number,
-  bufferAfterMs: number,
+  bufferBefore: number,
+  bufferAfter: number,
 ): BufferedBooking[] {
-  const result: BufferedBooking[] = [];
-  for (const b of bookings) {
-    if (b.status === "cancelled" || b.status === "rejected" || b.status === "no_show") continue;
+  const gapMs = requiredGapMinutes(bufferBefore, bufferAfter) * 60_000;
+  return getActiveBookings(bookings).map((b) => {
     const startsAtMs = b.startsAt.getTime();
     const endsAtMs = b.endsAt.getTime();
-    result.push({
-      bufferedStartMs: startsAtMs - bufferBeforeMs,
-      bufferedEndMs: endsAtMs + bufferAfterMs,
+    return {
+      bufferedStartMs: startsAtMs - gapMs,
+      bufferedEndMs: endsAtMs + gapMs,
       startsAtMs,
       endsAtMs,
       guestCount: b.guestCount ?? 1,
-    });
-  }
-  return result;
+    };
+  });
+}
+
+/** What the active bookings leave of a resource during one slot */
+interface SlotOccupancy {
+  /** Capacity left after the guests of every overlapping booking (≥ 0) */
+  remaining: number;
+  /** How the slot is touched: by a booking itself, only by its buffer, or not */
+  conflict: "resource_booked" | "buffer_conflict" | null;
 }
 
 /**
- * Compute remaining capacity using pre-buffered epoch-ms boundaries.
+ * Measure how much of a resource is taken during a slot.
  *
  * All comparisons are integer arithmetic — no Date allocations or object
  * literal arguments in the hot path.
@@ -105,107 +103,109 @@ function precomputeActiveBookings(
  * @param bufferedBookings - Pre-computed from `precomputeActiveBookings`
  * @param slotStartMs - Candidate slot start in epoch ms
  * @param slotEndMs - Candidate slot end in epoch ms
- * @returns Remaining capacity (≥ 0)
  */
-function computeRemainingCapacityFast(
+function measureOccupancy(
   capacity: number,
   bufferedBookings: BufferedBooking[],
   slotStartMs: number,
   slotEndMs: number,
-): number {
+): SlotOccupancy {
   let occupied = 0;
+  let conflict: SlotOccupancy["conflict"] = null;
   for (const booking of bufferedBookings) {
-    // areIntervalsOverlapping semantics: overlap when start < otherEnd && end > otherStart
     if (slotStartMs < booking.bufferedEndMs && slotEndMs > booking.bufferedStartMs) {
       occupied += booking.guestCount;
+      if (slotStartMs < booking.endsAtMs && slotEndMs > booking.startsAtMs) {
+        conflict = "resource_booked";
+      } else {
+        conflict ??= "buffer_conflict";
+      }
     }
   }
-  return Math.max(0, capacity - occupied);
+  return { remaining: Math.max(0, capacity - occupied), conflict };
 }
 
 /**
- * Compute the remaining capacity for a resource at a given time window,
- * accounting for overlapping active bookings.
- *
- * Buffer expansion is applied per booking: the effective blocked range of an
- * existing booking is `[startsAt - bufferBefore, endsAt + bufferAfter]`.
- *
- * This function is used by `isResourceSlotAvailable` and `checkSingleResource`
- * where pre-computation per resource is not worth the overhead (single call path).
- *
- * @param resource - The resource to evaluate
- * @param slotStart - Proposed slot start (UTC)
- * @param slotEnd - Proposed slot end (UTC)
- * @param bufferBefore - Minutes of buffer before the slot to block
- * @param bufferAfter - Minutes of buffer after the slot to block
- * @returns Remaining capacity (resource.capacity minus the sum of guestCount
- *   for every active booking that overlaps the buffered window). Can be zero
- *   but never negative.
+ * Whether a resource has no schedule at all, as opposed to a closed one.
+ * `assignResource` treats such resources as always open.
  */
-function computeRemainingCapacity(
-  resource: ResourceInput,
-  slotStart: Date,
-  slotEnd: Date,
-  bufferBefore: number,
-  bufferAfter: number,
-): number {
-  const active = getActiveBookings(resource.bookings);
-  let occupiedCapacity = 0;
+function hasNoSchedule(resource: ResourceInput): boolean {
+  return resource.rules.length === 0 && resource.overrides.length === 0;
+}
 
-  for (const booking of active) {
-    const bufferedStart = addMinutes(booking.startsAt, -bufferBefore);
-    const bufferedEnd = addMinutes(booking.endsAt, bufferAfter);
+/** One resource's offer for one slot time */
+interface ResourceCandidate {
+  resource: ResourceInput;
+  start: Date;
+  end: Date;
+  remaining: number;
+  /** Whether the slot can still be booked on this resource */
+  available: boolean;
+  /** Booked share of the resource during the slot, from 0 to 1 */
+  filled: number;
+}
 
-    if (
-      areIntervalsOverlapping(
-        { start: slotStart, end: slotEnd },
-        { start: bufferedStart, end: bufferedEnd },
-      )
-    ) {
-      occupiedCapacity += booking.guestCount ?? 1;
+/**
+ * Run the slot pipeline for every resource and measure each slot's occupancy.
+ *
+ * Shared by `getResourceAvailableSlots` and `getResourcePoolSummary`. Slots that
+ * are already over are left out.
+ */
+function computeResourceCandidates(
+  pool: ResourceInput[],
+  dateRange: DateRange,
+  minRemaining: number,
+  options: ResourceSlotOptions | undefined,
+): ResourceCandidate[] {
+  const duration = options?.duration ?? 30;
+  const slotInterval = options?.slotInterval ?? duration;
+  const nowMs = (options?.now ?? new Date()).getTime();
+  const sharing = options?.sharedCapacity;
+
+  const candidates: ResourceCandidate[] = [];
+
+  for (const resource of pool) {
+    const slots = computeCandidateSlots(
+      resource.rules,
+      resource.overrides,
+      dateRange,
+      duration,
+      slotInterval,
+    );
+    // Pre-computed once per resource, not per candidate
+    const bufferedBookings = precomputeActiveBookings(
+      resource.bookings,
+      options?.bufferBefore ?? 0,
+      options?.bufferAfter ?? 0,
+    );
+
+    for (const { start, end } of slots) {
+      if (end.getTime() <= nowMs) continue;
+
+      const { remaining, conflict } = measureOccupancy(
+        resource.capacity,
+        bufferedBookings,
+        start.getTime(),
+        end.getTime(),
+      );
+      const available =
+        remaining >= minRemaining && !(sharing === false && conflict !== null);
+
+      candidates.push({
+        resource,
+        start,
+        end,
+        remaining,
+        available,
+        filled:
+          remaining === 0 || (!sharing && conflict !== null)
+            ? 1
+            : 1 - (sharing ? remaining / resource.capacity : 1),
+      });
     }
   }
 
-  return Math.max(0, resource.capacity - occupiedCapacity);
-}
-
-/**
- * Check whether a booking overlaps a time window, respecting buffer time.
- *
- * @param booking - The booking to test
- * @param slotStart - Proposed start time (UTC)
- * @param slotEnd - Proposed end time (UTC)
- * @param bufferBefore - Minutes of pre-slot buffer applied to booking boundaries
- * @param bufferAfter - Minutes of post-slot buffer applied to booking boundaries
- * @returns `true` when the booking's buffered interval overlaps with the slot
- */
-function bookingOverlaps(
-  booking: BookingInput,
-  slotStart: Date,
-  slotEnd: Date,
-  bufferBefore: number,
-  bufferAfter: number,
-): boolean {
-  return areIntervalsOverlapping(
-    { start: slotStart, end: slotEnd },
-    {
-      start: addMinutes(booking.startsAt, -bufferBefore),
-      end: addMinutes(booking.endsAt, bufferAfter),
-    },
-  );
-}
-
-/**
- * Determine the provider timezone for a resource.
- *
- * Falls back to "UTC" when the resource has no availability rules (e.g. a
- * resource whose schedule is entirely driven by overrides).
- *
- * @param resource - The resource whose timezone to resolve
- * @returns IANA timezone string
- */
-function resolveResourceTz(resource: ResourceInput): string {
-  return resource.rules.length > 0 ? resource.rules[0].timezone : "UTC";
+  return candidates;
 }
 
 // ---------------------------------------------------------------------------
@@ -223,7 +223,10 @@ function resolveResourceTz(resource: ResourceInput): string {
  * Filtering:
  * - Inactive resources (`isActive !== true`) are excluded.
  * - `options.resourceType` limits computation to a specific type.
- * - `options.minCapacity` filters out resources too small for the party.
+ * - `options.minCapacity` filters out resources too small for the party, and
+ *   slots at which other bookings leave less than that.
+ * - `options.sharedCapacity` decides whether a partly occupied resource is still
+ *   offered (it is, unless set to `false`).
  * - `options.bufferBefore`/`bufferAfter` apply per resource.
  * - Slots whose `end` is before `options.now` (default `new Date()`) are
  *   discarded so callers never see bookable times in the past.
@@ -246,10 +249,6 @@ export function getResourceAvailableSlots(
   customerTimezone: string,
   options?: ResourceSlotOptions,
 ): ResourceSlot[] {
-  const duration = options?.duration ?? 30;
-  const bufferBefore = options?.bufferBefore ?? 0;
-  const bufferAfter = options?.bufferAfter ?? 0;
-  const slotInterval = options?.slotInterval ?? duration;
   const now = options?.now ?? new Date();
 
   // --- Filter the pool ---
@@ -266,71 +265,34 @@ export function getResourceAvailableSlots(
 
   if (pool.length === 0) return [];
 
-  // Buffer times in milliseconds — computed once, used in pre-computation below
-  const bufferBeforeMs = bufferBefore * 60_000;
-  const bufferAfterMs = bufferAfter * 60_000;
-  const nowMs = now.getTime();
-
   // --- Per-resource pipeline ---
+  const candidates = computeResourceCandidates(
+    pool,
+    dateRange,
+    Math.max(1, options?.minCapacity ?? 1),
+    options,
+  );
+
   // Key: epoch-ms tuple "startMs|endMs" → map of resourceId → AvailableResource
-  // Using epoch-ms strings avoids calling toISOString() in the hot candidate loop;
   // ISO strings are derived once during result assembly.
   const slotMap = new Map<string, Map<string, AvailableResource>>();
 
-  for (const resource of pool) {
-    const resourceTz = resolveResourceTz(resource);
+  for (const { resource, start, end, remaining, available } of candidates) {
+    if (!available) continue;
 
-    // Step 1: Expand rules into raw UTC windows
-    const rawWindows = expandRules(resource.rules, dateRange);
-
-    // Step 2: Apply overrides
-    const maskedWindows = applyOverrides(rawWindows, resource.overrides, resourceTz);
-
-    // Step 3: Chop into candidate slots
-    const candidates = generateCandidateSlots(maskedWindows, duration, slotInterval);
-
-    // Pre-compute buffered booking boundaries once per resource (not per candidate).
-    // This converts active-booking filtering + addMinutes + areIntervalsOverlapping
-    // into a single integer-comparison loop in the hot path below.
-    const bufferedBookings = precomputeActiveBookings(
-      resource.bookings,
-      bufferBeforeMs,
-      bufferAfterMs,
-    );
-
-    // Step 4: Capacity-aware filter
-    for (const candidate of candidates) {
-      const slotEndMs = candidate.end.getTime();
-
-      // Discard past slots — compare epoch ms (no Date construction)
-      if (slotEndMs <= nowMs) continue;
-
-      const slotStartMs = candidate.start.getTime();
-
-      const remaining = computeRemainingCapacityFast(
-        resource.capacity,
-        bufferedBookings,
-        slotStartMs,
-        slotEndMs,
-      );
-
-      if (remaining < 1) continue;
-
-      // Use epoch-ms tuple as map key — avoids toISOString() in the hot loop
-      const key = `${slotStartMs}|${slotEndMs}`;
-      let resourcesAtSlot = slotMap.get(key);
-      if (!resourcesAtSlot) {
-        resourcesAtSlot = new Map<string, AvailableResource>();
-        slotMap.set(key, resourcesAtSlot);
-      }
-
-      resourcesAtSlot.set(resource.id, {
-        resourceId: resource.id,
-        resourceName: resource.name,
-        resourceType: resource.type,
-        remainingCapacity: remaining,
-      });
+    const key = `${start.getTime()}|${end.getTime()}`;
+    let resourcesAtSlot = slotMap.get(key);
+    if (!resourcesAtSlot) {
+      resourcesAtSlot = new Map<string, AvailableResource>();
+      slotMap.set(key, resourcesAtSlot);
     }
+
+    resourcesAtSlot.set(resource.id, {
+      resourceId: resource.id,
+      resourceName: resource.name,
+      resourceType: resource.type,
+      remainingCapacity: remaining,
+    });
   }
 
   if (slotMap.size === 0) return [];
@@ -380,26 +342,26 @@ export function getResourceAvailableSlots(
   // slotRelease is undefined this block is skipped — zero overhead.
   if (options?.slotRelease) {
     // Extract raw { start, end } pairs from the assembled result.
-    const candidates = result.map((rs) => ({
+    const poolSlots = result.map((rs) => ({
       start: new Date(rs.startTime),
       end: new Date(rs.endTime),
     }));
 
-    // Aggregate all pool bookings for pool-level fill rate computation.
-    const allPoolBookings = pool.flatMap((r) => r.bookings);
-
-    // Derive provider timezone from the first rule of the first pool resource.
-    const providerTz =
-      pool.length > 0 && pool[0].rules.length > 0
-        ? pool[0].rules[0].timezone
-        : "UTC";
+    // Fill rates cover the whole pool: one sample per resource and slot, so one
+    // booking on one of ten tables counts as 10% full.
+    const fillSamples: SlotFillSample[] = candidates.map(({ start, filled }) => ({
+      start,
+      filled,
+    }));
 
     const releaseResult = applySlotRelease(
-      candidates,
+      poolSlots,
       options.slotRelease,
-      allPoolBookings,
-      providerTz,
+      pool.flatMap((r) => r.bookings),
+      // The first pool resource's timezone delimits the release windows
+      resolveProviderTimezone(pool[0].rules, pool[0].overrides),
       now,
+      fillSamples,
     );
 
     // Filter result to only surviving slots.
@@ -438,7 +400,10 @@ export function getResourceAvailableSlots(
  * The function applies the requested allocation `strategy` after narrowing the
  * pool to resources that are active, match the optional `resourceType`, have
  * sufficient capacity for the party (`requestedCapacity`), and are free at the
- * requested time (no overlapping active bookings within buffer boundaries).
+ * requested time: open according to their rules and overrides, with no
+ * overlapping active bookings within buffer boundaries. A resource with neither
+ * rules nor overrides counts as always open. With `sharedCapacity: true`,
+ * overlapping bookings are allowed as long as the party still fits.
  *
  * Strategies:
  * - `"best_fit"` (default) — smallest resource whose `capacity >= requestedCapacity`
@@ -449,7 +414,7 @@ export function getResourceAvailableSlots(
  * Error escalation:
  * 1. No resource matches the requested `resourceType` → `"no_matching_type"`
  * 2. No matching resource has sufficient `capacity` → `"no_capacity"`
- * 3. All capacity-sufficient resources are booked → `"all_booked"`
+ * 3. All capacity-sufficient resources are booked or closed → `"all_booked"`
  *
  * @param resources - The pool of bookable resources
  * @param startTime - Requested booking start time (UTC)
@@ -491,11 +456,19 @@ export function assignResource(
     throw new ResourceUnavailableError("no_capacity");
   }
 
-  // --- Step 4: availability filter (no overlapping active bookings) ---
+  // --- Step 4: availability filter (open, and no overlapping active bookings) ---
   const freeResources = capacityFiltered.filter((resource) => {
-    const active = getActiveBookings(resource.bookings);
-    return !active.some((booking) =>
-      bookingOverlaps(booking, startTime, endTime, bufferBefore, bufferAfter),
+    const { remaining, conflict } = measureOccupancy(
+      resource.capacity,
+      precomputeActiveBookings(resource.bookings, bufferBefore, bufferAfter),
+      startTime.getTime(),
+      endTime.getTime(),
+    );
+    const free = options?.sharedCapacity ? remaining >= requestedCapacity : conflict === null;
+    return (
+      free &&
+      (hasNoSchedule(resource) ||
+        checkAvailabilityWindow(resource.rules, resource.overrides, startTime, endTime) === null)
     );
   });
 
@@ -584,7 +557,9 @@ export function assignResource(
  * @param endTime - Proposed slot end time (UTC)
  * @param bufferBefore - Buffer minutes before the slot (default 0)
  * @param bufferAfter - Buffer minutes after the slot (default 0)
- * @param options - Optional `options.now` for test determinism
+ * @param options - Optional. `sharedCapacity: true` accepts overlapping bookings
+ *   while capacity remains; `now` rejects slots that are already over; the
+ *   pool-level check also applies `resourceType` and `minCapacity`
  * @returns Availability result with remaining capacity or failure reason
  */
 export function isResourceSlotAvailable(
@@ -596,31 +571,30 @@ export function isResourceSlotAvailable(
   bufferAfter = 0,
   options?: ResourceSlotOptions,
 ): ResourceSlotAvailabilityResult {
+  const check = (resource: ResourceInput) =>
+    checkSingleResource(resource, startTime, endTime, bufferBefore, bufferAfter, options);
+
   if (resourceId !== undefined) {
-    return checkSingleResource(
-      resources,
-      resourceId,
-      startTime,
-      endTime,
-      bufferBefore,
-      bufferAfter,
-    );
+    const resource = resources.find((r) => r.id === resourceId);
+    if (!resource || resource.isActive !== true) {
+      return { available: false, reason: "resource_inactive" };
+    }
+    return check(resource);
   }
 
-  // Pool-level check — return available if ANY active resource passes
-  const active = resources.filter((r) => r.isActive === true);
+  // Pool-level check — available if ANY matching active resource passes
   let bestCapacity = -1;
+  const failures = new Set<ResourceSlotFailureReason>();
 
-  for (const resource of active) {
-    const result = checkSingleResource(
-      resources,
-      resource.id,
-      startTime,
-      endTime,
-      bufferBefore,
-      bufferAfter,
-    );
-    if (result.available && result.remainingCapacity > bestCapacity) {
+  for (const resource of resources) {
+    if (resource.isActive !== true) continue;
+    if (options?.resourceType !== undefined && resource.type !== options.resourceType) continue;
+    if (resource.capacity < (options?.minCapacity ?? 0)) continue;
+
+    const result = check(resource);
+    if (!result.available) {
+      failures.add(result.reason);
+    } else if (result.remainingCapacity > bestCapacity) {
       bestCapacity = result.remainingCapacity;
     }
   }
@@ -629,158 +603,66 @@ export function isResourceSlotAvailable(
     return { available: true, remainingCapacity: bestCapacity };
   }
 
-  // All resources failed; return the most specific reason from the last resource
-  // (outside_availability is the most common pool-level failure)
-  return { available: false, reason: "outside_availability" };
+  // Report the failure of the resource that came closest to being available
+  const reason = (["resource_booked", "buffer_conflict", "blocked_date"] as const).find((r) =>
+    failures.has(r),
+  );
+  return { available: false, reason: reason ?? "outside_availability" };
 }
 
+type ResourceSlotFailureReason = Extract<
+  ResourceSlotAvailabilityResult,
+  { available: false }
+>["reason"];
+
 /**
- * Internal: run the availability check for one specific resource.
+ * Internal: run the availability check for one active resource.
  *
- * @param resources - Full resource pool (used for lookup)
- * @param resourceId - ID of the resource to check
+ * @param resource - The resource to check
  * @param startTime - Proposed slot start (UTC)
  * @param endTime - Proposed slot end (UTC)
  * @param bufferBefore - Buffer minutes before the slot
  * @param bufferAfter - Buffer minutes after the slot
+ * @param options - `now`, `sharedCapacity` and `minCapacity` are read
  * @returns Availability result
  */
 function checkSingleResource(
-  resources: ResourceInput[],
-  resourceId: string,
+  resource: ResourceInput,
   startTime: Date,
   endTime: Date,
   bufferBefore: number,
   bufferAfter: number,
+  options: ResourceSlotOptions | undefined,
 ): ResourceSlotAvailabilityResult {
-  const resource = resources.find((r) => r.id === resourceId);
-
-  if (!resource || resource.isActive !== true) {
-    return { available: false, reason: "resource_inactive" };
+  // Same rules-and-overrides logic that getResourceAvailableSlots lists slots with
+  const closedReason = checkAvailabilityWindow(
+    resource.rules,
+    resource.overrides,
+    startTime,
+    endTime,
+  );
+  if (closedReason) {
+    return { available: false, reason: closedReason };
   }
-
-  const resourceTz = resolveResourceTz(resource);
-  const slotDateStr = formatDateInTimezone(startTime, resourceTz);
-
-  // --- Check blocked overrides (isUnavailable = true) ---
-  for (const override of resource.overrides) {
-    if (
-      override.isUnavailable &&
-      formatDateOnly(override.date) === slotDateStr
-    ) {
-      return { available: false, reason: "blocked_date" };
-    }
-  }
-
-  // --- Check if slot falls within any availability window ---
-  let withinAvailability = false;
-
-  for (const rule of resource.rules) {
-    if (rule.validFrom && startTime < rule.validFrom) continue;
-    if (rule.validUntil && startTime > rule.validUntil) continue;
-
-    const checkRange: DateRange = {
-      start: new Date(startTime.getTime() - 24 * 60 * 60 * 1000),
-      end: new Date(startTime.getTime() + 24 * 60 * 60 * 1000),
-    };
-
-    const occurrences = parseRecurrence(
-      rule.rrule,
-      checkRange,
-      rule.startTime,
-      rule.endTime,
-    );
-
-    for (const occ of occurrences) {
-      const windowStart = fromZonedTime(
-        `${occ.date}T${occ.startTime}:00`,
-        rule.timezone,
-      );
-      let windowEnd = fromZonedTime(
-        `${occ.date}T${occ.endTime}:00`,
-        rule.timezone,
-      );
-
-      // Midnight-crossing correction (C1 fix)
-      if (windowEnd <= windowStart) {
-        windowEnd = addMinutes(windowEnd, 24 * 60);
-      }
-
-      if (startTime >= windowStart && endTime <= windowEnd) {
-        withinAvailability = true;
-        break;
-      }
-    }
-
-    if (withinAvailability) break;
-  }
-
-  // --- Check replacement overrides (isUnavailable = false with hours) ---
-  if (!withinAvailability) {
-    for (const override of resource.overrides) {
-      if (
-        !override.isUnavailable &&
-        override.startTime &&
-        override.endTime &&
-        formatDateOnly(override.date) === slotDateStr
-      ) {
-        const windowStart = fromZonedTime(
-          `${slotDateStr}T${override.startTime}:00`,
-          resourceTz,
-        );
-        const windowEnd = fromZonedTime(
-          `${slotDateStr}T${override.endTime}:00`,
-          resourceTz,
-        );
-
-        if (startTime >= windowStart && endTime <= windowEnd) {
-          withinAvailability = true;
-          break;
-        }
-      }
-    }
-  }
-
-  if (!withinAvailability) {
+  if (options?.now && endTime <= options.now) {
     return { available: false, reason: "outside_availability" };
   }
 
   // --- Check booking conflicts ---
-  const active = getActiveBookings(resource.bookings);
-
-  for (const booking of active) {
-    const bufferedStart = addMinutes(booking.startsAt, -bufferBefore);
-    const bufferedEnd = addMinutes(booking.endsAt, bufferAfter);
-
-    if (
-      areIntervalsOverlapping(
-        { start: startTime, end: endTime },
-        { start: bufferedStart, end: bufferedEnd },
-      )
-    ) {
-      // Distinguish direct overlap from buffer-only conflict
-      if (
-        areIntervalsOverlapping(
-          { start: startTime, end: endTime },
-          { start: booking.startsAt, end: booking.endsAt },
-        )
-      ) {
-        return { available: false, reason: "resource_booked" };
-      }
-      return { available: false, reason: "buffer_conflict" };
-    }
+  const { remaining, conflict } = measureOccupancy(
+    resource.capacity,
+    precomputeActiveBookings(resource.bookings, bufferBefore, bufferAfter),
+    startTime.getTime(),
+    endTime.getTime(),
+  );
+  const blocked = options?.sharedCapacity
+    ? remaining < Math.max(1, options.minCapacity ?? 1)
+    : conflict !== null;
+  if (blocked) {
+    return { available: false, reason: conflict ?? "resource_booked" };
   }
 
-  // --- Compute remaining capacity ---
-  const remainingCapacity = computeRemainingCapacity(
-    resource,
-    startTime,
-    endTime,
-    bufferBefore,
-    bufferAfter,
-  );
-
-  return { available: true, remainingCapacity };
+  return { available: true, remainingCapacity: remaining };
 }
 
 // ---------------------------------------------------------------------------
@@ -812,12 +694,6 @@ export function getResourcePoolSummary(
   customerTimezone: string,
   options?: ResourceSlotOptions,
 ): ResourcePoolSummary[] {
-  const duration = options?.duration ?? 30;
-  const bufferBefore = options?.bufferBefore ?? 0;
-  const bufferAfter = options?.bufferAfter ?? 0;
-  const slotInterval = options?.slotInterval ?? duration;
-  const now = options?.now ?? new Date();
-
   // --- Active resources (optionally type-filtered) ---
   let pool = resources.filter((r) => r.isActive === true);
 
@@ -829,67 +705,26 @@ export function getResourcePoolSummary(
 
   const totalActiveResources = pool.length;
 
-  // Buffer times in milliseconds — computed once for use in pre-computation
-  const bufferBeforeMs = bufferBefore * 60_000;
-  const bufferAfterMs = bufferAfter * 60_000;
-  const nowMs = now.getTime();
-
-  // Key: epoch-ms tuple "startMs|endMs" (avoids toISOString in the hot loop)
-  // Value: set of resource IDs that are available at that slot
+  // Key: epoch-ms tuple "startMs|endMs"
+  // Value: set of resource IDs that are available at that slot (empty when the
+  // slot exists but is fully booked)
   const availableAtSlot = new Map<string, Set<string>>();
-  // Track all unique slot keys in insertion order (for stable sort)
-  const allSlotKeys = new Set<string>();
 
-  for (const resource of pool) {
-    const resourceTz = resolveResourceTz(resource);
-
-    const rawWindows = expandRules(resource.rules, dateRange);
-    const maskedWindows = applyOverrides(rawWindows, resource.overrides, resourceTz);
-    const candidates = generateCandidateSlots(maskedWindows, duration, slotInterval);
-
-    // Pre-compute buffered booking boundaries once per resource
-    const bufferedBookings = precomputeActiveBookings(
-      resource.bookings,
-      bufferBeforeMs,
-      bufferAfterMs,
-    );
-
-    for (const candidate of candidates) {
-      const slotEndMs = candidate.end.getTime();
-      if (slotEndMs <= nowMs) continue;
-
-      const slotStartMs = candidate.start.getTime();
-      const key = `${slotStartMs}|${slotEndMs}`;
-      allSlotKeys.add(key);
-
-      const remaining = computeRemainingCapacityFast(
-        resource.capacity,
-        bufferedBookings,
-        slotStartMs,
-        slotEndMs,
-      );
-
-      if (remaining >= 1) {
-        let available = availableAtSlot.get(key);
-        if (!available) {
-          available = new Set<string>();
-          availableAtSlot.set(key, available);
-        }
-        available.add(resource.id);
-      } else {
-        // Ensure the key exists in the map even when fully booked
-        if (!availableAtSlot.has(key)) {
-          availableAtSlot.set(key, new Set<string>());
-        }
-      }
+  for (const candidate of computeResourceCandidates(pool, dateRange, 1, options)) {
+    const key = `${candidate.start.getTime()}|${candidate.end.getTime()}`;
+    let available = availableAtSlot.get(key);
+    if (!available) {
+      available = new Set<string>();
+      availableAtSlot.set(key, available);
     }
+    if (candidate.available) available.add(candidate.resource.id);
   }
 
   // --- Build summaries ---
   // ISO strings and timezone formatting happen once per unique slot
   const summaries: ResourcePoolSummary[] = [];
 
-  for (const key of allSlotKeys) {
+  for (const [key, availableSet] of availableAtSlot) {
     const pipeIdx = key.indexOf("|");
     const startMs = Number(key.slice(0, pipeIdx));
     const endMs = Number(key.slice(pipeIdx + 1));
@@ -898,7 +733,6 @@ export function getResourcePoolSummary(
     const startISO = start.toISOString();
     const endISO = end.toISOString();
 
-    const availableSet = availableAtSlot.get(key) ?? new Set<string>();
     const availableCount = availableSet.size;
 
     const utilizationPercent =

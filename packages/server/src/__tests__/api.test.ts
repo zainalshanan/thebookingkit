@@ -265,7 +265,7 @@ describe("validateSlotQueryParams", () => {
 
   it("accepts teamId instead of providerId", () => {
     const result = validateSlotQueryParams({
-      teamId: "team-1",
+      teamId: "c1b2c3d4-e5f6-7890-abcd-ef1234567890",
       start: "2026-03-15",
       end: "2026-04-15",
     });

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   sendConfirmationEmail,
   sendReminderEmail,
@@ -215,6 +215,34 @@ describe("sendConfirmationEmail", () => {
 // ---------------------------------------------------------------------------
 
 describe("sendReminderEmail", () => {
+  // The fixture appointment is 2026-03-20T10:00Z; reminders for appointments
+  // that already started are skipped, so pin the clock to the day before.
+  beforeEach(() => {
+    vi.useFakeTimers({ now: new Date("2026-03-19T10:00:00Z") });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("does not remind about an appointment that has already started", async () => {
+    vi.setSystemTime(new Date("2026-03-20T10:00:01Z"));
+    await sendReminderEmail(makeReminderPayload({ reminderHours: 1 }), mockEmailAdapter);
+
+    expect(mockEmailAdapter.send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [36, "in 36 hours"],
+    [25, "in 25 hours"],
+    [72, "in 3 days"],
+    [0.5, "in 30 minutes"],
+  ])("labels a %s-hour reminder '%s'", async (reminderHours, label) => {
+    await sendReminderEmail(makeReminderPayload({ reminderHours }), mockEmailAdapter);
+
+    const subject = vi.mocked(mockEmailAdapter.send).mock.calls[0][0].subject;
+    expect(subject).toBe(`Reminder: Haircut ${label}`);
+  });
+
   it("sends exactly one email to the customer", async () => {
     await sendReminderEmail(makeReminderPayload(), mockEmailAdapter);
 
@@ -329,18 +357,16 @@ describe("sendCancellationEmail", () => {
     expect(subject).toContain("provider");
   });
 
-  it("cancel reason is passed through to the template vars (present in HTML)", async () => {
+  it("cancel reason is shown to both recipients", async () => {
     await sendCancellationEmail(
       makeCancellationPayload({ reason: "Provider unavailable" }),
       mockEmailAdapter,
     );
 
-    // Both customer and provider receive the same HTML template with cancelReason interpolated
     const customerHtml = vi.mocked(mockEmailAdapter.send).mock.calls[0][0].html;
     const providerHtml = vi.mocked(mockEmailAdapter.send).mock.calls[1][0].html;
-    // The template may or may not expose {cancelReason} — we verify the adapter received html strings
-    expect(typeof customerHtml).toBe("string");
-    expect(typeof providerHtml).toBe("string");
+    expect(customerHtml).toContain("Provider unavailable");
+    expect(providerHtml).toContain("Provider unavailable");
   });
 
   it("customer email has unsubscribe headers when unsubscribeUrl is provided", async () => {
@@ -432,10 +458,189 @@ describe("sendRescheduleEmail", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Behaviour shared by every notification
+// ---------------------------------------------------------------------------
+
+describe("notification emails", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ now: new Date("2026-03-19T10:00:00Z") });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const sends = vi.mocked(mockEmailAdapter.send);
+  const optional = {
+    managementUrl: undefined,
+    unsubscribeUrl: undefined,
+    location: undefined,
+  };
+  type Overrides = Partial<ConfirmationEmailPayload>;
+  const senders: [string, (o: Overrides) => Promise<void>][] = [
+    ["confirmation", (o) => sendConfirmationEmail(makePayload({ notifyProvider: true, ...o }), mockEmailAdapter)],
+    ["reminder", (o) => sendReminderEmail(makeReminderPayload(o), mockEmailAdapter)],
+    ["cancellation", (o) => sendCancellationEmail(makeCancellationPayload({ reason: undefined, ...o }), mockEmailAdapter)],
+    ["reschedule", (o) => sendRescheduleEmail(makeReschedulePayload(o), mockEmailAdapter)],
+  ];
+
+  it.each(senders)("%s: throws when the adapter reports failure", async (_name, send) => {
+    sends.mockResolvedValueOnce({ success: false, error: "rate limited" });
+    await expect(send({})).rejects.toThrow(/rate limited/);
+  });
+
+  it.each(senders)("%s: leaves no raw placeholders when optional fields are absent", async (_name, send) => {
+    await send(optional);
+    for (const [email] of sends.mock.calls) {
+      expect(email.html).not.toMatch(/[{}]/);
+      expect(email.text).not.toMatch(/[{}]/);
+      expect(email.html).not.toContain("Unsubscribe");
+      expect(email.html).not.toContain("Manage Booking");
+    }
+  });
+
+  it.each(senders)("%s: has an unescaped plain-text part", async (_name, send) => {
+    await send({
+      customerName: "Sam O'Neil",
+      eventTitle: "Cut & Colour",
+      managementUrl: "https://example.com/manage?id=1&t=abc",
+    });
+    for (const [email] of sends.mock.calls) {
+      expect(email.text).toContain("Sam O'Neil");
+      expect(email.text).toContain("Cut & Colour");
+      expect(email.html).toContain("Cut &amp; Colour");
+    }
+  });
+
+  it("plain-text management link is usable", async () => {
+    await sendConfirmationEmail(
+      makePayload({ managementUrl: "https://example.com/manage?id=1&t=abc" }),
+      mockEmailAdapter,
+    );
+    expect(sends.mock.calls[0][0].text).toContain("https://example.com/manage?id=1&t=abc");
+  });
+
+  it.each(senders)("%s: shows the location", async (_name, send) => {
+    await send({ location: "123 Main St" });
+    expect(sends.mock.calls[0][0].html).toContain("123 Main St");
+  });
+
+  it.each(senders)("%s: subjects cannot carry extra headers", async (_name, send) => {
+    await send({
+      customerName: "Eve\r\nBcc: victim@example.com",
+      eventTitle: "Cut\nX-Spam: no",
+    });
+    for (const [email] of sends.mock.calls) {
+      expect(email.subject).not.toMatch(/[\r\n]/);
+    }
+  });
+
+  it.each(senders.filter(([name]) => name !== "reminder"))(
+    "%s: the provider copy is addressed to the provider and has no customer links",
+    async (_name, send) => {
+      await send({});
+      const email = sends.mock.calls[1][0];
+      expect(email.to).toBe("alex@barber.example.com");
+      for (const body of [email.html, email.text]) {
+        expect(body).toContain("Hi Alex Barber,");
+        expect(body).toContain("Jane Doe");
+        expect(body).toContain("jane@example.com");
+        expect(body).not.toContain("https://example.com/unsubscribe/token-xyz");
+        expect(body).not.toContain("https://example.com/bookings/bk-abc-123");
+      }
+    },
+  );
+
+  it("still notifies the provider when the customer email fails, then throws", async () => {
+    const failure = new Error("invalid recipient");
+    sends.mockRejectedValueOnce(failure);
+
+    await expect(
+      sendCancellationEmail(makeCancellationPayload(), mockEmailAdapter),
+    ).rejects.toBe(failure);
+    expect(sends.mock.calls.map(([e]) => e.to)).toEqual([
+      "jane@example.com",
+      "alex@barber.example.com",
+    ]);
+  });
+
+  it("a retried job reaches nobody twice when the adapter honours idempotencyKey", async () => {
+    const inbox: string[] = [];
+    const sentKeys = new Set<string>();
+    let providerDown = true;
+    sends.mockImplementation(async ({ to, idempotencyKey }) => {
+      if (to === "alex@barber.example.com" && providerDown) return { success: false, error: "bounce" };
+      if (!sentKeys.has(idempotencyKey!)) inbox.push(to);
+      sentKeys.add(idempotencyKey!);
+      return { success: true };
+    });
+    const payload = makeCancellationPayload();
+    await expect(sendCancellationEmail(payload, mockEmailAdapter)).rejects.toThrow("bounce");
+    providerDown = false;
+    await sendCancellationEmail(payload, mockEmailAdapter);
+    expect(inbox).toEqual(["jane@example.com", "alex@barber.example.com"]);
+
+    // Different notifications about one booking are not mistaken for retries
+    await sendConfirmationEmail(makePayload(), mockEmailAdapter);
+    await sendRescheduleEmail(makeReschedulePayload(), mockEmailAdapter);
+    await sendRescheduleEmail(
+      makeReschedulePayload({ oldStartsAt: payload.startsAt, startsAt: "2026-03-21T10:00:00Z", endsAt: "2026-03-21T10:30:00Z" }),
+      mockEmailAdapter,
+    );
+    expect(inbox).toHaveLength(7);
+  });
+
+  it("can send to one recipient per job step so a retry does not repeat the other", async () => {
+    await sendCancellationEmail(makeCancellationPayload(), mockEmailAdapter, {
+      recipients: ["provider"],
+    });
+    await sendRescheduleEmail(makeReschedulePayload(), mockEmailAdapter, {
+      recipients: ["customer"],
+    });
+    await sendConfirmationEmail(makePayload({ notifyProvider: true }), mockEmailAdapter, {
+      recipients: ["provider"],
+    });
+    expect(sends.mock.calls.map(([e]) => e.to)).toEqual([
+      "alex@barber.example.com",
+      "jane@example.com",
+      "alex@barber.example.com",
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // syncBookingToCalendar
 // ---------------------------------------------------------------------------
 
 describe("syncBookingToCalendar", () => {
+  it("updates the existing event instead of creating a duplicate", async () => {
+    const eventId = await syncBookingToCalendar(
+      makeCalendarSyncPayload({
+        externalEventId: "cal-evt-1",
+        startsAt: "2026-03-21T10:00:00Z",
+        endsAt: "2026-03-21T10:30:00Z",
+      }),
+      mockCalendarAdapter,
+    );
+
+    expect(mockCalendarAdapter.createEvent).not.toHaveBeenCalled();
+    expect(mockCalendarAdapter.updateEvent).toHaveBeenCalledWith(
+      "cal-evt-1",
+      expect.objectContaining({ startsAt: new Date("2026-03-21T10:00:00Z") }),
+    );
+    expect(eventId).toBe("cal-evt-1");
+  });
+
+  it("uses the payload description and passes the booking ID for deduplication", async () => {
+    await syncBookingToCalendar(
+      makeCalendarSyncPayload({ description: "Bring ID" }),
+      mockCalendarAdapter,
+    );
+
+    expect(mockCalendarAdapter.createEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ description: "Bring ID", bookingId: "bk-abc-123" }),
+    );
+  });
+
   it("calls calendarAdapter.createEvent once", async () => {
     await syncBookingToCalendar(makeCalendarSyncPayload(), mockCalendarAdapter);
 
@@ -494,6 +699,12 @@ describe("syncBookingToCalendar", () => {
 // ---------------------------------------------------------------------------
 
 describe("deleteBookingFromCalendar", () => {
+  it.each([undefined, null, ""])("does nothing for a booking that was never synced (%j)", async (id) => {
+    await deleteBookingFromCalendar(id, mockCalendarAdapter);
+
+    expect(mockCalendarAdapter.deleteEvent).not.toHaveBeenCalled();
+  });
+
   it("calls calendarAdapter.deleteEvent with the correct event ID", async () => {
     await deleteBookingFromCalendar("cal-evt-42", mockCalendarAdapter);
 

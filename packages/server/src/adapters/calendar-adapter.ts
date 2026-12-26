@@ -1,6 +1,6 @@
 /**
  * Calendar sync adapter interface.
- * Default implementation uses Google Calendar OAuth.
+ * No implementation ships with the package: implement it for Google Calendar or similar.
  * Swap to Outlook Calendar or CalDAV by implementing this interface.
  */
 export interface CalendarAdapter {
@@ -30,6 +30,12 @@ export interface CalendarEventOptions {
   attendees?: string[];
   /** Provider's timezone */
   timezone?: string;
+  /**
+   * Booking this event belongs to. Jobs can be retried after the event was
+   * created, so derive the external event ID (or a lookup key) from it to
+   * avoid creating duplicates.
+   */
+  bookingId?: string;
 }
 
 /** Result of creating/updating a calendar event */

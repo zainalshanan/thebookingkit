@@ -22,6 +22,7 @@ import {
   d1BookingRowsToInputs,
   encodeD1Date,
   insertBookingIfFree,
+  type GuardDb,
 } from "@thebookingkit/d1";
 import { getAvailableSlots } from "@thebookingkit/core";
 
@@ -33,6 +34,8 @@ const slots = getAvailableSlots(rules, [], d1BookingRowsToInputs(rows), dateRang
 
 // Write the booking — the overlap check and the INSERT are one atomic statement,
 // so concurrent requests cannot double-book.
+// `db` is a small adapter that binds params (a raw D1 binding has no `run` method).
+const db: GuardDb = { run: (sql, params = []) => env.DB.prepare(sql).bind(...params).run() };
 const { inserted } = await insertBookingIfFree(db, {
   id: crypto.randomUUID(),
   provider_id: barberId,
@@ -48,11 +51,12 @@ if (!inserted) return Response.json({ error: "Slot just taken" }, { status: 409 
 
 PostgreSQL prevents overlapping bookings with `EXCLUDE USING gist`. SQLite has no
 range-exclusion constraint, so this package provides the equivalent guarantee in
-three layers:
+layers:
 
 | Layer | What it does | Guarantee |
 |---|---|---|
 | `insertBookingIfFree()` | Overlap check + INSERT in **one** SQL statement | **Authoritative.** No interleaving is possible, with or without a lock |
+| `updateBookingIfFree()` | The same check for moving, reassigning, or reactivating a booking | **Authoritative.** A plain `UPDATE` checks nothing on D1 |
 | `BOOKINGS_UNIQUE_SLOT_DDL` | Opt-in partial unique index | Schema-level backstop for code paths that bypass the guard (identical start times) |
 | `D1BookingLock` | Advisory compare-and-swap lock | Reduces contention and returns friendly errors. Advisory only — never the sole defence |
 
@@ -63,6 +67,7 @@ release the lock a *different* request now owns, and `withLock` raises
 ## Key Features
 
 - **Atomic Booking Guard** — `insertBookingIfFree` / `insertBookingOrThrow` check and insert in one statement, so concurrent requests cannot double-book
+- **Provider and Resource Together** — pass `additionalScopes: ["resource_id"]` to guard both in the same statement
 - **Date Codec** — `D1DateCodec` for canonical UTC-Z encoding/decoding between D1 text columns and JS Date objects
 - **Query Helpers** — `d1DayQuery` and `d1LocalDayQuery` produce aligned SQL bounds and `DateRange` in one call
 - **Booking Bridge** — `d1BookingRowsToInputs` converts D1 rows to `@thebookingkit/core` inputs

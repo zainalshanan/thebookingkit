@@ -37,7 +37,8 @@ export function getInitialBookingStatus(
  * Calculate the auto-rejection deadline for a pending booking.
  *
  * @param createdAt - When the booking was created
- * @param timeoutHours - Hours until auto-rejection (default: 24)
+ * @param timeoutHours - Hours until auto-rejection (default: 24, minimum: 1).
+ *   `NaN`, e.g. from an unset environment variable, falls back to the default.
  * @returns The Date at which the booking should be auto-rejected
  *
  * @example
@@ -50,7 +51,10 @@ export function getAutoRejectDeadline(
   createdAt: Date,
   timeoutHours: number = CONFIRMATION_TIMEOUT_HOURS,
 ): Date {
-  const clampedHours = Math.max(1, timeoutHours);
+  const clampedHours = Math.max(
+    1,
+    Number.isNaN(timeoutHours) ? CONFIRMATION_TIMEOUT_HOURS : timeoutHours,
+  );
   return new Date(createdAt.getTime() + clampedHours * 60 * 60 * 1000);
 }
 

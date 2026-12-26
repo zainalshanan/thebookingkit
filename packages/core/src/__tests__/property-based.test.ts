@@ -317,9 +317,10 @@ describe("Property-based: Timezone Roundtrip", () => {
           const originalMs = date.getTime();
           const roundtrippedMs = new Date(roundtripped).getTime();
 
-          // Allow up to 1 hour difference for DST ambiguous times
+          // Allow up to 1 hour difference for DST ambiguous times, plus the
+          // milliseconds that the local string does not carry
           const diffMs = Math.abs(originalMs - roundtrippedMs);
-          expect(diffMs).toBeLessThanOrEqual(60 * 60 * 1000);
+          expect(diffMs).toBeLessThan(60 * 60 * 1000 + 1000);
         },
       ),
       { numRuns: 1000 },

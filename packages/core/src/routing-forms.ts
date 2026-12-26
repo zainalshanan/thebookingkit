@@ -257,6 +257,7 @@ function doesRuleMatch(
  * comparisons are element-wise rather than on the joined string. This
  * prevents the CORE-H8 bug where `["a","b"].join(",") === "a,b"` caused
  * `not_equals "a"` to incorrectly fire even though the user did select "a".
+ * A list of condition values is handled the same way, for the same reason.
  */
 function evaluateCondition(
   condition: RoutingCondition,
@@ -265,64 +266,51 @@ function evaluateCondition(
   const response = responses[condition.fieldKey];
   if (response === undefined || response === null) return false;
 
-  const conditionValue = String(condition.value);
-
-  // Array responses (multi-select / checkbox) — element-wise comparisons.
-  if (Array.isArray(response)) {
-    switch (condition.operator) {
-      case "equals":
-        // True when the entire selection is exactly the single target value
-        // (i.e. the array has one element that equals conditionValue).
-        // Use `contains` / `in` when partial membership is intended.
-        return response.length === 1 && response[0] === conditionValue;
-
-      case "not_equals":
-        // True only when the selection does NOT contain the target value.
-        return !response.includes(conditionValue);
-
-      case "contains": {
-        // True when any selected element contains the substring.
-        const needle = conditionValue.toLowerCase();
-        return response.some((r) => r.toLowerCase().includes(needle));
-      }
-
-      case "in": {
-        const allowedValues = Array.isArray(condition.value)
-          ? condition.value
-          : [condition.value];
-        return response.some((r) => allowedValues.includes(r));
-      }
-
-      default:
-        return false;
-    }
-  }
-
-  // Scalar response — keep original string-based behaviour.
-  const responseStr = String(response);
+  const selected = asList(response);
+  const targets = asList(condition.value);
 
   switch (condition.operator) {
     case "equals":
-      return responseStr === conditionValue;
+      // The whole selection is exactly the target value(s), in any order.
+      // Use `contains` / `in` when partial membership is intended.
+      return (
+        selected.length === targets.length &&
+        selected.every((r) => targets.includes(r)) &&
+        targets.every((t) => selected.includes(t))
+      );
 
     case "not_equals":
-      return responseStr !== conditionValue;
+      // None of the target values were selected.
+      return !selected.some((r) => targets.includes(r));
 
-    case "contains": {
-      const needle = conditionValue.toLowerCase();
-      return responseStr.toLowerCase().includes(needle);
-    }
+    case "contains":
+      // Any selected element contains any of the substrings.
+      return selected.some((r) =>
+        targets.some((t) => r.toLowerCase().includes(t.toLowerCase())),
+      );
 
-    case "in": {
-      const allowedValues = Array.isArray(condition.value)
-        ? condition.value
-        : [condition.value];
-      return allowedValues.includes(responseStr);
-    }
+    case "in":
+      return selected.some((r) => targets.includes(r));
 
     default:
       return false;
   }
+}
+
+/** Normalize a single value or a multi-select to a list of strings */
+function asList(value: string | string[]): string[] {
+  return (Array.isArray(value) ? value : [value]).map(String);
+}
+
+/** Whether a required field was left unanswered, including unticked checkboxes */
+function isUnanswered(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    value === false ||
+    (typeof value === "string" && value.trim() === "") ||
+    (Array.isArray(value) && value.length === 0)
+  );
 }
 
 /**
@@ -336,8 +324,7 @@ export function validateRoutingResponses(
 ): void {
   for (const field of form.fields) {
     if (field.required) {
-      const value = responses[field.key];
-      if (value === undefined || value === null || value === "") {
+      if (isUnanswered(responses[field.key])) {
         throw new RoutingFormValidationError(
           `Field "${field.label}" is required`,
           field.key,
@@ -365,26 +352,26 @@ export function computeRoutingAnalytics(
   const completionRate =
     totalFormViews && totalFormViews > 0 ? total / totalFormViews : 1;
 
-  // Count by destination
-  const destMap = new Map<string, number>();
-  for (const sub of submissions) {
-    const key =
-      sub.result.eventTypeId ??
-      sub.result.providerId ??
-      sub.result.teamId ??
-      "unknown";
-    destMap.set(key, (destMap.get(key) ?? 0) + 1);
+  // Count by destination. The ids are opaque (the schema uses UUIDs), so take
+  // each kind of id from the result rather than guessing it from a prefix.
+  const routes = new Map<
+    string,
+    Pick<RoutingResult, "eventTypeId" | "providerId" | "teamId"> & {
+      count: number;
+    }
+  >();
+  for (const { result } of submissions) {
+    const { eventTypeId, providerId, teamId } = result;
+    const key = JSON.stringify([eventTypeId, providerId, teamId]);
+    const route = routes.get(key);
+    if (route) route.count++;
+    else routes.set(key, { eventTypeId, providerId, teamId, count: 1 });
   }
 
-  const routeDistribution = Array.from(destMap.entries()).map(
-    ([dest, count]) => ({
-      eventTypeId: dest.startsWith("evt_") ? dest : undefined,
-      providerId: dest.startsWith("prv_") ? dest : undefined,
-      teamId: dest.startsWith("tm_") ? dest : undefined,
-      count,
-      percentage: total > 0 ? (count / total) * 100 : 0,
-    }),
-  );
+  const routeDistribution = Array.from(routes.values()).map((route) => ({
+    ...route,
+    percentage: (route.count / total) * 100,
+  }));
 
   return {
     totalSubmissions: total,

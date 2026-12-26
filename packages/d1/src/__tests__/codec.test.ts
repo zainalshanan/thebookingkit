@@ -338,3 +338,29 @@ describe("D1DateCodec string comparison correctness", () => {
     // D1DateCodec.encode() eliminates this by normalizing before storage.
   });
 });
+
+describe("impossible calendar dates", () => {
+  // V8 parses "2026-02-30T10:00:00Z" as 2 March rather than rejecting it.
+  it.each(["2026-02-30T10:00:00.000Z", "2026-02-29T10:00:00Z", "2026-04-31T00:00:00Z"])(
+    "rejects %s instead of rolling it into the next month",
+    (value) => {
+      expect(() => D1DateCodec.encode(value)).toThrow(RangeError);
+      expect(() => D1DateCodec.decode(value)).toThrow(D1DateDecodeError);
+      expect(() => D1DateCodec.decode(value.replace("Z", ""))).toThrow(D1DateDecodeError);
+    },
+  );
+
+  it.each(["2026-02-30", "2026-13-01", "2026-00-10", "2026-01-00"])(
+    "dayBounds and toDateRange reject %s",
+    (value) => {
+      expect(() => D1DateCodec.dayBounds(value)).toThrow(RangeError);
+      expect(() => D1DateCodec.toDateRange(value)).toThrow(RangeError);
+    },
+  );
+
+  it("still accepts leap days and an end-of-day 24:00", () => {
+    expect(D1DateCodec.encode("2028-02-29T10:00:00Z")).toBe("2028-02-29T10:00:00.000Z");
+    expect(D1DateCodec.encode("2026-03-09T24:00:00Z")).toBe("2026-03-10T00:00:00.000Z");
+    expect(D1DateCodec.dayBounds("2028-02-29").gte).toBe("2028-02-29T00:00:00.000Z");
+  });
+});

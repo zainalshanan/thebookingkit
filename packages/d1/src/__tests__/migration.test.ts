@@ -169,3 +169,71 @@ describe("BOOKING_LOCKS_DDL", () => {
     expect(BOOKING_LOCKS_DDL).toContain("IF NOT EXISTS");
   });
 });
+
+// ---------------------------------------------------------------------------
+// Every non-canonical datetime form, not just a missing "Z"
+// ---------------------------------------------------------------------------
+
+describe("non-canonical date forms", () => {
+  const COLS: MigrationColumn[] = [{ name: "starts_at" }];
+  const CANONICAL = "2026-06-15T09:00:00.000Z";
+
+  it.each([
+    ["2026-06-15 09:00:00", "SQLite CURRENT_TIMESTAMP"],
+    ["2026-06-15 09:00:00.000", "space separator with milliseconds"],
+    ["2026-06-15T19:00:00+10:00", "positive offset"],
+    ["2026-06-15T05:30:00.000-03:30", "negative half-hour offset"],
+    ["2026-06-15 09:00:00+00", "Postgres text output"],
+    ["2026-06-15T09:00:00Z", "UTC without milliseconds"],
+    ["2026-06-15T09:00:00.000000Z", "UTC with microseconds"],
+    ["2026-06-15T09:00", "no seconds"],
+  ])("finds and rewrites %s (%s), once", (value) => {
+    const row = { id: "1", starts_at: value };
+    expect(findLegacyRows([row], COLS)).toEqual([row]);
+
+    const updates = migrateRowDates(row, COLS);
+    expect(updates).toEqual({ starts_at: CANONICAL });
+
+    const migrated = { ...row, ...updates };
+    expect(findLegacyRows([migrated], COLS)).toEqual([]);
+    expect(migrateRowDates(migrated, COLS)).toEqual({});
+  });
+
+  it("applies the timezone only to values that carry none", () => {
+    const sydney: MigrationColumn[] = [
+      { name: "a", legacyInterpretation: "tz", timezone: "Australia/Sydney" },
+      { name: "b", legacyInterpretation: "tz", timezone: "Australia/Sydney" },
+    ];
+    expect(
+      migrateRowDates({ a: "2026-06-15 19:00:00", b: "2026-06-15T09:00:00Z" }, sydney),
+    ).toEqual({ a: CANONICAL, b: CANONICAL });
+  });
+
+  it("leaves strings that are not datetimes alone", () => {
+    for (const value of ["", "TBD", "2026-06-15"]) {
+      expect(findLegacyRows([{ starts_at: value }], COLS)).toEqual([]);
+      expect(migrateRowDates({ starts_at: value }, COLS)).toEqual({});
+    }
+  });
+
+  it("throws on an impossible date rather than storing a different day", () => {
+    for (const value of ["2026-02-30T09:00:00", "2026-02-30T09:00:00+10:00"]) {
+      expect(() => migrateRowDates({ starts_at: value }, COLS)).toThrow(RangeError);
+    }
+  });
+
+  it('refuses "tz" interpretation without a timezone instead of assuming UTC', () => {
+    expect(() =>
+      migrateRowDates({ starts_at: "2026-06-15T19:00:00" }, [
+        { name: "starts_at", legacyInterpretation: "tz" },
+      ]),
+    ).toThrow(/no timezone/);
+  });
+});
+
+describe("package entry point", () => {
+  it("exports the documented deposits migration", async () => {
+    const entry = await import("../index.js");
+    expect(entry).toHaveProperty("MIGRATION_0002_DEPOSITS_DDL");
+  });
+});

@@ -253,16 +253,15 @@ describe("validateReschedule", () => {
       0,
       15, // 15 min buffer after
     );
-    // The existing booking at 10:30 has no buffer before, but slot 10:20-10:30 with bufferAfter=15
-    // means the existing booking window becomes 10:15-11:00... actually bufferBefore is on existing bookings
-    // slot ends at 10:30, booking starts at 10:30 with bufferBefore=0 → no overlap on exact boundary
-    // But bufferAfter=15 means existing booking at 10:30 pushes its buffer start to 10:15
-    // Wait, buffer is applied to existing bookings: bookingStart - bufferBefore to bookingEnd + bufferAfter
-    // So existing 10:30-11:00 with bufferBefore=0, bufferAfter=15 → 10:30-11:15
-    // Slot 10:20-10:30 vs 10:30-11:15 → areIntervalsOverlapping with exact boundary
-    // date-fns areIntervalsOverlapping: if one ends exactly when another starts, they don't overlap
-    // So this should be valid. Let me adjust the test.
-    expect(result.valid).toBe(true);
+    // The moved booking ends at 10:30 and needs 15 free minutes afterwards, but
+    // the next one starts at 10:30.
+    expect(result.valid).toBe(false);
+    expect(result.reason).toBe("buffer_conflict");
+    expect(result.conflictDetails).toEqual({
+      bookingId: "buffer-booking",
+      startsAt: new Date("2026-03-10T10:30:00Z"),
+      endsAt: new Date("2026-03-10T11:00:00Z"),
+    });
   });
 
   it("allows reschedule for pending booking", () => {
@@ -355,7 +354,8 @@ describe("breakBlockToOverride", () => {
     };
     const override = breakBlockToOverride(block);
     expect(override.isUnavailable).toBe(true);
-    expect(override.date).toEqual(block.startTime);
+    // Override dates are UTC midnight of the provider-local calendar date
+    expect(override.date).toEqual(new Date("2026-03-10T00:00:00Z"));
   });
 });
 
@@ -606,8 +606,8 @@ describe("canReschedule", () => {
     expect(canReschedule("pending")).toBe(true);
   });
 
-  it("allows rescheduled bookings", () => {
-    expect(canReschedule("rescheduled")).toBe(true);
+  it("rejects rescheduled bookings (terminal: the replacement is a separate row)", () => {
+    expect(canReschedule("rescheduled")).toBe(false);
   });
 
   it("rejects completed bookings", () => {

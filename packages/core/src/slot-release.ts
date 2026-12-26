@@ -18,9 +18,7 @@
  * @module slot-release
  */
 
-import { addHours, addDays, areIntervalsOverlapping } from "date-fns";
-import { toZonedTime, format } from "date-fns-tz";
-import { formatDateInTimezone, getActiveBookings } from "./slot-pipeline.js";
+import { formatDateInTimezone, formatInTimezone, getActiveBookings } from "./slot-pipeline.js";
 import type {
   SlotReleaseConfig,
   FillEarlierFirstConfig,
@@ -52,6 +50,14 @@ export interface SlotReleaseResult {
   discountMap: Map<number, number>;
 }
 
+/** How booked one slot is. The unit from which window fill rates are averaged. */
+export interface SlotFillSample {
+  /** Slot start (UTC) */
+  start: Date;
+  /** Booked share of the slot, from 0 (free) to 1 (fully booked) */
+  filled: number;
+}
+
 // ---------------------------------------------------------------------------
 // Public dispatcher
 // ---------------------------------------------------------------------------
@@ -79,6 +85,10 @@ export interface SlotReleaseResult {
  *   UTC slot times into local time for window boundary matching.
  * @param now - Reference point for rolling window horizon calculation. Inject a
  *   stable value in tests or SSR contexts for deterministic output.
+ * @param fillSamples - Every slot of the schedule, booked ones included, from
+ *   which window fill rates are averaged. `slots` contains only what is still
+ *   available, so without this argument a partly booked window reads as 0% full;
+ *   the slot engines always pass it.
  * @returns `SlotReleaseResult` containing the surviving slots and an optional
  *   discount map keyed by slot start time in epoch milliseconds.
  */
@@ -88,6 +98,7 @@ export function applySlotRelease(
   existingBookings: BookingInput[],
   providerTimezone: string,
   now: Date,
+  fillSamples: SlotFillSample[] = sampleFill(slots, existingBookings),
 ): SlotReleaseResult {
   switch (config.strategy) {
     case "rolling_window":
@@ -98,12 +109,12 @@ export function applySlotRelease(
 
     case "fill_earlier_first":
       return {
-        slots: applyFillEarlierFirst(slots, config, existingBookings, providerTimezone),
+        slots: applyFillEarlierFirst(slots, config, fillSamples, providerTimezone),
         discountMap: new Map(),
       };
 
     case "discount_incentive":
-      return applyDiscountIncentive(slots, config, existingBookings, providerTimezone);
+      return applyDiscountIncentive(slots, config, fillSamples, providerTimezone);
   }
 }
 
@@ -128,13 +139,11 @@ function applyRollingWindow(
   config: RollingWindowConfig,
   now: Date,
 ): Array<{ start: Date; end: Date }> {
-  const unit = config.unit ?? "hours";
-  const horizon =
-    unit === "days"
-      ? addDays(now, config.windowSize)
-      : addHours(now, config.windowSize);
+  // A day is 24 hours, so the horizon does not depend on the server's timezone
+  const hours = config.windowSize * (config.unit === "days" ? 24 : 1);
+  const horizon = now.getTime() + hours * 60 * 60 * 1000;
 
-  return slots.filter((slot) => slot.start <= horizon);
+  return slots.filter((slot) => slot.start.getTime() <= horizon);
 }
 
 // ---------------------------------------------------------------------------
@@ -150,29 +159,28 @@ function applyRollingWindow(
  * `config.threshold / 100`. An empty window (0 candidate slots) has a fill
  * rate of 1.0 (vacuously full) and immediately releases the next window.
  *
- * DST handling: boundaries are applied in provider local time using
- * `toZonedTime()` so that e.g. "12:00" always means local noon even on
+ * DST handling: boundaries are applied in provider local time
+ * so that e.g. "12:00" always means local noon even on
  * clock-change days.
  *
  * @param slots - Available UTC candidate slots
  * @param config - Fill-earlier-first configuration
- * @param existingBookings - All bookings (active ones counted for fill rates)
+ * @param fillSamples - Slots from which window fill rates are averaged
  * @param providerTimezone - IANA timezone for local-time window partitioning
  * @returns Slots from windows that have been released by prior-window fill rates
  */
 function applyFillEarlierFirst(
   slots: Array<{ start: Date; end: Date }>,
   config: FillEarlierFirstConfig,
-  existingBookings: BookingInput[],
+  fillSamples: SlotFillSample[],
   providerTimezone: string,
 ): Array<{ start: Date; end: Date }> {
   const thresholdRate = config.threshold / 100;
 
   // Group slots by local calendar day
   const slotsByDay = groupSlotsByDay(slots, providerTimezone);
-  const fillRates = computeWindowFillRates(
-    slots,
-    existingBookings,
+  const fillRates = averageFillByWindow(
+    fillSamples,
     config.windowBoundaries,
     providerTimezone,
   );
@@ -188,7 +196,7 @@ function applyFillEarlierFirst(
       let released = true;
       for (let prior = 0; prior < windowIdx; prior++) {
         const key = makeWindowKey(day, prior);
-        const rate = fillRates.get(key) ?? 0;
+        const rate = fillRates.get(key) ?? 1;
         if (rate < thresholdRate) {
           released = false;
           break;
@@ -222,24 +230,19 @@ function applyFillEarlierFirst(
  *
  * @param slots - Available UTC candidate slots (returned unchanged)
  * @param config - Discount incentive configuration with tiers
- * @param existingBookings - All bookings (active ones counted for fill rates)
+ * @param fillSamples - Slots from which window fill rates are averaged
  * @param providerTimezone - IANA timezone for local-time window partitioning
  * @returns All slots plus a `discountMap` keyed by slot start epoch ms
  */
 function applyDiscountIncentive(
   slots: Array<{ start: Date; end: Date }>,
   config: DiscountIncentiveConfig,
-  existingBookings: BookingInput[],
+  fillSamples: SlotFillSample[],
   providerTimezone: string,
 ): SlotReleaseResult {
   const boundaries = config.windowBoundaries ?? [];
 
-  const fillRates = computeWindowFillRates(
-    slots,
-    existingBookings,
-    boundaries,
-    providerTimezone,
-  );
+  const fillRates = averageFillByWindow(fillSamples, boundaries, providerTimezone);
 
   const discountMap = new Map<number, number>();
 
@@ -271,9 +274,8 @@ function applyDiscountIncentive(
  * Algorithm:
  * 1. Group candidate slots by local calendar day (in provider timezone).
  * 2. Within each day, partition slots into windows using `windowBoundaries`.
- * 3. Count overlapping *active* bookings per window using
- *    `areIntervalsOverlapping`.
- * 4. `fillRate = activeBookingCount / totalSlots`. An empty window (0 slots)
+ * 3. Count the slots per window that at least one *active* booking overlaps.
+ * 4. `fillRate = bookedSlotCount / totalSlots`. An empty window (0 slots)
  *    has a fill rate of `1.0` (vacuously full) so the next window releases
  *    immediately.
  *
@@ -296,66 +298,62 @@ export function computeWindowFillRates(
   windowBoundaries: string[],
   providerTimezone: string,
 ): Map<string, number> {
-  const activeBookings = getActiveBookings(existingBookings);
-
-  // Group slots by day × window
-  // counts[key] = { total, booked }
-  const counts = new Map<string, { total: number; booked: number }>();
-
-  for (const slot of slots) {
-    const day = formatDateInTimezone(slot.start, providerTimezone);
-    const windowIdx = getWindowIndex(slot.start, windowBoundaries, providerTimezone);
-    const key = makeWindowKey(day, windowIdx);
-
-    let entry = counts.get(key);
-    if (!entry) {
-      entry = { total: 0, booked: 0 };
-      counts.set(key, entry);
-    }
-    entry.total += 1;
-
-    // Count overlapping active bookings for this slot
-    for (const booking of activeBookings) {
-      if (
-        areIntervalsOverlapping(
-          { start: slot.start, end: slot.end },
-          { start: booking.startsAt, end: booking.endsAt },
-        )
-      ) {
-        entry.booked += 1;
-        // Each slot counts at most once per booking — but we still need to check
-        // all bookings, so we do not break; multiple bookings can overlap a slot.
-      }
-    }
-  }
-
-  // Build fill rate map; empty windows get rate 1.0 (vacuously full)
-  const fillRateMap = new Map<string, number>();
-
-  // Enumerate all day × window combinations implied by the slots
-  const slotsByDay = groupSlotsByDay(slots, providerTimezone);
-  const windowCount = windowBoundaries.length + 1;
-
-  for (const day of slotsByDay.keys()) {
-    for (let w = 0; w < windowCount; w++) {
-      const key = makeWindowKey(day, w);
-      const entry = counts.get(key);
-
-      if (!entry || entry.total === 0) {
-        // Empty window — treated as 100% full
-        fillRateMap.set(key, 1.0);
-      } else {
-        fillRateMap.set(key, entry.booked / entry.total);
-      }
-    }
-  }
-
-  return fillRateMap;
+  return averageFillByWindow(
+    sampleFill(slots, existingBookings),
+    windowBoundaries,
+    providerTimezone,
+  );
 }
 
 // ---------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------
+
+/** Mark each slot as booked when at least one active booking overlaps it. */
+function sampleFill(
+  slots: Array<{ start: Date; end: Date }>,
+  existingBookings: BookingInput[],
+): SlotFillSample[] {
+  const activeBookings = getActiveBookings(existingBookings);
+  return slots.map((slot) => ({
+    start: slot.start,
+    filled: activeBookings.some((b) => slot.start < b.endsAt && slot.end > b.startsAt) ? 1 : 0,
+  }));
+}
+
+/**
+ * Average the samples of each day × window combination. A window without
+ * samples, on a day that has some, counts as full.
+ */
+function averageFillByWindow(
+  samples: SlotFillSample[],
+  windowBoundaries: string[],
+  providerTimezone: string,
+): Map<string, number> {
+  const totals = new Map<string, { count: number; filled: number }>();
+  const days = new Set<string>();
+
+  for (const sample of samples) {
+    const day = formatDateInTimezone(sample.start, providerTimezone);
+    const windowIdx = getWindowIndex(sample.start, windowBoundaries, providerTimezone);
+    const key = makeWindowKey(day, windowIdx);
+    const entry = totals.get(key) ?? { count: 0, filled: 0 };
+    entry.count += 1;
+    entry.filled += sample.filled;
+    totals.set(key, entry);
+    days.add(day);
+  }
+
+  const fillRates = new Map<string, number>();
+  for (const day of days) {
+    for (let w = 0; w <= windowBoundaries.length; w++) {
+      const key = makeWindowKey(day, w);
+      const entry = totals.get(key);
+      fillRates.set(key, entry ? entry.filled / entry.count : 1.0);
+    }
+  }
+  return fillRates;
+}
 
 /**
  * Group an array of UTC slots by their local calendar date in the provider
@@ -409,8 +407,7 @@ function getWindowIndex(
 ): number {
   if (windowBoundaries.length === 0) return 0;
 
-  const zonedDate = toZonedTime(slotStart, providerTimezone);
-  const localTime = format(zonedDate, "HH:mm", { timeZone: providerTimezone });
+  const localTime = formatInTimezone(slotStart, providerTimezone).slice(11, 16);
 
   let windowIdx = 0;
   for (const boundary of windowBoundaries) {

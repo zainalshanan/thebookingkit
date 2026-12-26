@@ -1,14 +1,12 @@
 import { addMinutes, areIntervalsOverlapping } from "date-fns";
-import { fromZonedTime } from "date-fns-tz";
-import { parseRecurrence } from "./rrule-parser.js";
 import {
-  expandRules,
-  applyOverrides,
-  generateCandidateSlots,
+  checkAvailabilityWindow,
+  computeCandidateSlots,
+  excludeOverlapping,
   formatSlots,
-  formatDateOnly,
-  formatDateInTimezone,
   getActiveBookings,
+  getBusyIntervals,
+  requiredGapMinutes,
   resolveProviderTimezone,
 } from "./slot-pipeline.js";
 import { applySlotRelease } from "./slot-release.js";
@@ -27,14 +25,15 @@ import type {
  *
  * 1. **Base Layer:** Expand availability_rules via RRULE into time windows.
  * 2. **Mask Layer:** Apply availability_overrides (blocked days, extra hours).
- * 3. **Filter Layer:** Subtract existing bookings, apply buffer time.
+ * 3. **Filter Layer:** Subtract existing bookings, apply buffer time. The gap
+ *    kept on either side of a booking is the larger of the two buffers.
  *
  * @param rules - Provider's availability rules from the database
  * @param overrides - Provider's availability overrides from the database
  * @param existingBookings - Non-cancelled bookings for the provider in the date range
  * @param dateRange - The date range to compute slots for. Both `start` and `end`
- *   **must be UTC** Date objects (use `new Date("...Z")` or `Date.UTC()`).
- *   Passing local-time dates on a non-UTC server will shift the RRULE boundary.
+ *   **must be UTC** Date objects (use `new Date("...Z")` or `Date.UTC()`). See
+ *   {@link DateRange} for how the bounds are read.
  * @param customerTimezone - Customer's IANA timezone for localStart/localEnd formatting
  * @param options - Slot duration, buffer, and interval configuration
  * @returns Sorted array of available slots
@@ -55,44 +54,23 @@ export function getAvailableSlots(
   // call. Callers can inject a stable value via options.now for testing or SSR.
   const now = options?.now ?? new Date();
 
-  // --- Step 1: Base Layer — Expand RRULE into raw time windows ---
-  const rawWindows = expandRules(rules, dateRange);
-
-  // --- Step 2: Mask Layer — Apply overrides ---
-  // Use provider's timezone for date comparisons (overrides are local dates)
-  const providerTz = resolveProviderTimezone(rules);
-  const maskedWindows = applyOverrides(rawWindows, overrides, providerTz);
-
-  // --- Generate individual slots from windows ---
-  const candidateSlots = generateCandidateSlots(maskedWindows, duration, slotInterval);
+  // --- Steps 1 and 2: Base and Mask Layers — rules and overrides into slots ---
+  // Slots whose end time is already in the past are dropped. Using
+  // slot.end < now (strict less-than) rather than slot.start <= now so that a
+  // slot still in progress (started but not yet ended) remains bookable.
+  const candidateSlots = computeCandidateSlots(
+    rules,
+    overrides,
+    dateRange,
+    duration,
+    slotInterval,
+  ).filter((slot) => !(slot.end < now));
 
   // --- Step 3: Filter Layer — Subtract bookings + buffer ---
-  const activeBookings = getActiveBookings(existingBookings);
-
-  const availableSlots = candidateSlots.filter((slot) => {
-    // Check each booking for overlap (including buffer)
-    for (const booking of activeBookings) {
-      const bookingStartWithBuffer = addMinutes(booking.startsAt, -bufferBefore);
-      const bookingEndWithBuffer = addMinutes(booking.endsAt, bufferAfter);
-
-      if (
-        areIntervalsOverlapping(
-          { start: slot.start, end: slot.end },
-          { start: bookingStartWithBuffer, end: bookingEndWithBuffer },
-        )
-      ) {
-        return false;
-      }
-    }
-
-    // Filter out slots whose end time is already in the past.
-    // Using slot.end < now (strict less-than) rather than slot.start <= now so
-    // that a slot still in progress (started but not yet ended) remains
-    // bookable. (C2: `now` is captured once above — not re-evaluated per slot)
-    if (slot.end < now) return false;
-
-    return true;
-  });
+  const availableSlots = excludeOverlapping(
+    candidateSlots,
+    getBusyIntervals(existingBookings, requiredGapMinutes(bufferBefore, bufferAfter)),
+  );
 
   // --- Step 4B: Slot Release Strategy (opt-in, E-23) ---
   // Applied after conflict filtering, before formatting. When slotRelease is
@@ -101,12 +79,16 @@ export function getAvailableSlots(
   let discountMap = new Map<number, number>();
 
   if (options?.slotRelease) {
+    // Fill rates are measured over every slot, booked ones included: the
+    // available slots alone would always look 0% booked.
+    const freeSlots = new Set(availableSlots);
     const releaseResult = applySlotRelease(
       availableSlots,
       options.slotRelease,
       existingBookings,
-      providerTz,
+      resolveProviderTimezone(rules, overrides),
       now,
+      candidateSlots.map((slot) => ({ start: slot.start, filled: freeSlots.has(slot) ? 0 : 1 })),
     );
     slotsForFormatting = releaseResult.slots;
     discountMap = releaseResult.discountMap;
@@ -136,8 +118,9 @@ export function getAvailableSlots(
  * @param existingBookings - Non-cancelled bookings for the provider
  * @param startTime - Slot start time (UTC Date)
  * @param endTime - Slot end time (UTC Date)
- * @param bufferBefore - Buffer time before in minutes
- * @param bufferAfter - Buffer time after in minutes
+ * @param bufferBefore - Minutes to keep free before each appointment
+ * @param bufferAfter - Minutes to keep free after each appointment. The larger
+ *   of the two buffers is the gap required on either side of a booking
  */
 export function isSlotAvailable(
   rules: AvailabilityRuleInput[],
@@ -148,77 +131,19 @@ export function isSlotAvailable(
   bufferBefore = 0,
   bufferAfter = 0,
 ): SlotAvailabilityResult {
-  // Check overrides first (blocked dates)
-  // Use provider timezone for local date comparison
-  const isSlotProviderTz = resolveProviderTimezone(rules);
-  const slotDateStr = formatDateInTimezone(startTime, isSlotProviderTz);
-  for (const override of overrides) {
-    if (override.isUnavailable && formatDateOnly(override.date) === slotDateStr) {
-      return { available: false, reason: "blocked_date" };
-    }
-  }
-
-  // Check if slot falls within any availability window
-  let withinAvailability = false;
-
-  for (const rule of rules) {
-    if (rule.validFrom && startTime < rule.validFrom) continue;
-    if (rule.validUntil && startTime > rule.validUntil) continue;
-
-    const dateRange: DateRange = {
-      start: new Date(startTime.getTime() - 24 * 60 * 60 * 1000),
-      end: new Date(startTime.getTime() + 24 * 60 * 60 * 1000),
-    };
-
-    const occurrences = parseRecurrence(rule.rrule, dateRange, rule.startTime, rule.endTime);
-
-    for (const occ of occurrences) {
-      const windowStart = fromZonedTime(`${occ.date}T${occ.startTime}:00`, rule.timezone);
-      let windowEnd = fromZonedTime(`${occ.date}T${occ.endTime}:00`, rule.timezone);
-
-      // C1 fix: same midnight-crossing correction as in getAvailableSlots
-      if (windowEnd <= windowStart) {
-        windowEnd = addMinutes(windowEnd, 24 * 60);
-      }
-
-      if (startTime >= windowStart && endTime <= windowEnd) {
-        withinAvailability = true;
-        break;
-      }
-    }
-    if (withinAvailability) break;
-  }
-
-  // Check overrides that provide alternative hours
-  if (!withinAvailability) {
-    for (const override of overrides) {
-      if (
-        !override.isUnavailable &&
-        override.startTime &&
-        override.endTime &&
-        formatDateOnly(override.date) === slotDateStr
-      ) {
-        const windowStart = fromZonedTime(`${slotDateStr}T${override.startTime}:00`, isSlotProviderTz);
-        const windowEnd = fromZonedTime(`${slotDateStr}T${override.endTime}:00`, isSlotProviderTz);
-
-        if (startTime >= windowStart && endTime <= windowEnd) {
-          withinAvailability = true;
-          break;
-        }
-      }
-    }
-  }
-
-  if (!withinAvailability) {
-    return { available: false, reason: "outside_availability" };
+  // Same rules-and-overrides logic that getAvailableSlots lists slots with
+  const closedReason = checkAvailabilityWindow(rules, overrides, startTime, endTime);
+  if (closedReason) {
+    return { available: false, reason: closedReason };
   }
 
   // Check booking conflicts
   const activeBookings = getActiveBookings(existingBookings);
+  const gap = requiredGapMinutes(bufferBefore, bufferAfter);
 
   for (const booking of activeBookings) {
-    const bookingStartWithBuffer = addMinutes(booking.startsAt, -bufferBefore);
-    const bookingEndWithBuffer = addMinutes(booking.endsAt, bufferAfter);
+    const bookingStartWithBuffer = addMinutes(booking.startsAt, -gap);
+    const bookingEndWithBuffer = addMinutes(booking.endsAt, gap);
 
     if (
       areIntervalsOverlapping(

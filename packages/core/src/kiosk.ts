@@ -9,9 +9,8 @@
  */
 
 import { addMinutes } from "date-fns";
-import { toZonedTime, format } from "date-fns-tz";
 import { isSlotAvailable } from "./slot-engine.js";
-import { INACTIVE_STATUSES } from "./slot-pipeline.js";
+import { formatInTimezone, INACTIVE_STATUSES, requiredGapMinutes } from "./slot-pipeline.js";
 import type {
   AvailabilityRuleInput,
   AvailabilityOverrideInput,
@@ -78,7 +77,7 @@ export interface KioskSettings {
   slotHeightPx: number;
   /** Start hour for day view (0-23) */
   dayStartHour: number;
-  /** End hour for day view (0-23) */
+  /** End hour for day view (1-24) */
   dayEndHour: number;
 }
 
@@ -163,25 +162,25 @@ export function validateKioskSettings(settings: Partial<KioskSettings>): {
   }
 
   if (settings.autoLockMinutes !== undefined) {
-    if (settings.autoLockMinutes < 0) {
+    if (!(settings.autoLockMinutes >= 0)) {
       errors.push("autoLockMinutes must be >= 0.");
     }
   }
 
   if (settings.slotHeightPx !== undefined) {
-    if (settings.slotHeightPx < 20 || settings.slotHeightPx > 200) {
+    if (!(settings.slotHeightPx >= 20 && settings.slotHeightPx <= 200)) {
       errors.push("slotHeightPx must be between 20 and 200.");
     }
   }
 
   if (settings.dayStartHour !== undefined) {
-    if (settings.dayStartHour < 0 || settings.dayStartHour > 23) {
+    if (!(settings.dayStartHour >= 0 && settings.dayStartHour <= 23)) {
       errors.push("dayStartHour must be between 0 and 23.");
     }
   }
 
   if (settings.dayEndHour !== undefined) {
-    if (settings.dayEndHour < 1 || settings.dayEndHour > 24) {
+    if (!(settings.dayEndHour >= 1 && settings.dayEndHour <= 24)) {
       errors.push("dayEndHour must be between 1 and 24.");
     }
     if (
@@ -195,10 +194,18 @@ export function validateKioskSettings(settings: Partial<KioskSettings>): {
   return { valid: errors.length === 0, errors };
 }
 
+/** Drop undefined values so that spreading a partial cannot erase a default. */
+function definedOnly<T extends object>(partial: T | undefined): Partial<T> {
+  return Object.fromEntries(
+    Object.entries(partial ?? {}).filter(([, value]) => value !== undefined),
+  ) as Partial<T>;
+}
+
 /**
  * Merge provider kiosk settings with organizational defaults.
  *
- * Provider settings take precedence over org defaults.
+ * Provider settings take precedence over org defaults. Settings that are
+ * `undefined` count as unset.
  *
  * @param providerSettings - Provider-level settings (partial)
  * @param orgDefaults - Organization-level defaults (partial)
@@ -210,17 +217,17 @@ export function resolveKioskSettings(
 ): KioskSettings {
   return {
     ...DEFAULT_KIOSK_SETTINGS,
-    ...orgDefaults,
-    ...providerSettings,
+    ...definedOnly(orgDefaults),
+    ...definedOnly(providerSettings),
     compactFields: {
       ...DEFAULT_COMPACT_FIELDS,
-      ...orgDefaults?.compactFields,
-      ...providerSettings?.compactFields,
+      ...definedOnly(orgDefaults?.compactFields),
+      ...definedOnly(providerSettings?.compactFields),
     },
     detailFields: {
       ...DEFAULT_DETAIL_FIELDS,
-      ...orgDefaults?.detailFields,
-      ...providerSettings?.detailFields,
+      ...definedOnly(orgDefaults?.detailFields),
+      ...definedOnly(providerSettings?.detailFields),
     },
   };
 }
@@ -235,6 +242,7 @@ const NON_RESCHEDULABLE_STATUSES = [
   "cancelled",
   "no_show",
   "rejected",
+  "rescheduled",
 ] as const;
 
 /**
@@ -243,8 +251,8 @@ const NON_RESCHEDULABLE_STATUSES = [
  * Overlap rule: two half-open intervals `[aStart, aEnd)` and `[bStart, bEnd)`
  * overlap when `aStart < bEnd AND aEnd > bStart`.
  *
- * Bookings with status `"cancelled"`, `"no_show"`, or `"rejected"` are
- * excluded automatically. An optional `excludeId` lets the caller skip the
+ * Bookings with status `"cancelled"`, `"no_show"`, `"rejected"`, or
+ * `"rescheduled"` are excluded automatically. An optional `excludeId` lets the caller skip the
  * booking being rescheduled so it does not conflict with itself.
  *
  * @param existing - Bookings to check against
@@ -283,7 +291,9 @@ export function findConflicts(
 /**
  * Check whether a booking with the given status can be rescheduled.
  *
- * Only `"confirmed"` and `"pending"` bookings are reschedulable.
+ * Only `"confirmed"` and `"pending"` bookings are reschedulable. A
+ * `"rescheduled"` booking is terminal: its replacement is a separate row, so
+ * moving the old one would create a second replacement.
  *
  * @param status - Current booking status
  * @returns `true` if the booking can be rescheduled
@@ -298,8 +308,9 @@ export function canReschedule(status: BookingStatus): boolean {
  * Produce a human-readable description of detected conflicts.
  *
  * @param conflicts - Conflicts from `findConflicts()`
- * @param formatTime - Optional time formatter (defaults to `HH:MM` UTC)
- * @returns Readable string, e.g. "Conflicts with Jane Smith (2:00 PM – 3:00 PM)"
+ * @param formatTime - Optional time formatter (defaults to e.g. "2:00 PM" in the
+ *   runtime's own timezone; pass one on servers to use the provider's)
+ * @returns Readable string, e.g. "1 conflict: Jane Smith (2:00 PM – 3:00 PM)"
  */
 export function describeConflicts(
   conflicts: ConflictDetail[],
@@ -330,7 +341,14 @@ export interface RescheduleValidation {
   /** Whether the reschedule is allowed */
   valid: boolean;
   /** Reason if not valid */
-  reason?: "conflict" | "outside_availability" | "buffer_conflict" | "blocked_date" | "invalid_status";
+  reason?:
+    | "conflict"
+    | "outside_availability"
+    | "buffer_conflict"
+    | "blocked_date"
+    | "invalid_status"
+    /** The new end is not after the new start, or either date is invalid */
+    | "invalid_range";
   /** Conflicting booking details if reason is 'conflict' */
   conflictDetails?: {
     bookingId: string;
@@ -374,6 +392,10 @@ export function validateReschedule(
     return { valid: false, reason: "invalid_status" };
   }
 
+  if (!(newEnd > newStart)) {
+    return { valid: false, reason: "invalid_range" };
+  }
+
   // Check availability at the new time
   const availability = isSlotAvailable(
     rules,
@@ -388,30 +410,39 @@ export function validateReschedule(
   if (!availability.available) {
     const reason = availability.reason;
 
-    // Use findConflicts for structured conflict detection
     if (reason === "already_booked" || reason === "buffer_conflict") {
-      // Build buffered bookings for conflict detection
-      const bufferedBookings: ConflictCheckBooking[] = existingBookings.map((b) => ({
-        id: b.id,
-        startsAt: addMinutes(b.startsAt, -bufferBefore),
-        endsAt: addMinutes(b.endsAt, bufferAfter),
-        status: b.status,
-      }));
-
-      const conflicts = findConflicts(bufferedBookings, newStart, newEnd);
-      if (conflicts.length > 0) {
-        const first = conflicts[0];
-        // Map back to original booking times for conflictDetails
-        const originalBooking = existingBookings.find(
-          (b) => b.id === first.bookingId,
+      // isSlotAvailable stops at the first booking it hits, which may only
+      // touch the buffer. A direct overlap anywhere in the list outranks it.
+      const direct = existingBookings.find(
+        (b) => findConflicts([b], newStart, newEnd).length > 0,
+      );
+      // Same gap on both sides as isSlotAvailable, or the booking it rejected
+      // the time for would not be found here
+      const gap = requiredGapMinutes(bufferBefore, bufferAfter);
+      const conflicting =
+        direct ??
+        existingBookings.find(
+          (b) =>
+            findConflicts(
+              [
+                {
+                  ...b,
+                  startsAt: addMinutes(b.startsAt, -gap),
+                  endsAt: addMinutes(b.endsAt, gap),
+                },
+              ],
+              newStart,
+              newEnd,
+            ).length > 0,
         );
+      if (conflicting) {
         return {
           valid: false,
-          reason: reason === "already_booked" ? "conflict" : "buffer_conflict",
+          reason: direct ? "conflict" : "buffer_conflict",
           conflictDetails: {
-            bookingId: first.bookingId,
-            startsAt: originalBooking?.startsAt ?? first.startsAt,
-            endsAt: originalBooking?.endsAt ?? first.endsAt,
+            bookingId: conflicting.id ?? "unknown",
+            startsAt: conflicting.startsAt,
+            endsAt: conflicting.endsAt,
           },
         };
       }
@@ -466,33 +497,17 @@ export function validateBreakBlock(
   block: BreakBlockInput,
   existingBookings: BookingInput[],
 ): { valid: boolean; conflictingBookings: BookingInput[] } {
-  if (block.endTime <= block.startTime) {
+  if (!(block.endTime > block.startTime)) {
     return { valid: false, conflictingBookings: [] };
   }
 
   // Delegate to findConflicts for consistent overlap logic
-  const conflictCheckBookings: ConflictCheckBooking[] = existingBookings.map((b) => ({
-    id: b.id,
-    startsAt: b.startsAt,
-    endsAt: b.endsAt,
-    status: b.status,
-  }));
-
-  const detected = findConflicts(conflictCheckBookings, block.startTime, block.endTime);
-
-  // Map back to the original BookingInput objects for backward compatibility
-  const conflictingBookings = existingBookings.filter((b) =>
-    detected.some((d) => {
-      const id = (b as BookingInput & { id?: string }).id;
-      if (id && d.bookingId !== "unknown") return id === d.bookingId;
-      // Fallback: match by time
-      return b.startsAt.getTime() === d.startsAt.getTime() &&
-        b.endsAt.getTime() === d.endsAt.getTime();
-    }),
+  const conflictingBookings = existingBookings.filter(
+    (b) => findConflicts([b], block.startTime, block.endTime).length > 0,
   );
 
   return {
-    valid: detected.length === 0,
+    valid: conflictingBookings.length === 0,
     conflictingBookings,
   };
 }
@@ -505,25 +520,42 @@ export function validateBreakBlock(
  *   extraction. Defaults to `"UTC"` for backward compatibility, but callers
  *   **should always pass the provider's actual timezone** to avoid producing
  *   wrong HH:mm values on servers whose local time differs from UTC.
- * @returns An AvailabilityOverrideInput for the DB
+ * @returns An AvailabilityOverrideInput for the DB. `date` is UTC midnight of
+ *   the block's calendar date in the provider's timezone, which is how the slot
+ *   engine reads override dates. `recurring` is not expanded: only the first day
+ *   is returned, with a console warning. Call this once per day instead.
+ * @throws {RangeError} If the block does not end after it starts, or is longer
+ *   than a day. One override cannot hold that, and dropping the remaining days
+ *   would leave them bookable: split the block and call this once per day.
  */
 export function breakBlockToOverride(
   block: BreakBlockInput,
   providerTimezone: string = "UTC",
 ): AvailabilityOverrideInput {
-  // H5: Use toZonedTime + format to extract local-time components correctly,
-  // instead of Date#getHours/getMinutes which read the server's local clock.
-  const zonedStart = toZonedTime(block.startTime, providerTimezone);
-  const startTimeStr = format(zonedStart, "HH:mm", { timeZone: providerTimezone });
-  const zonedEnd = toZonedTime(block.endTime, providerTimezone);
-  const endTimeStr = format(zonedEnd, "HH:mm", { timeZone: providerTimezone });
+  // H5: never read the server's local clock (Date#getHours, or date-fns-tz's
+  // zoned Dates, which are an hour off inside the server's own DST gap).
+  const [startDate, startClock] = formatInTimezone(block.startTime, providerTimezone).split("T");
+  const [endDate, endClock] = formatInTimezone(block.endTime, providerTimezone).split("T");
+  const date = new Date(`${startDate}T00:00:00Z`);
+  const startTime = startClock.slice(0, 5);
+  const endTime = endClock.slice(0, 5);
 
-  return {
-    date: block.startTime,
-    isUnavailable: true,
-    startTime: startTimeStr,
-    endTime: endTimeStr,
-  };
+  // The engine reads an end at or before the start as the next day's
+  const daysSpanned = (Date.parse(`${endDate}T00:00:00Z`) - date.getTime()) / 86_400_000;
+  if (daysSpanned !== (endTime > startTime ? 0 : 1)) {
+    throw new RangeError(
+      `Block "${block.title}" (${startDate} ${startTime} to ${endDate} ${endTime}) cannot be ` +
+        "stored as one override: it must end after it starts and last at most a day.",
+    );
+  }
+  if (block.recurring) {
+    console.warn(
+      `breakBlockToOverride: block "${block.title}" is recurring, but only ${startDate} is ` +
+        "blocked. Create one override per day.",
+    );
+  }
+
+  return { date, isUnavailable: true, startTime, endTime };
 }
 
 // ---------------------------------------------------------------------------
@@ -557,6 +589,6 @@ export function resolveKioskProviders(
 ): KioskProvider[] {
   return providers.map((p) => ({
     ...p,
-    visible: visibleIds ? visibleIds.includes(p.id) : true,
+    visible: visibleIds?.length ? visibleIds.includes(p.id) : true,
   }));
 }

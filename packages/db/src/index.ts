@@ -55,9 +55,15 @@ export type WalkInStatusDb = (typeof walkInStatusEnum.enumValues)[number];
 
 // Database client
 export { createDb, type Database } from "./client.js";
+export type { SslOption } from "./ssl.js";
 
 // Migration runner
-export { runCustomMigrations } from "./migrate.js";
+export {
+  runCustomMigrations,
+  getCustomMigrationsDir,
+  CUSTOM_MIGRATION_FILES,
+  type RunCustomMigrationsOptions,
+} from "./migrate.js";
 
 // ---------------------------------------------------------------------------
 // Inferred TypeScript types from Drizzle schema

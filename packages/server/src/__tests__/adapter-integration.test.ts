@@ -387,9 +387,7 @@ describe("EmailAdapter template rendering", () => {
 
     expect(html).toContain("Sam Lee");
     expect(html).toContain("Hair Cut");
-    // cancelReason is available to templates that include {cancelReason}
-    // CANCELLATION_EMAIL_HTML does not include {cancelReason} by default —
-    // verify the template renders without crashing and contains core fields.
+    expect(html).toContain("Provider unavailable");
     expect(html).toContain("Monday, June 15, 2026");
     expect(html).toContain("10:00 AM");
   });
@@ -474,6 +472,20 @@ describe("EmailAdapter template rendering", () => {
     // DTSTART and DTEND should be compact ISO format (no dashes, no colons)
     expect(ics).toMatch(/DTSTART:\d{8}T\d{6}Z/);
     expect(ics).toMatch(/DTEND:\d{8}T\d{6}Z/);
+  });
+
+  it("ICS email fields cannot inject extra calendar properties", () => {
+    const ics = generateICSAttachment({
+      id: "bk-1",
+      title: "Call",
+      startsAt: new Date("2026-06-15T14:00:00.000Z"),
+      endsAt: new Date("2026-06-15T14:15:00.000Z"),
+      organizerEmail: "host@example.com\nX-B:1",
+      attendeeEmail: "a@example.com\r\nATTACH:https://evil.example",
+    }).content as string;
+
+    expect(ics).not.toMatch(/^ATTACH:/m);
+    expect(ics).not.toMatch(/^X-B:/m);
   });
 
   it("ICS attachment omits optional fields when not provided", () => {

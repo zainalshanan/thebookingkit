@@ -13,7 +13,8 @@
  *
  * 2. {@link refundDeposit} — call from a cancellation handler.
  *    Resolves the cancellation policy via {@link evaluateCancellationFee}
- *    and refunds the appropriate amount via the adapter.
+ *    and refunds the appropriate amount via the adapter (or settles the hold
+ *    when the deposit was authorized but never captured).
  */
 
 import {
@@ -111,7 +112,7 @@ export async function initiateDeposit(
 }
 
 export interface RefundDepositInput {
-  /** PaymentIntent that captured the deposit. */
+  /** PaymentIntent that captured (or, with `captured: false`, holds) the deposit. */
   paymentIntentId: string;
   /** Original deposit amount in cents (what was charged). */
   originalAmountCents: number;
@@ -123,14 +124,37 @@ export interface RefundDepositInput {
   cancelledAt?: Date;
   /** Provider's Stripe Connect account ID, if the intent was on Connect. */
   connectedAccountId?: string | null;
+  /**
+   * Set to `false` when the deposit was created with
+   * `captureMethod: "manual"` and has not been captured. Holds cannot be
+   * refunded, so the fee is captured and the rest released (or the whole hold
+   * is cancelled when there is no fee). Defaults to `true`.
+   */
+  captured?: boolean;
+  /**
+   * Idempotency key for the refund. By default it is built from the payment
+   * intent and `bookingId` (or `bookingStartsAt` without one), so retrying a
+   * cancellation cannot refund twice. Pass a new key to retry after a refund
+   * has failed.
+   */
+  idempotencyKey?: string;
+  /**
+   * Booking being cancelled. Pass it when one payment covers several bookings:
+   * without it, two of them with the same start time and refund look like one
+   * retried cancellation, and the second is not refunded.
+   */
+  bookingId?: string;
 }
 
 export interface RefundDepositResult {
-  /** Refund amount in cents (0 when policy says no refund). */
+  /** Amount refunded, or released from the hold, in cents (0 when policy says no refund). */
   refundAmountCents: number;
   /** Cancellation fee retained, in cents. */
   feeCents: number;
-  /** Stripe refund details when `refundAmountCents > 0`; undefined otherwise. */
+  /**
+   * Stripe refund details when `refundAmountCents > 0`; undefined otherwise,
+   * and for uncaptured holds. Check `status`: a refund can be `failed`.
+   */
   refund?: RefundResult;
 }
 
@@ -155,6 +179,21 @@ export async function refundDeposit(
     input.originalAmountCents,
   );
 
+  const connectedAccountId = input.connectedAccountId ?? undefined;
+
+  if (input.captured === false) {
+    if (result.feeCents > 0) {
+      await adapter.capturePaymentIntent(
+        input.paymentIntentId,
+        result.feeCents,
+        connectedAccountId,
+      );
+    } else {
+      await adapter.cancelPaymentIntent(input.paymentIntentId, connectedAccountId);
+    }
+    return { refundAmountCents: result.refundCents, feeCents: result.feeCents };
+  }
+
   if (result.refundCents <= 0) {
     return { refundAmountCents: 0, feeCents: result.feeCents };
   }
@@ -162,7 +201,11 @@ export async function refundDeposit(
   const refund = await adapter.refund(
     input.paymentIntentId,
     result.refundCents,
-    input.connectedAccountId ?? undefined,
+    connectedAccountId,
+    // No amount in the key: if a retry lands in another policy tier, Stripe
+    // rejects the mismatched request rather than issuing a second refund.
+    input.idempotencyKey ??
+      `refund-deposit:${input.paymentIntentId}:${input.bookingId ?? input.bookingStartsAt.getTime()}`,
   );
 
   return {
