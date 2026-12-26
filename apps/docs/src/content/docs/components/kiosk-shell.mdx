@@ -3,44 +3,60 @@ title: KioskShell
 description: Full-screen kiosk wrapper with auto-lock, Wake Lock API, and PIN-based security for tablet deployments.
 ---
 
-Full-screen kiosk wrapper that adds auto-lock, Wake Lock API support, and PIN-based unlock for secure tablet deployments at reception desks. Handles idle timeout, prevents screen sleep, and provides fullscreen mode with F11 keyboard support.
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../../registry/ui/src/components/kiosk-shell.tsx?raw';
+
+Full-screen kiosk wrapper that adds auto-lock, Wake Lock API support, and PIN-based unlock for tablets at reception desks. Handles idle timeout, prevents screen sleep, and provides fullscreen mode with F11 keyboard support.
 
 ## Install
 
 ```bash
-npx thebookingkit add kiosk-shell
+npx @thebookingkit/cli add kiosk-shell
 ```
 
 ## Usage
 
 ```tsx
-import { KioskShell } from "@/components/kiosk-shell";
-import { KioskCalendar } from "@/components/kiosk-calendar";
 import { useState } from "react";
+import { KioskShell } from "@/components/thebookingkit/kiosk-shell";
+import {
+  KioskCalendar,
+  type KioskEvent,
+  type KioskResource,
+} from "@/components/thebookingkit/kiosk-calendar";
 
-export default function KioskApp() {
+interface KioskAppProps {
+  events: KioskEvent[];
+  resources: KioskResource[];
+}
+
+export default function KioskApp({ events, resources }: KioskAppProps) {
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   return (
     <KioskShell
       autoLockMinutes={5}
       pin="1234"
-      onFullscreenChange={(fs) => setIsFullscreen(fs)}
+      onFullscreenChange={setIsFullscreen}
+      className={isFullscreen ? "kiosk-fullscreen" : undefined}
     >
       <KioskCalendar
-        events={calendarEvents}
-        resources={providers}
+        events={events}
+        resources={resources}
         defaultView="day"
-        onEventClick={handleEventClick}
+        onEventClick={(event) => console.log(event.id)}
       />
     </KioskShell>
   );
 }
 ```
 
+The PIN is compared in the browser, so it keeps passers-by out but is not a security boundary. Protect the data behind it with your own authentication.
+
 ## Props
 
 ```typescript
+/** Props for the KioskShell component */
 export interface KioskShellProps {
   /** Child content (typically KioskCalendar + QueueManager) */
   children: React.ReactNode;
@@ -59,261 +75,4 @@ export interface KioskShellProps {
 
 ## Source
 
-```tsx
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { cn } from "../utils/cn.js";
-
-/** Props for the KioskShell component */
-export interface KioskShellProps {
-  /** Child content (typically KioskCalendar + QueueManager) */
-  children: React.ReactNode;
-  /** Auto-lock timeout in minutes (0 = disabled) */
-  autoLockMinutes?: number;
-  /** PIN for unlocking (empty = no PIN required). Should be the raw PIN for comparison. */
-  pin?: string;
-  /** Called when fullscreen mode changes */
-  onFullscreenChange?: (isFullscreen: boolean) => void;
-  /** Additional CSS class name */
-  className?: string;
-  /** Inline styles */
-  style?: React.CSSProperties;
-}
-
-/**
- * Full-screen kiosk wrapper with auto-lock and touch-optimized styles.
- *
- * Provides fullscreen toggle, Wake Lock API support, auto-dimming after
- * idle timeout, and PIN-based unlock for unauthorized access prevention.
- * Designed for tablets at reception desks.
- *
- * @example
- * ```tsx
- * <KioskShell autoLockMinutes={5} pin="1234">
- *   <KioskCalendar events={events} />
- * </KioskShell>
- * ```
- */
-export function KioskShell({
-  children,
-  autoLockMinutes = 5,
-  pin,
-  onFullscreenChange,
-  className,
-  style,
-}: KioskShellProps) {
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  const [isLocked, setIsLocked] = useState(false);
-  const [pinInput, setPinInput] = useState("");
-  const [pinError, setPinError] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const wakeLockRef = useRef<WakeLockSentinel | null>(null);
-
-  // Reset idle timer on interaction
-  const resetIdleTimer = useCallback(() => {
-    if (autoLockMinutes <= 0) return;
-    if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
-    idleTimerRef.current = setTimeout(() => {
-      setIsLocked(true);
-    }, autoLockMinutes * 60 * 1000);
-  }, [autoLockMinutes]);
-
-  // Set up idle detection
-  useEffect(() => {
-    if (autoLockMinutes <= 0) return;
-
-    const events = ["mousedown", "mousemove", "keydown", "touchstart", "scroll"];
-    const handler = () => resetIdleTimer();
-
-    events.forEach((e) => document.addEventListener(e, handler, { passive: true }));
-    resetIdleTimer();
-
-    return () => {
-      events.forEach((e) => document.removeEventListener(e, handler));
-      if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
-    };
-  }, [autoLockMinutes, resetIdleTimer]);
-
-  // Request Wake Lock
-  useEffect(() => {
-    const requestWakeLock = async () => {
-      try {
-        if ("wakeLock" in navigator) {
-          wakeLockRef.current = await navigator.wakeLock.request("screen");
-        }
-      } catch {
-        // Wake Lock not supported or denied
-      }
-    };
-
-    requestWakeLock();
-
-    // Re-acquire on visibility change
-    const handleVisibility = () => {
-      if (document.visibilityState === "visible") {
-        requestWakeLock();
-      }
-    };
-    document.addEventListener("visibilitychange", handleVisibility);
-
-    return () => {
-      document.removeEventListener("visibilitychange", handleVisibility);
-      wakeLockRef.current?.release();
-    };
-  }, []);
-
-  // Fullscreen toggle
-  const toggleFullscreen = useCallback(async () => {
-    try {
-      if (!document.fullscreenElement) {
-        await containerRef.current?.requestFullscreen();
-        setIsFullscreen(true);
-        onFullscreenChange?.(true);
-      } else {
-        await document.exitFullscreen();
-        setIsFullscreen(false);
-        onFullscreenChange?.(false);
-      }
-    } catch {
-      // Fullscreen not supported
-    }
-  }, [onFullscreenChange]);
-
-  // F11 handler
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "F11") {
-        e.preventDefault();
-        toggleFullscreen();
-      }
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [toggleFullscreen]);
-
-  // Track fullscreen changes from browser
-  useEffect(() => {
-    const handler = () => {
-      const fs = !!document.fullscreenElement;
-      setIsFullscreen(fs);
-      onFullscreenChange?.(fs);
-    };
-    document.addEventListener("fullscreenchange", handler);
-    return () => document.removeEventListener("fullscreenchange", handler);
-  }, [onFullscreenChange]);
-
-  // Unlock handler
-  const handleUnlock = () => {
-    if (!pin || pinInput === pin) {
-      setIsLocked(false);
-      setPinInput("");
-      setPinError(false);
-      resetIdleTimer();
-    } else {
-      setPinError(true);
-      setPinInput("");
-    }
-  };
-
-  const handlePinKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter") handleUnlock();
-  };
-
-  return (
-    <div
-      ref={containerRef}
-      className={cn(
-        "tbk-kiosk-shell",
-        isFullscreen && "tbk-kiosk-fullscreen",
-        className,
-      )}
-      style={style}
-    >
-      {/* Lock Screen */}
-      {isLocked && (
-        <div className="tbk-kiosk-lock-overlay" role="dialog" aria-label="Kiosk locked">
-          <div className="tbk-kiosk-lock-content">
-            <div className="tbk-kiosk-lock-icon" aria-hidden="true">
-              &#128274;
-            </div>
-            <h2 className="tbk-kiosk-lock-title">Kiosk Locked</h2>
-            {pin ? (
-              <>
-                <p className="tbk-kiosk-lock-hint">Enter PIN to unlock</p>
-                <div className="tbk-kiosk-pin-input">
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    maxLength={6}
-                    value={pinInput}
-                    onChange={(e) => {
-                      setPinInput(e.target.value.replace(/\D/g, ""));
-                      setPinError(false);
-                    }}
-                    onKeyDown={handlePinKeyDown}
-                    className={cn(
-                      "tbk-input tbk-pin-field",
-                      pinError && "tbk-pin-error",
-                    )}
-                    placeholder="****"
-                    autoFocus
-                    aria-label="PIN"
-                  />
-                  <button
-                    type="button"
-                    className="tbk-button-primary"
-                    onClick={handleUnlock}
-                  >
-                    Unlock
-                  </button>
-                </div>
-                {pinError && (
-                  <p className="tbk-error">Incorrect PIN</p>
-                )}
-              </>
-            ) : (
-              <button
-                type="button"
-                className="tbk-button-primary tbk-button-large"
-                onClick={() => {
-                  setIsLocked(false);
-                  resetIdleTimer();
-                }}
-              >
-                Tap to Unlock
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Kiosk Toolbar */}
-      <div className="tbk-kiosk-shell-toolbar">
-        <button
-          type="button"
-          className="tbk-button-secondary tbk-button-small"
-          onClick={toggleFullscreen}
-          title={isFullscreen ? "Exit fullscreen" : "Enter fullscreen (F11)"}
-          aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
-        >
-          {isFullscreen ? "\u2715 Exit" : "\u26F6 Fullscreen"}
-        </button>
-        {autoLockMinutes > 0 && (
-          <button
-            type="button"
-            className="tbk-button-secondary tbk-button-small"
-            onClick={() => setIsLocked(true)}
-            title="Lock kiosk"
-            aria-label="Lock kiosk"
-          >
-            &#128274; Lock
-          </button>
-        )}
-      </div>
-
-      {/* Main Content */}
-      <div className="tbk-kiosk-shell-content">{children}</div>
-    </div>
-  );
-}
-```
+<Code code={source} lang="tsx" title="kiosk-shell.tsx" />

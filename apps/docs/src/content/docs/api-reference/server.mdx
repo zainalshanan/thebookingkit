@@ -19,44 +19,60 @@ Middleware wrapper that injects the authenticated user into every request handle
 
 ```typescript
 import { withAuth } from "@thebookingkit/server";
+import { bookings, providers } from "@thebookingkit/db";
+import { eq } from "drizzle-orm";
 
 // app/api/bookings/route.ts
 export const GET = withAuth(authAdapter, async (req) => {
-  // req.user is fully typed as AuthUser
-  const bookings = await db.query.bookings.findMany({
-    where: (b, { eq }) => eq(b.providerId, req.user.id),
-  });
-  return Response.json(bookings);
+  // req.user is fully typed as AuthUser. Scope every query to it
+  const rows = await db
+    .select({ booking: bookings })
+    .from(bookings)
+    .innerJoin(providers, eq(bookings.providerId, providers.id))
+    .where(eq(providers.userId, req.user.id));
+  return Response.json(rows.map((row) => row.booking));
 });
 
-// With required role
+// With a required role, and the Next.js route context
 export const DELETE = withAuth(
   authAdapter,
-  async (req) => { /* ... */ },
+  async (req, { params }: { params: Promise<{ id: string }> }) => {
+    const { id } = await params;
+    // ...
+    return Response.json({ deleted: id });
+  },
   { requiredRole: "admin" },
 );
 ```
+
+:::caution
+`withAuth` checks who the user is, not what they own. It does not filter your queries. Scope each query as above, or check the loaded row with `assertProviderOwnership()`, `assertCustomerAccess()`, or `assertTenantScope()`.
+:::
 
 **Parameters**
 
 | Parameter | Type | Description |
 |---|---|---|
 | `adapter` | `AuthAdapter` | Auth adapter instance |
-| `handler` | `(req: AuthenticatedRequest) => Promise<Response>` | Request handler with injected `user` |
-| `options.requiredRole` | `"admin" \| "provider" \| "member" \| "customer"` | Minimum role required (uses hierarchy: admin > provider > member > customer) |
+| `handler` | `(req: AuthenticatedRequest, ...args) => Promise<Response>` | Request handler with injected `user`. Further arguments, such as the Next.js route context, are passed through |
+| `options.requiredRole` | `"admin" \| "provider" \| "member" \| "customer"` | Minimum role required (uses hierarchy: admin > provider > member > customer). A user without a role, or with a role of your own such as `"staff"`, counts as a customer |
 
 **Error responses**
 
 | Condition | HTTP status | Error code |
 |---|---|---|
-| No session and no Bearer token | 401 | `UNAUTHORIZED` |
-| Insufficient role | 403 | `FORBIDDEN` |
-| Booking conflict inside handler | 409 | `BOOKING_CONFLICT` |
-| Resource unavailable inside handler | 409 | `RESOURCE_UNAVAILABLE` |
+| No session and no valid Bearer token | 401 | `UNAUTHORIZED` |
+| Insufficient role, or `ForbiddenError` / `TenantAuthorizationError` inside handler | 403 | `FORBIDDEN` |
+| `BookingConflictError` inside handler | 409 | `BOOKING_CONFLICT` |
+| `SerializationRetryExhaustedError` inside handler | 409 | `SERIALIZATION_RETRY_EXHAUSTED` |
+| `ResourceUnavailableError` inside handler | 409 | `RESOURCE_UNAVAILABLE`, with a `reason` |
+| Any other error inside handler | 500 | `INTERNAL_ERROR` |
+
+The body is `{ error: "<message>", code: "<code>" }`.
 
 ### `assertProviderOwnership()`
 
-Throws `ForbiddenError` if the authenticated user's ID does not match the resource owner's user ID. Use to scope provider data access.
+Throws `ForbiddenError` if the authenticated user's ID does not match the resource owner's user ID, or if either is missing. Use to scope provider data access. Compare against the provider's `userId`, not its `id`.
 
 ```typescript
 import { assertProviderOwnership } from "@thebookingkit/server";
@@ -70,11 +86,11 @@ assertProviderOwnership(req.user.id, provider.userId);
 | Parameter | Type | Description |
 |---|---|---|
 | `userId` | `string` | Authenticated user's ID |
-| `resourceUserId` | `string` | Owner ID on the resource being accessed |
+| `resourceUserId` | `string` | Owner's user ID, e.g. `provider.userId` |
 
 ### `assertCustomerAccess()`
 
-Throws `ForbiddenError` if the authenticated user's email does not match the booking's customer email.
+Throws `ForbiddenError` if the authenticated user's email does not match the booking's customer email, or if either is missing. The comparison is exact. Only use it if your auth provider verifies email addresses.
 
 ```typescript
 import { assertCustomerAccess } from "@thebookingkit/server";
@@ -96,20 +112,17 @@ assertCustomerAccess(req.user.email, booking.customerEmail);
 The `AuthAdapter` interface is the contract for pluggable authentication backends. Implement it to integrate any auth provider.
 
 ```typescript
-import type { AuthAdapter, AuthUser, AuthSession } from "@thebookingkit/server";
-
-class MyAuthAdapter implements AuthAdapter {
-  async getCurrentUser(request: Request): Promise<AuthUser | null> {
-    // resolve session cookie, return user or null
-  }
-  async getSession(request: Request): Promise<AuthSession | null> {
-    // return full session including expiry
-  }
-  async verifyToken(token: string): Promise<AuthUser | null> {
-    // validate API token or signed booking token
-  }
+interface AuthAdapter {
+  /** Resolve the session cookie. Return the user, or null */
+  getCurrentUser(request: Request): Promise<AuthUser | null>;
+  /** The full session including expiry, or null */
+  getSession(request: Request): Promise<AuthSession | null>;
+  /** Validate a Bearer token. Return null if you do not support them */
+  verifyToken(token: string): Promise<AuthUser | null>;
 }
 ```
+
+`withAuth` calls `getCurrentUser` first, then `verifyToken` if the request has an `Authorization: Bearer` header.
 
 **`AuthUser` fields**
 
@@ -127,13 +140,15 @@ class MyAuthAdapter implements AuthAdapter {
 | `user` | `AuthUser` | The authenticated user |
 | `expires` | `Date` | Session expiry time |
 
-Default implementation: NextAuth.js. Alternatives: Supabase Auth, Clerk, Lucia.
+No implementation is included. See [Adapters](/database/adapters/#auth-adapter-with-authjs-nextauthjs-5) for Auth.js and Supabase examples.
 
 ---
 
 ## Booking Tokens
 
 Signed, time-limited tokens that let customers view or manage their booking without a full auth session. The token embeds the booking ID and expiry, signed with HMAC-SHA256.
+
+A token is a bearer credential for the whole booking. It is not tied to one action and works until it expires, however often it is used. Check the booking's current status before acting on it, and keep expiries short.
 
 ### `generateBookingToken()`
 
@@ -154,9 +169,9 @@ const token = generateBookingToken(
 |---|---|---|
 | `bookingId` | `string` | The booking UUID |
 | `expiresAt` | `Date` | Token expiry time |
-| `secret` | `string` | HMAC signing secret |
+| `secret` | `string` | HMAC signing secret. Use 32 or more random characters |
 
-**Returns** `string` — base64url-encoded token safe for use in URLs.
+**Returns** `string` — base64url-encoded token safe for use in URLs. Throws if the secret is empty, the expiry is not a valid date, or the booking ID is empty or contains `:`.
 
 ### `verifyBookingToken()`
 
@@ -194,9 +209,16 @@ const timestampSeconds = Math.floor(Date.now() / 1000);
 const rawBody = JSON.stringify(envelope);
 const signature = signWebhookPayload(rawBody, webhookSecret, timestampSeconds);
 
-// Add to delivery headers:
-// X-BookingKit-Signature: <signature>
-// X-BookingKit-Timestamp: <timestampSeconds>
+await fetch(subscriberUrl, {
+  method: "POST",
+  redirect: "manual", // a public host can redirect to an internal one
+  headers: {
+    "Content-Type": "application/json",
+    [SIGNATURE_HEADER]: signature,
+    [TIMESTAMP_HEADER]: String(timestampSeconds),
+  },
+  body: rawBody, // send exactly the string you signed
+});
 ```
 
 **Parameters**
@@ -237,7 +259,7 @@ if (!result.valid) {
 | `secret` | `string` | Webhook secret key |
 | `options.toleranceSeconds` | `number` | Maximum timestamp age in seconds. Default: `300` |
 
-**Returns** `WebhookVerificationResult` — `{ valid: true }` or `{ valid: false, reason: "timestamp_expired" | "signature_mismatch" }`.
+**Returns** `WebhookVerificationResult` — `{ valid: true }` or `{ valid: false, reason: "timestamp_expired" | "signature_mismatch" }`. A missing or non-numeric timestamp counts as expired.
 
 ### `createWebhookEnvelope()`
 
@@ -251,7 +273,7 @@ const envelope = createWebhookEnvelope("BOOKING_CONFIRMED", {
   eventType: eventType.title,
   startTime: booking.startsAt.toISOString(),
   endTime: booking.endsAt.toISOString(),
-  organizer: { name: provider.name, email: provider.email },
+  organizer: { name: provider.displayName, email: provider.email ?? "" },
   attendees: [{ email: booking.customerEmail, name: booking.customerName }],
   status: booking.status,
 });
@@ -259,7 +281,7 @@ const envelope = createWebhookEnvelope("BOOKING_CONFIRMED", {
 
 ### `matchWebhookSubscriptions()`
 
-Filters a list of subscriptions to those that are active and subscribed to the given trigger, with optional event type or team scope.
+Filters a list of subscriptions to those that are active and subscribed to the given trigger. A subscription limited to an event type or team matches only if you pass the same ID in the scope.
 
 ```typescript
 import { matchWebhookSubscriptions } from "@thebookingkit/server";
@@ -267,13 +289,46 @@ import { matchWebhookSubscriptions } from "@thebookingkit/server";
 const matching = matchWebhookSubscriptions(
   allSubscriptions,
   "BOOKING_CONFIRMED",
-  { eventTypeId: booking.eventTypeId },
+  {
+    organizationId: eventType.organizationId,
+    teamId: booking.teamId ?? undefined,
+    eventTypeId: booking.eventTypeId,
+  },
 );
 ```
 
+In a multi-tenant deployment, always pass `organizationId`: without it, the organization is not checked and one tenant's webhook can receive another's bookings. Give every subscription an `organizationId` too, because one without matches events from every organization.
+
 ### `validateWebhookSubscription()`
 
-Validates a subscription before saving it. Throws `WebhookValidationError` if the URL or triggers are invalid.
+Validates a subscription before saving it. Throws `WebhookValidationError` if the URL or triggers are invalid. The URL must pass `validateExternalUrl()`.
+
+### `validateExternalUrl()`
+
+Throws unless a URL is HTTPS and its host is not an internal address or name. Use it for any URL your users supply.
+
+```typescript
+import { validateExternalUrl } from "@thebookingkit/server";
+
+validateExternalUrl("https://hooks.example.com/bookings", "Subscriber URL"); // ok
+validateExternalUrl("https://169.254.169.254/latest", "Subscriber URL"); // throws
+```
+
+It checks the text of the URL and makes no DNS query, so a public name that resolves to a private address gets through. When you deliver, do not follow redirects, and block private addresses at the network level if you can.
+
+### `resolvePayloadTemplate()`
+
+Fills in a subscription's `payloadTemplate`, a JSON string with `{{variable}}` placeholders, from an envelope.
+
+### `getRetryDelay()` and `isSuccessResponse()`
+
+```typescript
+import { getRetryDelay, isSuccessResponse } from "@thebookingkit/server";
+
+isSuccessResponse(204); // true for any 2xx
+getRetryDelay(0); // 10 — seconds until the first retry
+getRetryDelay(3); // null — no retries left
+```
 
 ### Webhook types
 
@@ -282,10 +337,10 @@ Validates a subscription before saving it. Throws `WebhookValidationError` if th
 | `WebhookTrigger` | Union of all 21 trigger strings (e.g. `"BOOKING_CONFIRMED"`, `"SLOT_RELEASED"`) |
 | `WebhookPayload` | Standard payload body |
 | `WebhookEnvelope` | Full envelope with `triggerEvent`, `createdAt`, and `payload` |
-| `WebhookSubscription` | Subscription record with URL, triggers, secret, and optional scope |
+| `WebhookSubscription` | Subscription record with `subscriberUrl`, `triggers`, `secret`, `isActive`, and optional `organizationId`, `teamId`, `eventTypeId`, and `payloadTemplate` |
 | `WebhookDeliveryResult` | Delivery attempt result with response code and success flag |
 | `WebhookRetryConfig` | Retry config: `maxRetries` and `backoffSeconds` array |
-| `WebhookVerificationResult` | `{ valid: boolean; reason?: string }` |
+| `WebhookVerificationResult` | `{ valid: boolean; reason?: "timestamp_expired" \| "signature_mismatch" }` |
 
 **Constants**
 
@@ -309,9 +364,9 @@ Generates a new API key. The full key is returned only once and must be shown to
 import { generateApiKey } from "@thebookingkit/server";
 
 const { key, prefix, hash } = generateApiKey("sk_live_");
-// key:    "sk_live_a3f2..." (show once, never store)
-// prefix: "sk_live_a3f2..."  (display prefix for UI)
-// hash:   "e9b1..." (store in DB as keyHash)
+// key:    "sk_live_2cd8b07d1a0b..." (show once, never store)
+// prefix: "sk_live_2cd8b07d..." (display prefix for UI)
+// hash:   "7e908d4098e9..." (store in DB as keyHash)
 ```
 
 **Parameters**
@@ -319,10 +374,11 @@ const { key, prefix, hash } = generateApiKey("sk_live_");
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `prefix` | `string` | `"sk_live_"` | Key prefix (e.g. `"sk_test_"`) |
+| `secret` | `string` | `THEBOOKINGKIT_API_KEY_SECRET` | HMAC secret for the hash. Throws if neither is set |
 
 ### `hashApiKey()`
 
-Hashes an API key with HMAC-SHA256 using the `THEBOOKINGKIT_API_KEY_SECRET` environment variable. Throws if the secret is not set.
+Hashes an API key with HMAC-SHA256. The secret is the second argument or, without one, the `THEBOOKINGKIT_API_KEY_SECRET` environment variable. Throws if neither is set.
 
 ```typescript
 import { hashApiKey } from "@thebookingkit/server";
@@ -332,7 +388,7 @@ const hash = hashApiKey(incomingKey);
 
 ### `verifyApiKey()`
 
-Verifies an incoming API key against a stored hash using constant-time comparison.
+Verifies an incoming API key against a stored hash using constant-time comparison. Pass the secret as the third argument if you did so when hashing. This does not check expiry or scopes.
 
 ```typescript
 import { verifyApiKey } from "@thebookingkit/server";
@@ -389,7 +445,9 @@ if (!result.allowed) {
 // Persist newState to your rate limit store
 ```
 
-Uses a fixed 1-minute sliding window. Returns `remaining`, `resetMs` (timestamp in ms), and `limit`.
+Uses a fixed 1-minute window, so up to twice the limit can pass around a window boundary. `result` holds `allowed`, `remaining`, `resetMs` (timestamp in ms), and `limit`.
+
+The function is pure. Load and save the state atomically, or concurrent requests are undercounted, and key it on something the client cannot choose, such as the API key's ID.
 
 ---
 
@@ -397,38 +455,65 @@ Uses a fixed 1-minute sliding window. Returns `remaining`, `resetMs` (timestamp 
 
 ### `withSerializableRetry()`
 
-Wraps a database operation in retry logic for `SERIALIZABLE` transaction isolation. Handles two Postgres error codes:
+Runs a function again when Postgres aborts its transaction because of a concurrent one.
 
-- `40001` (`serialization_failure`): retries up to `maxRetries` times with jittered exponential backoff.
+:::danger[It does not open the transaction]
+`fn` must open its own transaction and set `isolationLevel: "serializable"`. `withSerializableRetry` only retries. Under the default `READ COMMITTED`, Postgres never reports a serialization failure, and two requests can both pass the availability check.
+:::
+
+Handles these Postgres error codes:
+
+- `40001` (`serialization_failure`) and `40P01` (`deadlock_detected`): retries up to `maxRetries` times with jittered exponential backoff.
 - `23P01` (`exclusion_violation`): immediately throws `BookingConflictError` — the slot is taken, retry would not help.
+
+Any other error is rethrown unchanged.
 
 The SQLSTATE is read from the thrown error **or anywhere down its `cause` chain**, so it works whether your driver throws the Postgres error directly or Drizzle wraps it (drizzle-orm 0.44+ rethrows as `DrizzleQueryError` — "Failed query: …" — with the driver error as `cause`). Before 0.5.0 only the top-level error was checked, so on newer Drizzle a taken slot surfaced as a raw query error and serialization failures were not retried; upgrade if you're on drizzle-orm 0.44 or later.
 
 ```typescript
-import { withSerializableRetry } from "@thebookingkit/server";
+import { withSerializableRetry, BookingConflictError } from "@thebookingkit/server";
+import { isSlotAvailable } from "@thebookingkit/core";
+import { bookings } from "@thebookingkit/db";
 
 const booking = await withSerializableRetry(
-  () => db.transaction(async (tx) => {
-    // Check availability
-    const existing = await tx.select()...
-    if (!isSlotAvailable(...)) throw new BookingConflictError();
-    // Insert with EXCLUDE constraint protection
-    const [row] = await tx.insert(bookings).values({...}).returning();
-    return row;
-  }),
+  () =>
+    db.transaction(
+      async (tx) => {
+        // Load rules, overrides and existingBookings with `tx`, then check
+        const { available } = isSlotAvailable(rules, overrides, existingBookings, start, end);
+        if (!available) throw new BookingConflictError();
+
+        // Insert with EXCLUDE constraint protection
+        const [row] = await tx
+          .insert(bookings)
+          .values({
+            providerId,
+            eventTypeId,
+            startsAt: start,
+            endsAt: end,
+            customerEmail,
+            customerName,
+          })
+          .returning();
+        return row;
+      },
+      { isolationLevel: "serializable" },
+    ),
   { maxRetries: 3, baseDelayMs: 50 },
 );
 ```
+
+See [Double-Booking Prevention](/core-concepts/double-booking-prevention/#complete-example) for the complete version.
 
 **Parameters**
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `fn` | `() => Promise<T>` | — | Async operation to wrap |
-| `options.maxRetries` | `number` | `3` | Maximum retry attempts on serialization failure |
+| `fn` | `() => Promise<T>` | — | Function that opens a serializable transaction. Runs again from the start on every retry, so keep emails, payments, and other side effects out of it |
+| `options.maxRetries` | `number` | `3` | Retries after the first attempt |
 | `options.baseDelayMs` | `number` | `50` | Base delay for exponential backoff in milliseconds |
 
-**Backoff formula:** `baseDelayMs * 2^attempt + jitter` where jitter is a random value in `[0, baseDelayMs)`.
+**Backoff formula:** `delay + jitter`, where `delay` is `baseDelayMs * 2^attempt` and `jitter` is a random value in `[0, delay)`.
 
 Throws `SerializationRetryExhaustedError` when all retries are exhausted.
 
@@ -446,19 +531,17 @@ import {
   API_ERROR_CODES,
 } from "@thebookingkit/server";
 
-// Error response
-return Response.json(
+// Error response: { error: { code, message, details? } }
+const notFound = Response.json(
   createErrorResponse(API_ERROR_CODES.NOT_FOUND, "Booking not found"),
   { status: 404 },
 );
 
-// Success response
-return Response.json(createSuccessResponse(booking));
+// Success response: { data, meta? }
+const ok = Response.json(createSuccessResponse(booking));
 
-// Paginated list
-return Response.json(
-  createPaginatedResponse(items, nextCursor, total),
-);
+// Paginated list: { data, meta: { nextCursor, hasMore, total? } }
+const page = Response.json(createPaginatedResponse(items, nextCursor, total));
 ```
 
 **`API_ERROR_CODES` values**
@@ -474,10 +557,12 @@ const cursor = encodeCursor({ id: lastItem.id, createdAt: lastItem.createdAt });
 const decoded = decodeCursor(cursor); // => { id: "...", createdAt: "..." } | null
 ```
 
+Cursors are neither signed nor encrypted. Treat a decoded cursor as untrusted input: check each field, and take tenant and owner filters from the session, never from the cursor.
+
 ### Request validation
 
 ```typescript
-import { validateSlotQueryParams, parseSortParam } from "@thebookingkit/server";
+import { createErrorResponse, validateSlotQueryParams, parseSortParam } from "@thebookingkit/server";
 
 const validation = validateSlotQueryParams({
   providerId: params.get("providerId") ?? undefined,
@@ -494,11 +579,14 @@ if (!validation.valid) {
     { status: 400 },
   );
 }
+
+const sort = parseSortParam("-createdAt", ["createdAt", "startsAt"]);
+// => { field: "createdAt", direction: "desc" }
 ```
 
-`validateSlotQueryParams` checks that `providerId` or `teamId` is present, validates UUID format, validates date strings, and enforces a 90-day maximum range.
+`validateSlotQueryParams` checks that `providerId` or `teamId` is present, validates UUID format, date strings, and the timezone, and enforces a 90-day maximum range.
 
-`parseSortParam` parses sort strings like `"-createdAt"` (descending) or `"startsAt"` (ascending). Returns `null` for unknown fields.
+`parseSortParam` parses sort strings like `"-createdAt"` (descending) or `"startsAt"` (ascending). The second argument lists the fields you allow. Returns `null` for any other field.
 
 ---
 
@@ -520,56 +608,100 @@ import {
 } from "@thebookingkit/server";
 ```
 
-These functions accept a `NotificationBookingData` payload and delegate to your configured `EmailAdapter` and `CalendarAdapter`.
+The `send*Email` functions take a `NotificationBookingData` payload and your `EmailAdapter`:
+
+```typescript
+import { sendConfirmationEmail, type NotificationBookingData } from "@thebookingkit/server";
+
+const data: NotificationBookingData = {
+  bookingId: booking.id,
+  eventTitle: eventType.title,
+  providerName: provider.displayName,
+  providerEmail: "smith@example.com",
+  customerName: booking.customerName,
+  customerEmail: booking.customerEmail,
+  startsAt: booking.startsAt.toISOString(),
+  endsAt: booking.endsAt.toISOString(),
+  timezone: "America/New_York", // times in the email are shown in this timezone
+};
+
+await sendConfirmationEmail(data, emailAdapter);
+```
+
+| Function | Payload adds | Sends to |
+|---|---|---|
+| `sendConfirmationEmail(payload, emailAdapter, options?)` | `notifyProvider?` | Customer and provider |
+| `sendReminderEmail(payload, emailAdapter)` | `reminderHours` | Customer. Does nothing if the booking has already started |
+| `sendCancellationEmail(payload, emailAdapter, options?)` | `cancelledBy`, `reason?` | Customer and provider |
+| `sendRescheduleEmail(payload, emailAdapter, options?)` | `oldStartsAt`, `oldEndsAt` | Customer and provider |
+
+They throw if the adapter returns `success: false`, so that a job runner retries. Pass `{ recipients: ["customer"] }` or `{ recipients: ["provider"] }` to send to one side only, for example to give each its own job step.
+
+The other functions:
+
+| Function | Returns | Description |
+|---|---|---|
+| `scheduleAutoReject(bookingId, deadline, jobs)` | `Promise<string>` | Schedules the `AUTO_REJECT_PENDING` job through your `JobAdapter`. Returns the job ID |
+| `syncBookingToCalendar(payload, calendarAdapter)` | `Promise<string \| undefined>` | Creates a calendar event, or updates it if `externalEventId` is set. Store the returned ID |
+| `deleteBookingFromCalendar(externalEventId, calendarAdapter)` | `Promise<void>` | Removes the event |
+| `formatDateTimeForEmail(isoString, timezone)` | `{ date, time }` | e.g. `"Tuesday, March 10, 2026"` and `"10:00 AM"` |
+| `formatDurationForEmail(startsAt, endsAt)` | `string` | e.g. `"30 minutes"` |
 
 ### Email templates
 
-Pre-built HTML and plain-text templates with `{{variable}}` interpolation.
+Pre-built HTML and plain-text templates with `{variable}` interpolation. The `send*Email` functions use them; use them yourself if you build your own emails.
 
 ```typescript
 import {
   interpolateTemplate,
+  formatDateTimeForEmail,
+  formatDurationForEmail,
   CONFIRMATION_EMAIL_HTML,
   CONFIRMATION_EMAIL_TEXT,
-  REMINDER_EMAIL_HTML,
-  CANCELLATION_EMAIL_HTML,
-  RESCHEDULE_EMAIL_HTML,
   type EmailTemplateVars,
 } from "@thebookingkit/server";
 
-const html = interpolateTemplate(CONFIRMATION_EMAIL_HTML, {
-  customerName: booking.customerName,
+const startsAt = booking.startsAt.toISOString();
+const timezone = "America/New_York";
+
+const vars: EmailTemplateVars = {
+  bookingId: booking.id,
   eventTitle: eventType.title,
-  startTime: formatDateTimeForEmail(booking.startsAt, booking.timezone),
-  // ...
-});
+  providerName: provider.displayName,
+  customerName: booking.customerName,
+  customerEmail: booking.customerEmail,
+  ...formatDateTimeForEmail(startsAt, timezone), // date and time
+  duration: formatDurationForEmail(startsAt, booking.endsAt.toISOString()),
+  timezone,
+};
+
+const html = interpolateTemplate(CONFIRMATION_EMAIL_HTML, vars);
+const text = interpolateTemplate(CONFIRMATION_EMAIL_TEXT, vars, { format: "text" });
 ```
+
+Values are HTML-escaped unless you pass `{ format: "text" }`. Wrap an optional part of your own template in `{#location}...{/location}` to drop it when that variable is empty.
+
+Templates: `CONFIRMATION_EMAIL_HTML`, `REMINDER_EMAIL_HTML`, `CANCELLATION_EMAIL_HTML`, `RESCHEDULE_EMAIL_HTML`, and `PROVIDER_EMAIL_HTML`, each with a `_TEXT` counterpart.
 
 ### Email Adapter interface
 
-```typescript
-import type { EmailAdapter, SendEmailOptions, EmailResult } from "@thebookingkit/server";
-
-class ResendEmailAdapter implements EmailAdapter {
-  async sendEmail(options: SendEmailOptions): Promise<EmailResult> {
-    // delegate to Resend, SendGrid, AWS SES, or Postmark
-  }
-}
-```
+`EmailAdapter` has `send` and `sendBatch`, and an optional `getDeliveryStatus`. No implementation is included. See [Adapters](/database/adapters/#emailadapter) for the interface and a SendGrid example.
 
 ---
 
 ## Workflows
 
+These functions decide which workflows apply and fill in their messages. Running the actions is up to your code.
+
 ### `evaluateConditions()`
 
-Evaluates a set of workflow conditions against a context object. Returns `true` only if all conditions pass.
+Evaluates a set of workflow conditions against a context object. Returns `true` only if all conditions pass. An empty list always passes.
 
 ```typescript
 import { evaluateConditions } from "@thebookingkit/server";
 
 const matches = evaluateConditions(workflow.conditions, {
-  bookingStatus: "confirmed",
+  status: "confirmed",
   eventTypeId: booking.eventTypeId,
 });
 ```
@@ -590,16 +722,34 @@ Validates a workflow definition. Throws `WorkflowValidationError` if the structu
 
 ### `resolveTemplateVariables()`
 
-Replaces `{{variable}}` placeholders in workflow action templates with values from the booking context.
+Replaces `{variable}` placeholders in workflow action templates with values from the booking context. Missing values become empty strings.
+
+```typescript
+import { resolveTemplateVariables } from "@thebookingkit/server";
+
+const subject = resolveTemplateVariables("Confirmed: {booking.title}", context, {
+  singleLine: true, // for email subjects
+});
+const html = resolveTemplateVariables("<p>Hi {attendee.name}</p>", context, {
+  escapeForHtml: true, // for HTML email bodies
+});
+const json = resolveTemplateVariables('{"name":"{attendee.name}"}', context, {
+  escapeForJson: true, // for webhook payloads
+});
+```
+
+Nothing is escaped by default. Set the option that fits where the text goes: customers choose their own names.
+
+Placeholders (`TEMPLATE_VARIABLES`): `{booking.title}`, `{booking.startTime}`, `{booking.endTime}`, `{booking.date}`, `{booking.managementUrl}`, `{attendee.name}`, `{attendee.email}`, `{host.name}`, `{event.location}`, `{event.duration}`. Set `timezone` in the context, or times are shown in the server's timezone.
 
 ### Workflow types
 
 | Type | Description |
 |---|---|
-| `WorkflowTrigger` | `"booking_created"` \| `"booking_confirmed"` \| `"booking_cancelled"` \| `"booking_rescheduled"` \| `"before_event"` \| `"after_event"` |
-| `WorkflowActionType` | `"send_email"` \| `"send_sms"` \| `"webhook"` \| `"update_status"` \| `"add_to_calendar"` |
+| `WorkflowTrigger` | `"booking_created"` \| `"booking_confirmed"` \| `"booking_cancelled"` \| `"booking_rescheduled"` \| `"before_event"` \| `"after_event"` \| `"payment_received"` \| `"payment_failed"` \| `"deposit_collected"` \| `"deposit_refunded"` \| `"no_show_confirmed"` \| `"form_submitted"` |
+| `WorkflowActionType` | `"send_email"` \| `"send_sms"` \| `"fire_webhook"` \| `"update_status"` \| `"create_calendar_event"` |
 | `WorkflowCondition` | `{ field, operator, value }` |
-| `ConditionOperator` | `"eq"` \| `"neq"` \| `"contains"` \| `"gt"` \| `"lt"` |
+| `ConditionOperator` | `"equals"` \| `"not_equals"` \| `"contains"` \| `"in"` |
 | `WorkflowDefinition` | Full workflow with trigger, conditions, and actions |
 | `WorkflowContext` | Booking data passed to condition evaluation |
 
@@ -609,19 +759,28 @@ Replaces `{{variable}}` placeholders in workflow action templates with values fr
 
 ### `resolveEffectiveSettings()`
 
-Resolves the effective configuration for a booking request by cascading settings from global defaults through organization, provider, and event type levels. More specific settings override less specific ones.
+Resolves the effective configuration for a booking request by cascading settings from global defaults through organization, provider, and event type levels. More specific settings override less specific ones; `undefined` and `null` fall through to the next level.
 
 ```typescript
-import { resolveEffectiveSettings, GLOBAL_DEFAULTS } from "@thebookingkit/server";
+import { resolveEffectiveSettings } from "@thebookingkit/server";
 
 const settings = resolveEffectiveSettings(
-  GLOBAL_DEFAULTS,
-  orgSettings,
-  providerSettings,
-  eventTypeSettings,
+  { defaultTimezone: "America/New_York", defaultBufferMinutes: 10 }, // organization
+  { timezone: "Europe/London" }, // provider
+  { bufferAfter: 5 }, // event type
 );
-// => ResolvedSettings with timezone, currency, bufferMinutes, branding, bookingLimits
+// => {
+//   timezone: "Europe/London",
+//   currency: "USD",
+//   bufferMinutes: 10,
+//   bufferBefore: 10,
+//   bufferAfter: 5,
+//   branding: {},
+//   bookingLimits: {},
+// }
 ```
+
+`GLOBAL_DEFAULTS` is applied for you: `{ timezone: "UTC", currency: "USD", bufferMinutes: 0 }`.
 
 ### `assertOrgPermission()`
 
@@ -631,6 +790,18 @@ Throws `TenantAuthorizationError` if the member does not hold the required permi
 import { assertOrgPermission } from "@thebookingkit/server";
 
 assertOrgPermission(member, "manage:members");
+```
+
+This checks the role only, and the role applies to the member's own organization. Also call `assertTenantScope()` before you touch a resource.
+
+### `assertTenantScope()`
+
+Throws `TenantAuthorizationError` if a resource belongs to another organization, or to none.
+
+```typescript
+import { assertTenantScope } from "@thebookingkit/server";
+
+assertTenantScope(eventType.organizationId, member.organizationId);
 ```
 
 ### `getRolePermissions()` and `roleHasPermission()`
@@ -649,12 +820,14 @@ Utilities for generating and parsing organization-scoped booking URLs.
 ```typescript
 import { buildOrgBookingUrl, parseOrgBookingPath } from "@thebookingkit/server";
 
-const url = buildOrgBookingUrl("acme-corp", "consultation");
-// => "/org/acme-corp/consultation"
+const url = buildOrgBookingUrl("acme-corp", "jane", "consultation", "https://book.example.com");
+// => "https://book.example.com/acme-corp/jane/consultation"
 
-const parsed = parseOrgBookingPath("/org/acme-corp/consultation");
-// => { orgSlug: "acme-corp", eventSlug: "consultation" }
+const parsed = parseOrgBookingPath("/acme-corp/jane/consultation");
+// => { orgSlug: "acme-corp", providerSlug: "jane", eventTypeSlug: "consultation" }
 ```
+
+`buildOrgBookingUrl` throws if a segment is not a valid slug. `parseOrgBookingPath` returns `null` for a path in another format.
 
 ### Multi-tenancy types
 
@@ -665,15 +838,8 @@ const parsed = parseOrgBookingPath("/org/acme-corp/consultation");
 | `OrgSettings` | `defaultTimezone`, `defaultCurrency`, `branding`, `defaultBufferMinutes`, `defaultBookingLimits` |
 | `ProviderSettings` | `timezone`, `currency`, `branding`, `bufferMinutes`, `bookingLimits` |
 | `EventTypeSettings` | `timezone`, `currency`, `bufferBefore`, `bufferAfter`, `bookingLimits` |
-| `ResolvedSettings` | Fully merged `timezone`, `currency`, `bufferMinutes`, `branding`, `bookingLimits` |
-| `OrgPermission` | `"manage:members"` \| `"manage:teams"` \| `"manage:event-types"` \| `"view:all-bookings"` \| `"view:own-bookings"` \| `"manage:own-availability"` |
-
-**Constants**
-
-```typescript
-import { GLOBAL_DEFAULTS } from "@thebookingkit/server";
-// => { timezone: "UTC", currency: "usd", bufferMinutes: 0 }
-```
+| `ResolvedSettings` | Fully merged `timezone`, `currency`, `bufferMinutes` (same as `bufferBefore`), `bufferBefore`, `bufferAfter`, `branding`, `bookingLimits` |
+| `OrgPermission` | `"manage:members"` \| `"manage:teams"` \| `"manage:event-types"` \| `"view:all-bookings"` \| `"view:own-bookings"` \| `"manage:own-availability"` \| `"view:analytics"` \| `"manage:organization"` |
 
 ---
 
@@ -681,51 +847,54 @@ import { GLOBAL_DEFAULTS } from "@thebookingkit/server";
 
 All external dependencies are abstracted behind these interfaces. Pass implementations to the functions that accept adapters.
 
+Only `PaymentAdapter` has an implementation in the package. The rest are interfaces you implement; [Adapters](/database/adapters/) has the definitions and an example of each.
+
+| Interface | Included implementation | Implement it with, for example |
+|---|---|---|
+| `AuthAdapter` | None | Auth.js, Supabase Auth, Clerk, Better Auth |
+| `EmailAdapter` | None | Resend, SendGrid, AWS SES, Postmark |
+| `CalendarAdapter` | None | Google Calendar, Outlook |
+| `JobAdapter` | None | Inngest, Trigger.dev, BullMQ |
+| `StorageAdapter` | None | AES-256-GCM with a key from the environment, KMS, Vault |
+| `SmsAdapter` | None | Twilio, Vonage, AWS SNS |
+| `PaymentAdapter` | `StripePaymentAdapter` | Square, Adyen |
+
+### Payments
+
 ```typescript
-import type {
-  CalendarAdapter,
-  CalendarEventOptions,
-  CalendarEventResult,
-  JobAdapter,
-  StorageAdapter,
-  SmsAdapter,
-  SendSmsOptions,
-  SmsResult,
-  PaymentAdapter,
-  CreatePaymentIntentOptions,
-  CreatePaymentIntentResult,
-  CaptureResult,
-  RefundResult,
-} from "@thebookingkit/server";
+import Stripe from "stripe";
+import { StripePaymentAdapter } from "@thebookingkit/server";
+
+const paymentAdapter = new StripePaymentAdapter({
+  stripe: new Stripe(process.env.STRIPE_SECRET_KEY!),
+});
 ```
 
-| Interface | Default implementation | Alternatives |
-|---|---|---|
-| `AuthAdapter` | NextAuth.js | Supabase Auth, Clerk, Lucia |
-| `EmailAdapter` | Resend | SendGrid, AWS SES, Postmark |
-| `CalendarAdapter` | Google Calendar (OAuth) | Outlook, Apple Calendar |
-| `JobAdapter` | Inngest | Trigger.dev, BullMQ, Vercel Cron |
-| `StorageAdapter` | Env var encryption key | KMS, Vault |
-| `SmsAdapter` | Twilio | Vonage, AWS SNS |
-| `PaymentAdapter` | Stripe | Square, Adyen |
+| Function | Description |
+|---|---|
+| `initiateDeposit(adapter, input)` | Creates a payment intent if the event type requires a deposit. Returns `{ required, amountCents, intent? }` |
+| `refundDeposit(adapter, input)` | Refunds a deposit according to the cancellation policy. Returns `{ refundAmountCents, feeCents, refund? }`. Pass `bookingId` when one payment covers several bookings, so that each refund is separate |
+| `handleStripeWebhook({ rawBody, signature }, { stripe, webhookSecret, store })` | Verifies a Stripe webhook and passes the event to your `PaymentEventStore`. Returns `{ status, reason? }` |
+
+See [Payments](/features/payments/) and [Deposits](/features/deposits/) for full examples.
 
 ### ICS calendar attachment
 
 ```typescript
-import { generateICSAttachment, JOB_NAMES } from "@thebookingkit/server";
+import { generateICSAttachment } from "@thebookingkit/server";
 
-const icsContent = generateICSAttachment({
-  bookingId: booking.id,
+// An EmailAttachment named booking.ics. Pass it in `attachments` when you send
+const attachment = generateICSAttachment({
+  id: booking.id,
   title: eventType.title,
   startsAt: booking.startsAt,
   endsAt: booking.endsAt,
-  timezone: booking.timezone,
-  organizerName: provider.name,
-  organizerEmail: provider.email,
+  organizerEmail: "smith@example.com",
+  attendeeEmail: booking.customerEmail,
 });
 ```
 
-`JOB_NAMES` is a constant object with all background job name strings used by the `JobAdapter` integration.
+`JOB_NAMES` is a constant object with all background job name strings. See [Background Jobs](/deployment/background-jobs/#job-names).
 
 ---
 
@@ -743,10 +912,10 @@ import {
 
 These are re-exported from `@thebookingkit/core` for convenience so server code does not need to depend on both packages to throw and catch the same error types.
 
-| Error class | HTTP status | When thrown |
+| Error class | HTTP status from `withAuth` | When thrown |
 |---|---|---|
 | `BookingConflictError` | 409 | Slot already booked (exclusion constraint or optimistic check) |
-| `SerializationRetryExhaustedError` | 500 | SQLSTATE 40001 exhausted all retry attempts |
+| `SerializationRetryExhaustedError` | 409 | Serialization failures or deadlocks exhausted all retry attempts |
 | `UnauthorizedError` | 401 | No valid session or token |
 | `ForbiddenError` | 403 | Authenticated but insufficient permissions |
 | `ResourceUnavailableError` | 409 | Requested resource (room, equipment) is unavailable |

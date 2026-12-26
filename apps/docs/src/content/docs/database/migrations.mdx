@@ -3,21 +3,44 @@ title: Migrations
 description: Database migration strategy with Drizzle and custom SQL.
 ---
 
-The Booking Kit uses two types of migrations: Drizzle-managed schema migrations and custom SQL migrations for advanced Postgres features.
+The Booking Kit uses two types of migrations: Drizzle-managed schema migrations and custom SQL migrations for advanced Postgres features. Run both, in this order, on first setup and after every upgrade:
+
+```bash
+# 1. Tables, enums, indexes, CHECK constraints
+npx drizzle-kit push
+
+# 2. Double-booking constraints, audit trigger, create_booking(), GDPR erasure
+npx -p @thebookingkit/db thebookingkit-db-migrate
+```
+
+:::danger[Do not skip step 2]
+Drizzle cannot express `EXCLUDE` constraints. A database set up with step 1 alone accepts overlapping bookings.
+:::
 
 ## Drizzle migrations
 
-Drizzle ORM handles table creation, column changes, and index management:
+Drizzle ORM handles table creation, column changes, and index management. Point your `drizzle.config.ts` at the schema shipped in `@thebookingkit/db`:
+
+```typescript
+import { defineConfig } from "drizzle-kit";
+
+export default defineConfig({
+  schema: "./node_modules/@thebookingkit/db/dist/schema/index.js",
+  out: "./drizzle",
+  dialect: "postgresql",
+  dbCredentials: {
+    url: process.env.DATABASE_URL!,
+  },
+});
+```
 
 ```bash
-# Generate a migration from schema changes
-npx drizzle-kit generate
-
-# Apply migrations to the database
-npx drizzle-kit migrate
-
 # Push schema directly (development)
 npx drizzle-kit push
+
+# Or: generate migration files from schema changes, then apply them
+npx drizzle-kit generate
+npx drizzle-kit migrate
 
 # Open Drizzle Studio (visual DB browser)
 npx drizzle-kit studio
@@ -25,77 +48,116 @@ npx drizzle-kit studio
 
 ## Custom SQL migrations
 
-Custom migrations handle Postgres features that Drizzle doesn't manage natively:
+Custom migrations handle Postgres features that Drizzle doesn't manage natively. They ship inside `@thebookingkit/db`:
 
-```text
-packages/db/src/migrations/
-├── 0001_setup_extensions.sql     # btree_gist extension + EXCLUDE constraint
-├── 0002_booking_audit_trigger.sql # Auto audit trail on booking changes
-└── 0003_gdpr_anonymize.sql       # PII anonymization function
-```
+| File | Purpose |
+|---|---|
+| `0001_setup_extensions.sql` | `btree_gist` and `pgcrypto` extensions, provider `EXCLUDE` constraint |
+| `0002_booking_audit_trigger.sql` | Audit trail on every booking insert and update; makes `booking_events` append-only |
+| `0003_gdpr_anonymize.sql` | First version of `anonymize_customer()` (replaced by 0009) |
+| `0004_create_booking_function.sql` | Placeholder; `create_booking()` moved to 0005 |
+| `0005_resources.sql` | Resource tables, resource `EXCLUDE` constraint, `create_booking()` |
+| `0006_deposits.sql` | Deposit columns and payment types |
+| `0007_reconcile_inactive_statuses.sql` | Rebuilds both `EXCLUDE` constraints so `cancelled`, `rejected`, `no_show`, and `rescheduled` all free the slot |
+| `0008_integrity_constraints.sql` | `CHECK` constraints, missing indexes, removal of old `create_booking()` overloads |
+| `0009_complete_gdpr_erasure.sql` | `anonymize_customer()` that covers every table |
 
-Apply custom migrations with:
+Apply them with the command that comes with the package. It reads `DATABASE_URL`:
 
 ```bash
-npx tsx packages/db/src/migrate.ts
+DATABASE_URL="postgresql://..." npx -p @thebookingkit/db thebookingkit-db-migrate
 ```
 
-### 0001: btree_gist + double-booking constraint
+`@thebookingkit/db` must be installed in the project you run this from. From anywhere else, name the package: `npx -p @thebookingkit/db thebookingkit-db-migrate`.
+
+Or from code, for example in a deploy script:
+
+```typescript
+import { runCustomMigrations } from "@thebookingkit/db/migrate";
+
+await runCustomMigrations(process.env.DATABASE_URL!);
+```
+
+All files run in one transaction, so a failure leaves the database as it was. Running them again is safe. The connecting role must own the tables and be allowed to create the two extensions.
+
+The connection follows `sslmode` in the connection string, then the `PGSSL` environment variable. Without either, a remote server that does not support SSL is still used, with a warning. Over an untrusted network, set `sslmode=require` or `sslmode=verify-full`.
+
+To apply the SQL with your own migration tool, the files are at `@thebookingkit/db/migrations/*.sql`. `getCustomMigrationsDir()` returns their directory and `CUSTOM_MIGRATION_FILES` their order.
+
+### Double-booking constraint
+
+The constraint after all migrations have run:
 
 ```sql
-CREATE EXTENSION IF NOT EXISTS btree_gist;
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
-
 ALTER TABLE bookings
 ADD CONSTRAINT bookings_no_overlap
 EXCLUDE USING gist (
   provider_id WITH =,
   tstzrange(starts_at, ends_at) WITH &&
-) WHERE (status NOT IN ('cancelled', 'rejected', 'rescheduled'));
+) WHERE (status NOT IN ('cancelled', 'rejected', 'no_show', 'rescheduled'));
 ```
 
-The constraint excludes `cancelled`, `rejected`, and `rescheduled` statuses, allowing old bookings that have been moved to be replaced by new ones without double-booking violations.
+`bookings_resource_no_overlap` is the same for `resource_id`, on bookings that have one. The excluded statuses free their slot, so a booking that was moved or cancelled does not block a new one.
 
-### 0002: Booking audit trigger
+### Booking audit trigger
 
-Automatically creates `booking_events` entries when a booking's status changes:
+`booking_audit_trigger` writes a row to `booking_events` on every insert and update of `bookings`:
+
+| Change | `event_type` | `metadata` |
+|---|---|---|
+| Insert | `created` | Status, times, customer email |
+| Status change | The new status | `old_status`, `new_status`, and the old and new times if they changed |
+| Other update | `updated` | The old and new times if they changed |
+
+`actor` is taken from the `app.current_user_id` setting, or `system` if it is not set. See [Booking Lifecycle](/core-concepts/booking-lifecycle/#audit-trail) for an example.
+
+### `create_booking()`
+
+Inserts a booking and picks `pending` or `confirmed` from the event type. It does not check availability rules, buffers, or limits:
 
 ```sql
-CREATE OR REPLACE FUNCTION audit_booking_change()
-RETURNS TRIGGER AS $$
-BEGIN
-  IF OLD.status IS DISTINCT FROM NEW.status THEN
-    INSERT INTO booking_events (booking_id, event_type, old_status, new_status)
-    VALUES (NEW.id, 'status_change', OLD.status, NEW.status);
-  END IF;
-  RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
+SELECT * FROM create_booking(
+  p_provider_id    => '550e8400-e29b-41d4-a716-446655440000',
+  p_event_type_id  => '6fa459ea-ee8a-4ca4-894e-db77e160355e',
+  p_starts_at      => '2026-03-10T14:00:00Z',
+  p_ends_at        => '2026-03-10T14:30:00Z',
+  p_customer_email => 'jane@example.com',
+  p_customer_name  => 'Jane Doe'
+);
 ```
 
-### 0003: GDPR anonymization
+An overlap raises SQLSTATE `23P01`. An unknown event type raises `P0002`.
 
-A SQL function to anonymize customer PII while preserving booking records for analytics:
+### GDPR erasure
+
+Removes a customer from every table that can hold their data, including JSON payloads and logs, while keeping booking times, statuses, and payment amounts:
 
 ```sql
-SELECT anonymize_customer_data('customer@email.com');
--- Replaces name, email, phone with anonymized values
--- Preserves booking dates, statuses, and financial records
+SELECT anonymize_customer('customer@example.com');
+-- {"rows_updated": 7, "tables_affected": 4, "anonymized_email": "..."}
 ```
 
-## Configuration
+The email is matched case-insensitively. A blank or `NULL` email raises an error. `bookings.metadata` is cleared entirely for that customer.
 
-Drizzle config is at `packages/db/drizzle.config.ts`:
+## Upgrading from 0.5.0 or earlier
 
-```typescript
-import { defineConfig } from "drizzle-kit";
+1. **Update the schema.** Run `npx drizzle-kit push` (or `generate` and `migrate`). This adds new indexes and `CHECK` constraints.
+2. **Run the custom migrations.** Run `npx -p @thebookingkit/db thebookingkit-db-migrate`. It replaces `npx tsx packages/db/src/migrate.ts`, which only worked inside this repository.
+3. **Repeat past GDPR erasures.** Earlier versions of `anonymize_customer()` missed the email log, webhook payloads, workflow logs, and some JSON columns, and did not match other spellings of the same email. Call it again for every customer you erased before.
 
-export default defineConfig({
-  schema: "./src/schema/index.ts",
-  out: "./src/migrations",
-  dialect: "postgresql",
-  dbCredentials: {
-    url: process.env.DATABASE_URL!,
-  },
-});
+If step 1 fails, or step 2 prints a warning, because existing rows violate a `*_chk` constraint, repair those rows and run both steps again. The usual cause is a booking whose `ends_at` is not after its `starts_at`:
+
+```sql
+SELECT id, starts_at, ends_at FROM bookings WHERE ends_at <= starts_at;
+```
+
+Bookings can be neither read nor written while step 2 runs. That is brief on a database that is up to date, but the first run after an upgrade scans tables and builds indexes, so choose a quiet time if you have many bookings. It waits up to a minute for running transactions to finish, then fails with SQLSTATE `55P03` and changes nothing.
+
+## Working in this repository
+
+```bash
+npm run build -w @thebookingkit/db          # drizzle-kit reads the built schema
+npm run db:push                             # Drizzle schema
+npm run db:migrate:custom -w @thebookingkit/db   # Custom SQL migrations
+npm run db:seed                             # Optional sample data
 ```

@@ -17,19 +17,26 @@ Link your GitHub repository to Vercel. If using the monorepo, set the root direc
 
 ### 2. Environment variables
 
-Set these in the Vercel dashboard:
+The packages themselves read only two variables:
 
 | Variable | Required | Description |
 |---|---|---|
-| `DATABASE_URL` | Yes | Postgres connection string |
-| `NEXTAUTH_SECRET` | Yes | NextAuth.js secret |
-| `NEXTAUTH_URL` | Yes | Your app URL |
-| `RESEND_API_KEY` | If using email | Resend API key |
+| `DATABASE_URL` | For migrations | Postgres connection string, read by `thebookingkit-db-migrate`. Your app passes it to `createDb()` itself. |
+| `THEBOOKINGKIT_API_KEY_SECRET` | If using API keys | Secret for hashing keys in `generateApiKey()`, `hashApiKey()`, and `verifyApiKey()`, unless you pass one as an argument |
+
+Everything else is read by your own code and passed in, so the names are up to you. Common ones:
+
+| Variable | When | Description |
+|---|---|---|
+| `BOOKING_TOKEN_SECRET` | If using booking links in emails | Secret you pass to `generateBookingToken()` and `verifyBookingToken()` |
 | `STRIPE_SECRET_KEY` | If using payments | Stripe secret key |
 | `STRIPE_WEBHOOK_SECRET` | If using payments | Stripe webhook signing secret |
-| `INNGEST_EVENT_KEY` | If using Inngest | Inngest event key |
-| `GOOGLE_CLIENT_ID` | If using calendar sync | Google OAuth client ID |
-| `GOOGLE_CLIENT_SECRET` | If using calendar sync | Google OAuth client secret |
+| `AUTH_SECRET` | If your `AuthAdapter` uses Auth.js | Read by Auth.js 5 |
+| `RESEND_API_KEY` | If your `EmailAdapter` uses Resend | Resend API key |
+| `INNGEST_EVENT_KEY`, `INNGEST_SIGNING_KEY` | If your `JobAdapter` uses Inngest | Read by the Inngest SDK |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | If your `CalendarAdapter` uses Google Calendar | Google OAuth client |
+
+Generate secrets with at least 32 random characters, for example `openssl rand -hex 32`. Only the Stripe adapter ships with The Booking Kit; the others are [interfaces you implement](/database/adapters/).
 
 ### 3. Build settings
 
@@ -43,13 +50,14 @@ Install Command: npm install
 
 ### 4. Run migrations
 
-Migrations need to run against your production database. Add a build step or run manually:
+Migrations need to run against your production database. Run them in CI or by hand before you deploy the new version:
 
 ```bash
-# In CI or as a post-deploy script
-npx drizzle-kit migrate --config=packages/db/drizzle.config.ts
-npx tsx packages/db/src/migrate.ts
+npx drizzle-kit migrate
+npx -p @thebookingkit/db thebookingkit-db-migrate
 ```
+
+Both are needed, in this order. See [Migrations](/database/migrations/).
 
 ### 5. Deploy
 
@@ -58,5 +66,6 @@ Push to your main branch or trigger a deployment from the Vercel dashboard.
 ## Serverless considerations
 
 - Use a **pooled connection string** for the `DATABASE_URL` to handle serverless connection limits
-- Set a **direct connection URL** (`DIRECT_URL`) for migrations
-- The Booking Kit's `SERIALIZABLE` transactions work correctly with connection pooling
+- Use a **direct connection string** when you run migrations: `DATABASE_URL="$DIRECT_URL" npx -p @thebookingkit/db thebookingkit-db-migrate`
+- Each function instance opens its own pool of up to 10 connections. Lower that with `createDb(url, { max: 1 })`
+- `SERIALIZABLE` transactions work with transaction-mode pooling, because the pooler keeps one connection for the whole transaction

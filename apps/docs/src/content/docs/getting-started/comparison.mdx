@@ -18,7 +18,7 @@ import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
 | **You get** | Packages you compose | An entire app you deploy | A hosted service you rent |
 | **Modify privately** | Yes | No (AGPL copyleft) | No (closed source) |
 | **Runtime** | Browser, Edge, Node | Node + Postgres only | N/A |
-| **Bundle** | ~50KB core (tree-shakeable) | 4,500+ TS files, 80+ DB models | N/A |
+| **Bundle** | Core is ~32KB gzipped with its dependencies (tree-shakeable) | 4,500+ TS files, 80+ DB models | N/A |
 
 ---
 
@@ -32,26 +32,26 @@ import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
 | **Buffer time** | Yes | Yes | Yes |
 | **Availability overrides** | Yes | Yes | Yes |
 | **Double-booking prevention** | **Database-level** (EXCLUDE USING gist + SERIALIZABLE) | Application-level conflict checks | Managed internally |
-| **Team scheduling** | Yes (round-robin, collective, fixed) | Yes | Basic |
+| **Team scheduling** | Yes (round-robin, collective, managed, fixed) | Yes | Basic |
 | **Seat-based / group bookings** | Yes | Yes | No |
 | **Recurring bookings** | Yes | Yes | No |
 | **Walk-in queue management** | **Yes** | No | No |
 | **Kiosk mode** | **Yes** | No | No |
 | **Routing forms** | Yes | Yes | No |
-| **Payment integration** | Yes (Stripe + adapter pattern) | Yes | Yes (Stripe) |
+| **Payment integration** | Yes (Stripe adapter included) | Yes | Yes (Stripe) |
 | **Confirmation modes** | Yes | Yes | Yes |
 | **Booking audit trail** | Yes (append-only event log) | Partial | No |
-| **Multi-tenancy + RBAC** | Yes | Yes | Limited |
-| **Webhooks** | Yes (HMAC-SHA256, replay-protected) | Yes | Yes |
-| **Workflow automation** | Yes | Yes | Limited |
-| **Email + ICS** | Yes | Yes | Yes |
-| **Calendar sync** | Yes | Yes | Yes |
-| **Embed widgets** | Yes | Yes | Yes |
-| **REST API** | Yes | Yes | Yes |
-| **Copy-paste UI (shadcn convention)** | **31 components** | No — tied to their app | No |
+| **Multi-tenancy + RBAC** | Schema, roles and scope checks; you filter the queries | Yes | Limited |
+| **Webhooks** | Signing, verification and retry schedule (HMAC-SHA256, replay-protected); you send them | Yes | Yes |
+| **Workflow automation** | Rules engine and builder UI; you run the actions | Yes | Limited |
+| **Email + ICS** | Templates and ICS files; you connect the email service | Yes | Yes |
+| **Calendar sync** | Interface only; you write the calendar adapter | Yes | Yes |
+| **Embed widgets** | iframe or link; no widget script yet | Yes | Yes |
+| **REST API** | Helpers for your own routes (keys, rate limits, pagination) | Yes | Yes |
+| **Copy-paste UI (shadcn convention)** | **32 components** | No — tied to their app | No |
 | **Pluggable adapters** | **Yes** (auth, email, jobs, calendar, SMS, payment) | Hardcoded integrations | No |
 | **Edge / Cloudflare D1** | **Yes** | No | No |
-| **CLI scaffolding** | **Yes** (`npx thebookingkit init`) | No | No |
+| **CLI scaffolding** | **Yes** (`npx @thebookingkit/cli init`) | No | No |
 | **Hosted platform** | No | Yes | Yes |
 | **Built-in video** | No | Yes | Yes |
 | **App marketplace** | No (adapter pattern instead) | Yes (111 integrations) | Yes |
@@ -75,11 +75,11 @@ Cal.com gives you a 4,500-file Next.js application with 80+ Prisma models and 72
 The Booking Kit gives you independent packages:
 
 ```
-@slotkit/core    → Pure scheduling math. No framework, no ORM, no runtime assumptions.
-@slotkit/db      → Drizzle schema. Any Postgres 15+.
-@slotkit/server  → Auth, webhooks, API. Swap any adapter.
-@slotkit/d1      → Cloudflare D1 edge adapter.
-registry/ui/     → 31 copy-paste React components you own.
+@thebookingkit/core    → Scheduling math. No framework, no ORM, no runtime assumptions.
+@thebookingkit/db      → Drizzle schema. Any Postgres 15+.
+@thebookingkit/server  → Auth, webhooks, API. Swap any adapter.
+@thebookingkit/d1      → Cloudflare D1 edge adapter.
+registry/ui/           → 32 copy-paste React components you own.
 ```
 
 Use one package or all of them. They compose — they don't couple.
@@ -88,19 +88,19 @@ Use one package or all of them. They compose — they don't couple.
 
 Cal.com requires a Node.js server with a warm PostgreSQL connection. No edge deployment.
 
-`@slotkit/core` runs in **browsers**, **Cloudflare Workers**, **Deno**, **Vercel Edge Functions**, and **Node.js**. With `@slotkit/d1`, you can deploy a complete scheduling backend to Cloudflare's global edge network.
+`@thebookingkit/core` runs in **browsers**, **Cloudflare Workers**, **Deno**, **Vercel Edge Functions**, and **Node.js**. With `@thebookingkit/d1`, you can deploy a complete scheduling backend to Cloudflare's global edge network.
 
 ### 4. Database-Level Safety
 
 Cal.com prevents double-bookings with application-level conflict checks (`checkForConflicts.ts`). If the application code has a bug or a race condition slips through, a double booking can occur.
 
-The Booking Kit enforces double-booking prevention at the **database level** with PostgreSQL `EXCLUDE USING gist` constraints and `SERIALIZABLE` transactions with automatic retry (jittered exponential backoff). Even buggy application code cannot create a double booking.
+The Booking Kit enforces double-booking prevention at the **database level** with PostgreSQL `EXCLUDE USING gist` constraints and `SERIALIZABLE` transactions with automatic retry (jittered exponential backoff). Once the [custom migrations](/getting-started/installation#2-create-the-tables) are applied, even buggy application code cannot insert two overlapping active bookings for one provider or resource. (Cloudflare D1 has no such constraint; there, `insertBookingIfFree` checks and inserts in one atomic statement.)
 
 ### 5. Own Your UI
 
 Cal.com's booking UI is wired to their tRPC API and Zustand store. You can theme it, but you cannot restructure the booking flow or extract individual components.
 
-The Booking Kit provides **31 React components** following the shadcn/ui convention — copy-paste source code, `className`/`style` props, `tbk-` CSS prefix, zero runtime dependency on any backend.
+The Booking Kit provides **32 React components** following the shadcn/ui convention — copy-paste source code, `className`/`style` props, `tbk-` CSS prefix, zero runtime dependency on any backend.
 
 ### 6. Walk-In & Kiosk — For Physical Businesses
 
@@ -109,7 +109,7 @@ Cal.com was built for online meetings. It has no walk-in queue, no kiosk mode, n
 The Booking Kit includes:
 - Walk-in queue with position tracking, wait time estimation, and analytics
 - Kiosk mode with multi-provider resource views and check-in management
-- 8 dedicated components: `QueueDisplay`, `QueueManager`, `QueueTicket`, `WalkInEntryForm`, `WalkInToggle`, `WalkInAnalytics`, `KioskCalendar`, `KioskShell`
+- 10 dedicated components: `QueueDisplay`, `QueueManager`, `QueueTicket`, `WalkInEntryForm`, `WalkInToggle`, `WalkInAnalytics`, `KioskCalendar`, `KioskShell`, `KioskSettingsPanel`, `BreakBlockForm`
 
 ### 7. Swap Anything With Adapters
 
@@ -118,13 +118,28 @@ Cal.com has 111 integrations as hardcoded "app store" packages. Adding a new one
 The Booking Kit uses **typed adapter interfaces**:
 
 ```typescript
-const auth: AuthAdapter = new ClerkAdapter();
-const email: EmailAdapter = new SESAdapter();
-const jobs: JobAdapter = new BullMQAdapter();
-const calendar: CalendarAdapter = new OutlookAdapter();
+import type { EmailAdapter, SendEmailOptions } from "@thebookingkit/server";
+
+// Your code: any service with an API works
+class MyEmailAdapter implements EmailAdapter {
+  async send(options: SendEmailOptions) {
+    const res = await fetch("https://api.example.com/emails", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(options),
+    });
+    return { success: res.ok };
+  }
+
+  async sendBatch(emails: SendEmailOptions[]) {
+    return Promise.all(emails.map((email) => this.send(email)));
+  }
+}
+
+const email: EmailAdapter = new MyEmailAdapter();
 ```
 
-Implement a TypeScript interface. No marketplace, no vendor approval.
+Auth, jobs, calendar, SMS and payments work the same way. A Stripe `PaymentAdapter` ships with the kit; the others are yours to write, with examples in [Adapters](/database/adapters). No marketplace, no vendor approval.
 
 ### 8. No Feature Rug-Pulls
 
@@ -165,12 +180,12 @@ We're honest about this. Cal.com is better when:
 
 | Dimension | The Booking Kit | Cal.com |
 |---|---|---|
-| **Core engine** | `@slotkit/core` — framework-agnostic, 0 runtime deps | Embedded in feature packages, requires Prisma + tRPC |
-| **Database** | Drizzle ORM, normalized schema, ~15 tables | Prisma, 80+ models, JSON blob configuration fields |
+| **Core engine** | `@thebookingkit/core` — framework-agnostic; depends only on date-fns, date-fns-tz and rrule | Embedded in feature packages, requires Prisma + tRPC |
+| **Database** | Drizzle ORM, normalized schema, 26 tables | Prisma, 80+ models, JSON blob configuration fields |
 | **Schema safety** | DB constraints (gist exclusion, serializable txns) | Application-level conflict checks |
-| **Date handling** | date-fns 3.x (single library) | dayjs + date-fns (dual, mid-migration) |
+| **Date handling** | date-fns 3 or 4 (single library) | dayjs + date-fns (dual, mid-migration) |
 | **Auth** | Pluggable `AuthAdapter` interface | NextAuth.js 4.x hardcoded |
-| **API** | REST + adapter pattern | tRPC (coupled to React) |
+| **API** | Helpers for your own REST routes | tRPC (coupled to React) |
 | **UI delivery** | Copy-paste source (shadcn convention) | npm package (`@calcom/ui`) |
 | **Testing** | Property-based (fast-check) + Playwright E2E (Docker Postgres) | Example-based unit + Playwright E2E |
 | **Edge support** | Yes (D1 adapter, universal core) | No (Node.js + Postgres only) |

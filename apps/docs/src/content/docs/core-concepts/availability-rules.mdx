@@ -9,26 +9,34 @@ Availability rules define when a provider is available for bookings. They use th
 
 ```typescript
 interface AvailabilityRuleInput {
-  rrule: string;            // iCalendar RRULE string
+  rrule: string;            // iCalendar RRULE string, with or without the "RRULE:" prefix
   startTime: string;        // "HH:mm" format (e.g., "09:00")
   endTime: string;          // "HH:mm" format (e.g., "17:00")
   timezone: string;         // IANA timezone (e.g., "America/New_York")
-  validFrom?: Date | null;  // Rule starts applying from this date
-  validUntil?: Date | null; // Rule stops applying after this date
+  validFrom?: Date | null;  // First local date the rule applies to
+  validUntil?: Date | null; // Last local date the rule applies to
 }
 ```
 
+An `endTime` at or before `startTime` means the next day: `"22:00"` to `"02:00"` is an overnight shift that belongs to the day it starts on. Both `validFrom` and `validUntil` are inclusive. Write them as UTC midnight of the date, for example `new Date("2026-06-01")`.
+
 ## Common patterns
+
+The examples below use this import:
+
+```typescript
+import type { AvailabilityOverrideInput, AvailabilityRuleInput } from "@thebookingkit/core";
+```
 
 ### Standard business hours (Mon-Fri 9-5)
 
 ```typescript
-{
+const businessHours: AvailabilityRuleInput = {
   rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
   startTime: "09:00",
   endTime: "17:00",
   timezone: "America/New_York",
-}
+};
 ```
 
 ### Split schedule (morning + afternoon with lunch break)
@@ -36,59 +44,62 @@ interface AvailabilityRuleInput {
 Use two rules:
 
 ```typescript
-// Morning block
-{
-  rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
-  startTime: "09:00",
-  endTime: "12:00",
-  timezone: "America/New_York",
-}
-
-// Afternoon block
-{
-  rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
-  startTime: "13:00",
-  endTime: "17:00",
-  timezone: "America/New_York",
-}
+const splitSchedule: AvailabilityRuleInput[] = [
+  // Morning block
+  {
+    rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+    startTime: "09:00",
+    endTime: "12:00",
+    timezone: "America/New_York",
+  },
+  // Afternoon block
+  {
+    rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+    startTime: "13:00",
+    endTime: "17:00",
+    timezone: "America/New_York",
+  },
+];
 ```
 
 ### Weekend-only availability
 
 ```typescript
-{
+const weekends: AvailabilityRuleInput = {
   rrule: "RRULE:FREQ=WEEKLY;BYDAY=SA,SU",
   startTime: "10:00",
   endTime: "16:00",
   timezone: "Europe/London",
-}
+};
 ```
 
 ### Seasonal availability (summer only)
 
 ```typescript
-{
+const summer: AvailabilityRuleInput = {
   rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
   startTime: "09:00",
   endTime: "17:00",
   timezone: "America/New_York",
   validFrom: new Date("2026-06-01"),
   validUntil: new Date("2026-08-31"),
-}
+};
 ```
 
 ### Exclude specific dates
 
-Use EXDATE in the RRULE:
+Use EXDATE, on its own line after the RRULE. Write each date as UTC midnight; it excludes that local date:
 
 ```typescript
-{
+const withExclusions: AvailabilityRuleInput = {
   rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR\nEXDATE:20260325T000000Z,20260401T000000Z",
   startTime: "09:00",
   endTime: "17:00",
   timezone: "America/New_York",
-}
+};
 ```
+
+To exclude a date later on, add an [override](#overrides) rather than editing the rule.
 
 ## Overrides
 
@@ -97,39 +108,66 @@ Overrides modify availability for specific dates without changing the underlying
 ```typescript
 interface AvailabilityOverrideInput {
   date: Date;
-  startTime?: string | null;   // New start time, or null
-  endTime?: string | null;     // New end time, or null
-  isUnavailable: boolean;      // true = block the entire day
+  startTime?: string | null;   // "HH:mm", or null
+  endTime?: string | null;     // "HH:mm", or null
+  isUnavailable: boolean;      // true = block, false = replace the date's hours
+  timezone?: string;           // Only for a schedule with overrides but no rules
 }
 ```
+
+`date` is the provider's local calendar date, written as UTC midnight of that date. What an override does depends on `isUnavailable` and on whether it has times:
+
+| `isUnavailable` | Times | Effect |
+|---|---|---|
+| `true` | None | Blocks the whole date, including the part of an overnight shift that runs into it |
+| `true` | Set | Blocks only those hours |
+| `false` | Set | Replaces the date's regular hours. Several on one date add up |
+
+A block always wins over a replacement.
 
 ### Block a day
 
 ```typescript
-{ date: new Date("2026-03-11"), isUnavailable: true }
+const dayOff: AvailabilityOverrideInput = {
+  date: new Date("2026-03-11"),
+  isUnavailable: true,
+};
+```
+
+### Block a few hours
+
+```typescript
+const dentist: AvailabilityOverrideInput = {
+  date: new Date("2026-03-10"),
+  startTime: "12:00",
+  endTime: "13:30",
+  isUnavailable: true,
+};
 ```
 
 ### Shorten hours
 
 ```typescript
-{
+const shortDay: AvailabilityOverrideInput = {
   date: new Date("2026-03-12"),
   startTime: "09:00",
   endTime: "12:00",
   isUnavailable: false,
-}
+};
 ```
 
-### Add extra hours
+### Open on a day off
 
 ```typescript
-{
+const openSaturday: AvailabilityOverrideInput = {
   date: new Date("2026-03-14"),   // A Saturday
   startTime: "10:00",
   endTime: "14:00",
   isUnavailable: false,
-}
+};
 ```
+
+This replaces the date's hours, it does not add to them. To extend a normal working day, give the full new hours.
 
 ## RRULE parsing
 
@@ -153,6 +191,12 @@ const occurrences = parseRecurrence(
 //   ...
 // ]
 ```
+
+Things to know about patterns:
+
+- The hours come from `startTime` and `endTime`. `BYHOUR` and similar parts are ignored.
+- `FREQ` must be `DAILY`, `WEEKLY`, `MONTHLY`, or `YEARLY`. A shorter frequency, an empty string, or `INTERVAL=0` throws `InvalidRRuleError`.
+- With `INTERVAL=2` or more, the counting has to start somewhere. It starts at the rule's `DTSTART` if it has one, else at `validFrom`, else at a fixed Monday (January 1, 2024). Set `validFrom` on an every-other-week rule to choose which weeks it covers. `parseRecurrence()` takes that date as its fifth argument.
 
 ## Practical Examples
 
@@ -277,6 +321,7 @@ const occurrences = parseRecurrence(
 );
 
 console.log(`Rule covers ${occurrences.length} days in March`);
+// Output: Rule covers 22 days in March
 
 // Then compute available slots
 const slots = getAvailableSlots(
@@ -288,10 +333,11 @@ const slots = getAvailableSlots(
     end: new Date("2026-03-13T23:59:59.999Z"),
   },
   "America/New_York",
-  { duration: 30 }
+  { duration: 30, now: new Date("2026-03-01T00:00:00.000Z") } // `now` is fixed for this example
 );
 
 console.log(`${slots.length} slots available`);
+// Output: 80 slots available
 ```
 
 ## Database storage

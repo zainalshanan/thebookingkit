@@ -3,7 +3,7 @@ title: Routing Forms
 description: Pre-booking questionnaires that route customers to the right event type or provider.
 ---
 
-Routing forms are pre-booking questionnaires. Based on the customer's answers, they're automatically routed to the appropriate event type, provider, or external URL.
+Routing forms are pre-booking questionnaires. Based on the customer's answers, they're routed to the appropriate event type, provider, or team.
 
 ## How it works
 
@@ -15,65 +15,77 @@ Routing forms are pre-booking questionnaires. Based on the customer's answers, t
 ## Form structure
 
 ```typescript
-import type { RoutingFormDefinition, RoutingField, RoutingRule } from "@thebookingkit/core";
+import type { RoutingFormDefinition } from "@thebookingkit/core";
 
 const form: RoutingFormDefinition = {
-  name: "New Patient Intake",
+  id: "new-patient-intake",
+  title: "New Patient Intake",
   fields: [
     {
-      id: "visit_type",
+      key: "visit_type",
       label: "What type of visit do you need?",
-      type: "select",
+      type: "dropdown",
       required: true,
       options: ["New patient", "Follow-up", "Emergency"],
     },
     {
-      id: "insurance",
+      key: "insurance",
       label: "Do you have insurance?",
-      type: "select",
+      type: "radio",
       required: true,
       options: ["Yes", "No"],
     },
   ],
   rules: [
     {
+      id: "emergency",
+      priority: 1,
+      logic: "AND",
       conditions: [
-        { field: "visit_type", operator: "equals", value: "Emergency" },
+        { fieldKey: "visit_type", operator: "equals", value: "Emergency" },
       ],
-      action: { type: "redirect", url: "/emergency" },
+      teamId: "on-call-team",
     },
     {
+      id: "new-insured",
+      priority: 2,
+      logic: "AND",
       conditions: [
-        { field: "visit_type", operator: "equals", value: "New patient" },
-        { field: "insurance", operator: "equals", value: "Yes" },
+        { fieldKey: "visit_type", operator: "equals", value: "New patient" },
+        { fieldKey: "insurance", operator: "equals", value: "Yes" },
       ],
-      action: { type: "event_type", eventTypeId: "new-patient-insured" },
+      eventTypeId: "new-patient-insured",
     },
   ],
-  fallbackAction: { type: "event_type", eventTypeId: "general-consultation" },
+  fallback: { eventTypeId: "general-consultation" },
 };
 ```
+
+Field types are `dropdown`, `text`, `radio`, and `checkbox`. Condition operators are `equals`, `not_equals`, `contains`, and `in`. Rules are tried in order of `priority` (lowest first), and `logic` says whether all (`AND`) or any (`OR`) of a rule's conditions must match. A destination is an `eventTypeId`, a `providerId`, a `teamId`, or a combination of them.
 
 ## Evaluation
 
 ```typescript
 import { evaluateRoutingRules, validateRoutingResponses } from "@thebookingkit/core";
 
-// Validate responses match the form definition
+// Throws RoutingFormValidationError if a required field has no answer
 validateRoutingResponses(form, responses);
 
 // Find the matching rule
-const result = evaluateRoutingRules(form.rules, responses, form.fallbackAction);
-// Returns: RoutingResult { action, matchedRule? }
+const result = evaluateRoutingRules(form, responses);
+// Returns: RoutingResult { matched, matchedRule, eventTypeId?, providerId?, teamId? }
+// matched is false and matchedRule null when the fallback was used
 ```
 
 ## Validation
 
 ```typescript
-import { validateRoutingForm, RoutingFormValidationError } from "@thebookingkit/core";
+import { validateRoutingForm } from "@thebookingkit/core";
 
 validateRoutingForm(form);
-// Validates: field types, rule conditions reference valid fields, fallback exists
+// Throws RoutingFormValidationError if: a field key is missing or used twice, a
+// dropdown or radio has no options, a rule has no destination or refers to an
+// unknown field, or there is no fallback destination
 ```
 
 ## Analytics
@@ -81,21 +93,31 @@ validateRoutingForm(form);
 ```typescript
 import { computeRoutingAnalytics } from "@thebookingkit/core";
 
-const analytics = computeRoutingAnalytics(submissions);
+// The number of form views is needed for the completion rate (1 without it)
+const analytics = computeRoutingAnalytics(submissions, 480);
 // Returns: RoutingAnalytics
-// { totalSubmissions, ruleMatchCounts, fieldValueDistribution, completionRate }
+// { totalSubmissions, completionRate, routeDistribution: [{ eventTypeId, count, percentage }] }
 ```
 
 ## UI component
 
 ```tsx
-import { RoutingForm } from "./components/routing-form";
+import { evaluateRoutingRules, type RoutingFormDefinition } from "@thebookingkit/core";
+import { useRouter } from "next/navigation";
+import { RoutingForm } from "@/components/thebookingkit/routing-form";
 
-<RoutingForm
-  fields={form.fields}
-  onSubmit={(responses) => {
-    const result = evaluateRoutingRules(form.rules, responses, form.fallbackAction);
-    router.push(result.action.url || `/book/${result.action.eventTypeId}`);
-  }}
-/>
+export function IntakePage({ form }: { form: RoutingFormDefinition }) {
+  const router = useRouter();
+
+  return (
+    <RoutingForm
+      title={form.title}
+      fields={form.fields}
+      onSubmit={(responses) => {
+        const { eventTypeId, teamId } = evaluateRoutingRules(form, responses);
+        router.push(teamId ? `/team/${teamId}` : `/book/${eventTypeId}`);
+      }}
+    />
+  );
+}
 ```

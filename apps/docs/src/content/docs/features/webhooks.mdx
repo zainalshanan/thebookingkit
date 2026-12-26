@@ -3,155 +3,166 @@ title: Webhooks
 description: HMAC-signed webhook delivery with replay protection and retry logic.
 ---
 
-The Booking Kit's webhook system delivers signed HTTP payloads to subscriber endpoints when booking events occur.
+The Booking Kit has the building blocks for signed HTTP webhooks: payload types, HMAC signing and verification, subscription matching, and retry delays. Your application stores the subscriptions and makes the HTTP requests, usually in a [background job](/deployment/background-jobs).
 
 ## Webhook security
 
 ### HMAC-SHA256 signing
 
-Every webhook payload is signed with the subscription's secret:
+Sign every payload with the subscription's secret. The signature covers the timestamp and the raw request body, as `HMAC-SHA256(secret, timestamp + "." + body)`. The timestamp is in **seconds**, not the milliseconds `Date.now()` returns:
 
 ```typescript
-import { signWebhookPayload, verifyWebhookSignature, SIGNATURE_HEADER, TIMESTAMP_HEADER } from "@thebookingkit/server";
+import { signWebhookPayload, verifyWebhookSignature } from "@thebookingkit/server";
 
 // Signing (sender side)
-const payload = {
-  trigger: "booking.created",
-  bookingId: "booking-123",
-  customerEmail: "user@example.com",
-};
+const body = JSON.stringify({ triggerEvent: "BOOKING_CREATED" });
 const secret = "whsec_abc123...";
-const timestamp = Date.now();
+const timestamp = Math.floor(Date.now() / 1000);
 
-const signature = signWebhookPayload(JSON.stringify(payload), secret, timestamp);
-console.log("Signature:", signature);
+const signature = signWebhookPayload(body, secret, timestamp);
 
 // Verification (receiver side)
-const result = verifyWebhookSignature(
-  JSON.stringify(payload),
-  signature,
-  timestamp,
-  secret,
-  300  // tolerance window in seconds
-);
+const result = verifyWebhookSignature(body, signature, timestamp, secret, {
+  toleranceSeconds: 300, // optional, 300 is the default
+});
 
 if (result.valid) {
   console.log("Webhook is authentic");
 } else {
   console.error("Invalid webhook:", result.reason);
-  // reason: "invalid_signature" | "timestamp_too_old" | "missing_timestamp"
+  // reason: "timestamp_expired" | "signature_mismatch"
 }
 ```
 
 ### Replay protection
 
-The timestamp is included in the signature computation. `verifyWebhookSignature()` rejects payloads older than the tolerance window (default: 300 seconds).
+The timestamp is included in the signature computation. `verifyWebhookSignature()` rejects payloads whose timestamp is more than the tolerance window (default: 300 seconds) away from the current time. A payload can still be replayed within that window, and retries deliver the same event again, so make your receiver idempotent.
 
 ## Webhook triggers
 
-| Trigger | Payload |
+| Trigger | Fires when |
 |---|---|
-| `booking.created` | Full booking data |
-| `booking.confirmed` | Booking with status change |
-| `booking.cancelled` | Booking with cancellation reason |
-| `booking.rescheduled` | Old and new booking data |
-| `booking.completed` | Completed booking data |
-| `booking.no_show` | No-show booking data |
+| `BOOKING_CREATED` | A booking is created |
+| `BOOKING_CONFIRMED` | A booking is confirmed |
+| `BOOKING_REJECTED` | A pending booking is rejected |
+| `BOOKING_CANCELLED` | A booking is cancelled |
+| `BOOKING_RESCHEDULED` | A booking is moved |
+| `BOOKING_COMPLETED` | A booking is completed |
+| `BOOKING_NO_SHOW` | A customer does not show up |
+| `BOOKING_PAID` | A booking is paid |
+| `PAYMENT_REFUNDED` | A payment is refunded |
+| `RECURRING_SERIES_CREATED` | A recurring series is booked |
+| `OCCURRENCE_RESCHEDULED` / `OCCURRENCE_CANCELLED` | One session of a series changes |
+| `RESOURCE_BOOKED` / `RESOURCE_RELEASED` | A resource is booked or freed |
+| `SLOT_RELEASED` | A slot release window opens |
+| `WALK_IN_ADDED` / `WALK_IN_STARTED` / `WALK_IN_COMPLETED` / `WALK_IN_CANCELLED` | A walk-in moves through the queue |
+| `FORM_SUBMITTED` | A routing form is submitted |
+| `OOO_CREATED` | An out-of-office period is added |
+
+The full list is exported as `WEBHOOK_TRIGGERS`. Your code decides when to send each one.
 
 ## Creating webhooks
 
-Register a webhook subscription:
+Register a webhook subscription in the `webhooks` table. Validate it first: `validateWebhookSubscription` rejects unknown triggers and URLs that are not public `https://` addresses, which would let a subscriber reach your internal network.
 
 ```typescript
-import { db } from "@/db";
-import { webhookSubscriptions } from "@thebookingkit/db";
-import { v4 as uuid } from "uuid";
+import { randomBytes } from "node:crypto";
+import { validateWebhookSubscription } from "@thebookingkit/server";
+import { webhooks, type Database } from "@thebookingkit/db";
 
-const subscription = await db
-  .insert(webhookSubscriptions)
-  .values({
-    id: uuid(),
-    providerId: "provider-uuid",
-    url: "https://example.com/webhooks/booking",
-    secret: "whsec_" + crypto.randomUUID(),
-    triggers: ["booking.created", "booking.confirmed", "booking.cancelled"],
-    active: true,
-    createdAt: new Date(),
-    updatedAt: new Date(),
-  })
-  .returning();
+export async function registerWebhook(db: Database, organizationId: string) {
+  const subscription = {
+    organizationId,
+    subscriberUrl: "https://example.com/webhooks/booking",
+    secret: "whsec_" + randomBytes(32).toString("hex"),
+    triggers: ["BOOKING_CREATED" as const, "BOOKING_CANCELLED" as const],
+    isActive: true,
+  };
+  validateWebhookSubscription(subscription); // throws WebhookValidationError
 
-console.log("Webhook registered:", subscription[0].id);
+  const [webhook] = await db.insert(webhooks).values(subscription).returning();
+  return webhook;
+}
 ```
 
 Sending a webhook:
 
 ```typescript
-import { signWebhookPayload } from "@thebookingkit/server";
+import {
+  createWebhookEnvelope,
+  isSuccessResponse,
+  signWebhookPayload,
+  SIGNATURE_HEADER,
+  TIMESTAMP_HEADER,
+  type WebhookPayload,
+  type WebhookSubscription,
+} from "@thebookingkit/server";
 
-async function sendWebhook(subscription, bookingData) {
-  const payload = {
-    trigger: "booking.created",
-    bookingId: bookingData.id,
-    customerEmail: bookingData.customerEmail,
-    startsAt: bookingData.startsAt,
-    endsAt: bookingData.endsAt,
-  };
+export async function sendBookingCreated(
+  subscription: WebhookSubscription & { secret: string },
+  payload: WebhookPayload,
+) {
+  // { triggerEvent, createdAt, payload }
+  const envelope = createWebhookEnvelope("BOOKING_CREATED", payload);
 
-  const timestamp = Date.now();
-  const signature = signWebhookPayload(
-    JSON.stringify(payload),
-    subscription.secret,
-    timestamp
-  );
+  // Sign and send the same string: any difference breaks the signature
+  const body = JSON.stringify(envelope);
+  const timestamp = Math.floor(Date.now() / 1000);
 
-  const response = await fetch(subscription.url, {
+  const response = await fetch(subscription.subscriberUrl, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "X-The-Booking-Kit-Signature": signature,
-      "X-The-Booking-Kit-Timestamp": timestamp.toString(),
+      [SIGNATURE_HEADER]: signWebhookPayload(body, subscription.secret, timestamp),
+      [TIMESTAMP_HEADER]: String(timestamp),
     },
-    body: JSON.stringify(payload),
+    body,
+    redirect: "manual", // a redirect could lead to an internal address
   });
 
-  return response.ok;
+  return isSuccessResponse(response.status);
 }
 ```
 
 ## Receiving and verifying webhooks
 
-Handle incoming webhooks with verification:
+The signature and timestamp arrive in the `X-BookingKit-Signature` and `X-BookingKit-Timestamp` headers. Verify the raw body before you parse it:
 
 ```typescript
-import { verifyWebhookSignature } from "@thebookingkit/server";
+import {
+  verifyWebhookSignature,
+  SIGNATURE_HEADER,
+  TIMESTAMP_HEADER,
+  type WebhookEnvelope,
+} from "@thebookingkit/server";
 import { NextRequest, NextResponse } from "next/server";
 
 export async function POST(request: NextRequest) {
-  // Get webhook secret from environment
-  const secret = process.env.WEBHOOK_SECRET!;
+  const secret = process.env.WEBHOOK_SECRET;
+  if (!secret) {
+    return NextResponse.json({ error: "WEBHOOK_SECRET is not set" }, { status: 500 });
+  }
 
-  // Get headers
-  const signature = request.headers.get("x-the-booking-kit-signature");
-  const timestamp = request.headers.get("x-the-booking-kit-timestamp");
+  const signature = request.headers.get(SIGNATURE_HEADER);
+  const timestamp = request.headers.get(TIMESTAMP_HEADER);
 
   if (!signature || !timestamp) {
     return NextResponse.json({ error: "Missing headers" }, { status: 400 });
   }
 
-  // Read and verify payload
+  // The raw body, exactly as it was sent
   const body = await request.text();
-  const result = verifyWebhookSignature(body, signature, parseInt(timestamp), secret);
+  const result = verifyWebhookSignature(body, signature, Number(timestamp), secret);
 
   if (!result.valid) {
     return NextResponse.json({ error: result.reason }, { status: 401 });
   }
 
   // Process webhook
-  const payload = JSON.parse(body);
-  console.log(`Received ${payload.trigger} webhook`);
+  const event: WebhookEnvelope = JSON.parse(body);
+  console.log(`Received ${event.triggerEvent} for booking ${event.payload.bookingId}`);
 
-  if (payload.trigger === "booking.created") {
+  if (event.triggerEvent === "BOOKING_CREATED") {
     // Send confirmation email, create calendar event, etc.
   }
 
@@ -161,62 +172,70 @@ export async function POST(request: NextRequest) {
 
 ## Retry logic
 
-Failed deliveries are retried with exponential backoff:
+`getRetryDelay` tells you how long to wait before you retry a failed delivery. By default there are three retries, after 10 seconds, 1 minute, and 5 minutes:
 
 ```typescript
-import { getRetryDelay, isSuccessResponse, DEFAULT_RETRY_CONFIG } from "@thebookingkit/server";
+import { getRetryDelay, isSuccessResponse } from "@thebookingkit/server";
 
-// Default config: 3 retries, 60s base delay, 3600s max delay
-const delay = getRetryDelay(0, DEFAULT_RETRY_CONFIG);  // ~60s
-const delay1 = getRetryDelay(1, DEFAULT_RETRY_CONFIG); // ~120s
-const delay2 = getRetryDelay(2, DEFAULT_RETRY_CONFIG); // ~240s
+getRetryDelay(0); // 10 (seconds)
+getRetryDelay(1); // 60
+getRetryDelay(2); // 300
+getRetryDelay(3); // null: give up
+
+// Use your own schedule
+getRetryDelay(0, { maxRetries: 5, backoffSeconds: [30, 120, 600, 3600, 21600] }); // 30
 
 // Check if response is successful
 isSuccessResponse(200); // true (2xx)
-isSuccessResponse(201); // true
-isSuccessResponse(500); // false
 isSuccessResponse(404); // false
 ```
+
+Sign each attempt again with a fresh timestamp. With the original one, a late retry falls outside the receiver's tolerance window.
 
 ## Subscription management
 
 ```typescript
-import { validateWebhookSubscription, matchWebhookSubscriptions } from "@thebookingkit/server";
-import type { WebhookSubscription } from "@thebookingkit/core";
+import { matchWebhookSubscriptions, type WebhookSubscription } from "@thebookingkit/server";
 
-// Validate a subscription before saving
-try {
-  validateWebhookSubscription({
-    url: "https://example.com/webhooks",
-    triggers: ["booking.created", "booking.confirmed"],
-    secret: "whsec_...",
-  });
-  console.log("Subscription is valid");
-} catch (error) {
-  console.error("Invalid subscription:", error.message);
-}
-
-// Find subscriptions matching a trigger event
-const allSubscriptions: WebhookSubscription[] = [
-  { url: "https://a.com", triggers: ["booking.created"], secret: "..." },
-  { url: "https://b.com", triggers: ["booking.confirmed"], secret: "..." },
-  { url: "https://c.com", triggers: ["booking.created", "booking.cancelled"], secret: "..." },
+const subscriptions: WebhookSubscription[] = [
+  { id: "1", organizationId: "org-a", subscriberUrl: "https://a.com", triggers: ["BOOKING_CREATED"], isActive: true },
+  { id: "2", organizationId: "org-a", subscriberUrl: "https://b.com", triggers: ["BOOKING_CONFIRMED"], isActive: true },
+  { id: "3", organizationId: "org-b", subscriberUrl: "https://c.com", triggers: ["BOOKING_CREATED"], isActive: true },
 ];
 
-const matching = matchWebhookSubscriptions(allSubscriptions, "booking.created");
-console.log(matching.length); // 2 (a.com and c.com)
+// Find subscriptions matching a trigger event
+const matching = matchWebhookSubscriptions(subscriptions, "BOOKING_CREATED", {
+  organizationId: "org-a",
+});
+console.log(matching.map((s) => s.subscriberUrl)); // ["https://a.com"]
 ```
+
+Always pass the booking's `organizationId` when you host more than one organization. Without it, subscriptions of every organization match, and one tenant receives another tenant's customer data. The scope also takes `eventTypeId` and `teamId`, for subscriptions limited to one of those.
 
 ## UI component
 
 ```tsx
-import { WebhookManager } from "./components/webhook-manager";
+import { WebhookManager, type WebhookDisplay } from "@/components/thebookingkit/webhook-manager";
 
-<WebhookManager
-  webhooks={subscriptions}
-  deliveryLogs={logs}
-  onCreateWebhook={handleCreate}
-  onDeleteWebhook={handleDelete}
-  onTestWebhook={handleTest}
-/>
+export function WebhookSettings({ webhooks }: { webhooks: WebhookDisplay[] }) {
+  return (
+    <WebhookManager
+      webhooks={webhooks}
+      onCreate={async (data) => {
+        const res = await fetch("/api/webhooks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(data),
+        });
+        if (!res.ok) throw new Error("The webhook could not be created");
+      }}
+      onDelete={async (id) => {
+        const res = await fetch(`/api/webhooks/${id}`, { method: "DELETE" });
+        if (!res.ok) throw new Error("The webhook could not be deleted");
+      }}
+    />
+  );
+}
 ```
+
+See [WebhookManager component](/components/webhook-manager) for full props.

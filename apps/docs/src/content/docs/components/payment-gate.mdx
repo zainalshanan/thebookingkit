@@ -3,12 +3,15 @@ title: PaymentGate
 description: Payment collection component wrapping Stripe Payment Element with prepayment / deposit / no-show-hold modes.
 ---
 
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../../registry/ui/src/components/payment-gate.tsx?raw';
+
 Provides the UI shell for collecting payment during booking. The actual Stripe Elements integration is injected via a render prop, allowing flexibility in payment method support (card, Apple Pay, Google Pay). The `mode` prop selects between full prepayment, deposit, and no-show-hold copy — for deposits, the component also displays the balance due at the appointment when `totalPriceCents` is supplied.
 
 ## Install
 
 ```bash
-npx thebookingkit add payment-gate
+npx @thebookingkit/cli add payment-gate
 ```
 
 ## Usage
@@ -16,18 +19,25 @@ npx thebookingkit add payment-gate
 ### Full prepayment
 
 ```tsx
-import { PaymentGate } from "@/components/payment-gate";
-import { PaymentElement, useStripe } from "@stripe/react-stripe-js";
+import { useRouter } from "next/navigation";
+import { PaymentElement, useElements, useStripe } from "@stripe/react-stripe-js";
+import { PaymentGate } from "@/components/thebookingkit/payment-gate";
 
+// Render this inside Stripe's <Elements options={{ clientSecret }}> provider
 export function BookingPayment({ clientSecret }: { clientSecret: string }) {
   const stripe = useStripe();
+  const elements = useElements();
+  const router = useRouter();
 
-  const handlePaymentSuccess = async () => {
-    const { error } = await stripe!.confirmPayment({
+  const confirmPayment = async () => {
+    if (!stripe || !elements) throw new Error("The payment form is still loading");
+    const { error, paymentIntent } = await stripe.confirmPayment({
       elements,
       redirect: "if_required",
     });
-    if (!error) router.push("/confirmation");
+    if (error) throw new Error(error.message);
+    if (paymentIntent.status !== "succeeded") throw new Error("The payment was not completed");
+    return paymentIntent.id;
   };
 
   return (
@@ -35,12 +45,15 @@ export function BookingPayment({ clientSecret }: { clientSecret: string }) {
       amountCents={2500}
       currency="USD"
       clientSecret={clientSecret}
-      onPaymentSuccess={handlePaymentSuccess}
+      onConfirmPayment={confirmPayment}
+      onPaymentSuccess={(paymentIntentId) => router.push(`/confirmation?payment=${paymentIntentId}`)}
       renderPaymentElement={() => <PaymentElement />}
     />
   );
 }
 ```
+
+`onConfirmPayment` is required. It confirms the payment and returns the ID of the confirmed PaymentIntent; throw when the payment is declined or not finished, and the component shows the message. `onPaymentSuccess` runs only after that, with the returned ID. Treat your [Stripe webhook](/features/payments) as the proof of payment, not this callback.
 
 ### Deposit
 
@@ -53,6 +66,7 @@ When the event type has a deposit configured, set `mode="deposit"` and pass `tot
   totalPriceCents={10000}
   currency="USD"
   clientSecret={clientSecret}
+  onConfirmPayment={confirmPayment}
   onPaymentSuccess={handlePaymentSuccess}
   renderPaymentElement={() => <PaymentElement />}
 />
@@ -68,16 +82,21 @@ The header shows "Pay deposit" and the helper text reads "Balance of $75.00 due 
   amountCents={5000}
   currency="USD"
   clientSecret={clientSecret}
+  onConfirmPayment={confirmHold}
   onPaymentSuccess={handlePaymentSuccess}
   renderPaymentElement={() => <PaymentElement />}
 />
 ```
 
+A hold is an uncaptured PaymentIntent, so here `confirmHold` checks for the status `requires_capture` instead of `succeeded`.
+
 ## Props
 
 ```typescript
+/** What kind of payment is being collected. Drives copy and labels. */
 export type PaymentGateMode = "prepayment" | "deposit" | "no_show_hold";
 
+/** Props for the PaymentGate component */
 export interface PaymentGateProps {
   /** Amount in smallest currency unit (e.g., cents) */
   amountCents: number;
@@ -95,8 +114,19 @@ export interface PaymentGateProps {
    * the remaining balance ("Balance of $X due at the appointment").
    */
   totalPriceCents?: number;
-  /** Called when payment succeeds */
-  onPaymentSuccess: (paymentIntentId: string) => void;
+  /**
+   * Confirms the payment with your provider when the customer presses the pay
+   * button (e.g. calls `stripe.confirmPayment()`). Resolve with the
+   * PaymentIntent (or SetupIntent) ID once the money is secured; throw to show
+   * the error and let the customer retry. Anything but an ID counts as a failure.
+   */
+  onConfirmPayment: () => Promise<string>;
+  /**
+   * Called with that ID after `onConfirmPayment` succeeded. If it fails, the
+   * error is shown and pressing the button again only repeats this call: the
+   * card is not charged twice.
+   */
+  onPaymentSuccess: (paymentIntentId: string) => void | Promise<void>;
   /** Called when payment fails */
   onPaymentError?: (error: string) => void;
   /** Called when the user cancels/goes back */
@@ -109,11 +139,15 @@ export interface PaymentGateProps {
   className?: string;
   /** Inline styles */
   style?: React.CSSProperties;
-  /** Render prop for the payment form element. */
+  /**
+   * Render prop for the payment form element.
+   * Integrators mount their Stripe Elements (or other payment UI) here.
+   * If not provided, a placeholder is rendered.
+   */
   renderPaymentElement?: () => React.ReactNode;
 }
 ```
 
 ## Source
 
-The component source is fetched from the docs registry at install time. Run `npx thebookingkit add payment-gate` to copy it into your project, or browse the latest source on [GitHub](https://github.com/zainalshanan/thebookingkit/blob/main/registry/ui/src/components/payment-gate.tsx).
+<Code code={source} lang="tsx" title="payment-gate.tsx" />

@@ -1,79 +1,109 @@
 ---
 title: Embed Modes
-description: Embed booking flows into any website with inline, popup, or floating widgets.
+description: Put a booking flow on any website with an iframe or a link to a page you host.
 ---
 
-The Booking Kit can generate embed snippets for adding booking flows to any website — WordPress, Squarespace, static HTML, or any CMS.
+You can put your booking flow on any website: WordPress, Squarespace, static HTML, or any CMS. Today that means an iframe or a link to a booking page you host.
 
-## Embed modes
+:::caution[The embed script does not ship yet]
+The Booking Kit has functions that generate `<script>` snippets for inline, popup and floating widgets, but not the script those snippets load. A pasted snippet does nothing until you write and host that script yourself. The inline iframe below needs no script.
+:::
 
-| Mode | Description |
-|---|---|
-| `inline` | Renders directly in the page at a specific element |
-| `popup` | Opens in a modal/overlay triggered by a button |
-| `float` | Floating action button in the corner of the page |
+## Embed with an iframe
 
-## Configuration
+Build a public booking page in your app at `/embed/[provider]/[eventType]`. `buildEmbedUrl()` builds the URL for it:
 
 ```typescript
-import { validateEmbedConfig, type EmbedConfig } from "@thebookingkit/core";
+import { buildEmbedUrl, validateEmbedConfig, type EmbedConfig } from "@thebookingkit/core";
 
 const config: EmbedConfig = {
-  mode: "popup",
+  mode: "inline",
+  container: "#booking", // required for inline mode
+  providerId: "dr-smith", // provider ID or slug
   eventTypeSlug: "30-min-consultation",
-  providerSlug: "dr-smith",
   baseUrl: "https://booking.example.com",
-  branding: {
-    primaryColor: "#2563eb",
-    buttonText: "Book Now",
-    hideHeader: false,
-  },
+  branding: { primaryColor: "#2563eb" },
 };
 
-validateEmbedConfig(config);
-// Throws EmbedConfigError if invalid
-```
+validateEmbedConfig(config); // Throws EmbedConfigError if invalid
 
-## Snippet generation
-
-```typescript
-import { generateEmbedSnippet, generateAllSnippets, buildEmbedUrl } from "@thebookingkit/core";
-
-// Generate a snippet for a specific mode
-const snippet = generateEmbedSnippet(config);
-// Returns: EmbedSnippet { html, script }
-
-// Generate snippets for all three modes
-const all = generateAllSnippets(config);
-// Returns: { inline: EmbedSnippet, popup: EmbedSnippet, float: EmbedSnippet }
-
-// Build just the embed URL
 const url = buildEmbedUrl(config);
 // "https://booking.example.com/embed/dr-smith/30-min-consultation?color=2563eb"
 ```
 
-### Example output (popup mode)
+Then paste the URL into the other site:
 
 ```html
-<button onclick="TheBookingKit.open()">Book Now</button>
-<script src="https://booking.example.com/embed.js"
-  data-thebookingkit-event="30-min-consultation"
-  data-thebookingkit-provider="dr-smith"
-  data-thebookingkit-mode="popup"
-  data-thebookingkit-color="#2563eb">
-</script>
+<iframe
+  src="https://booking.example.com/embed/dr-smith/30-min-consultation?color=2563eb"
+  title="Book an appointment"
+  style="width: 100%; height: 700px; border: 0"
+></iframe>
 ```
+
+The URL carries only these settings, and your page has to read them:
+
+| Query parameter | From |
+|---|---|
+| `color` | `branding.primaryColor`, without the `#` |
+| `locale` | `locale` |
+| `redirect` | `redirectUrl`. Anyone can edit the URL, so check it against an allowlist before redirecting |
+
+The other site can only frame the page if your app allows it. If you send a `Content-Security-Policy` header, list the sites in `frame-ancestors` for the `/embed` routes and keep framing blocked on your admin pages.
+
+## Link instead
+
+A plain link works everywhere, including sites that strip iframes:
+
+```html
+<a href="https://booking.example.com/embed/dr-smith/30-min-consultation">Book now</a>
+```
+
+## Snippets for your own script
+
+If you write the embed script yourself, these functions generate the markup that calls it.
+
+| Mode | Intended behavior |
+|---|---|
+| `inline` | Renders inside a page element (`container`) |
+| `popup` | Opens in a modal when a button is clicked |
+| `float` | Floating button in the corner that opens a popup |
+
+```typescript
+import { generateEmbedSnippet, generateAllSnippets, type EmbedSnippet } from "@thebookingkit/core";
+
+// HTML for one mode
+const html: string = generateEmbedSnippet({ ...config, mode: "popup", container: undefined });
+
+// All three modes: { mode, html, description }[]
+const all: EmbedSnippet[] = generateAllSnippets(config);
+```
+
+The popup snippet looks like this:
+
+```html
+<script
+  src="https://booking.example.com/embed/thebookingkit-embed.js"
+  data-provider="dr-smith"
+  data-event-type="30-min-consultation"
+  data-mode="popup"
+  data-color-primary="#2563eb"
+  async
+></script>
+```
+
+Your script has to exist at that URL, read the `data-*` attributes and open the iframe.
 
 ## UI component
 
-The `<EmbedConfigurator />` component lets providers generate embed code with a live preview:
+[`EmbedConfigurator`](/components/embed-configurator/) shows the three snippets with a color picker and copy buttons. It has the same limit: the snippets need a script you host. Use `scriptUrl` if yours lives at another address.
 
 ```tsx
-import { EmbedConfigurator } from "./components/embed-configurator";
+import { EmbedConfigurator } from "@/components/thebookingkit/embed-configurator";
 
 <EmbedConfigurator
-  eventTypes={eventTypes}
+  eventTypes={[{ slug: "30-min-consultation", title: "30-Minute Consultation" }]}
+  providerId="dr-smith"
   baseUrl="https://booking.example.com"
-  onSnippetGenerated={(snippet) => copyToClipboard(snippet.html)}
 />
 ```

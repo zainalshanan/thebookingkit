@@ -3,7 +3,7 @@ title: "@thebookingkit/core API"
 description: Complete API reference for the core scheduling engine.
 ---
 
-All exports from `@thebookingkit/core`.
+Exports from `@thebookingkit/core`, with the related exports from `@thebookingkit/server` and `@thebookingkit/cli` listed under their own package name.
 
 ## Slot Engine
 
@@ -19,6 +19,7 @@ const slots = getAvailableSlots(
   "America/New_York",
   { duration: 30, bufferAfter: 15 }
 );
+// => [{ startTime, endTime, localStart, localEnd }, ...]
 
 // Check if a single slot is available
 const available = isSlotAvailable(
@@ -28,12 +29,19 @@ const available = isSlotAvailable(
   new Date("2026-03-10T14:00:00.000Z"),
   new Date("2026-03-10T14:30:00.000Z")
 );
+// => { available: true } or { available: false, reason: "already_booked" }
 ```
 
 | Function | Description |
 |---|---|
 | `getAvailableSlots(rules, overrides, bookings, dateRange, timezone, options?)` | Compute available time slots |
-| `isSlotAvailable(rules, overrides, bookings, start, end, bufferBefore?, bufferAfter?)` | Check if a specific slot is open |
+| `isSlotAvailable(rules, overrides, bookings, start, end, bufferBefore?, bufferAfter?)` | Check if a specific time is open. Accepts any time inside opening hours, not only times on the slot grid |
+| `getActiveBookings(bookings)` | Keep the bookings that occupy time |
+| `resolveProviderTimezone(rules, overrides?)` | The timezone the schedule is read in: the first rule's, else the first override's, else `"UTC"` |
+
+`INACTIVE_STATUSES` lists the statuses that do not occupy time: `cancelled`, `rejected`, `no_show`, and `rescheduled`.
+
+Past slots are left out. Pass `now` in the options to fix the reference time, for example in tests. See [Slot Engine](/core-concepts/slot-engine/) for all options.
 
 ## RRULE Parser
 
@@ -50,7 +58,7 @@ const occurrences = parseRecurrence(
 
 | Function | Description |
 |---|---|
-| `parseRecurrence(rrule, dateRange, startTime, endTime)` | Expand RRULE into date occurrences |
+| `parseRecurrence(rrule, dateRange, startTime, endTime, anchor?)` | Expand RRULE into date occurrences. `anchor` fixes which weeks an `INTERVAL` rule without `DTSTART` falls on |
 
 ## Timezone
 
@@ -58,28 +66,62 @@ const occurrences = parseRecurrence(
 import { normalizeToUTC, utcToLocal, isValidTimezone, getTimezoneOffset } from "@thebookingkit/core";
 
 const utc = normalizeToUTC("2026-03-10T09:00:00", "America/New_York");
+// => "2026-03-10T13:00:00.000Z"
 const local = utcToLocal(new Date("2026-03-10T14:00:00.000Z"), "America/New_York");
-const valid = isValidTimezone("America/New_York");
-const offset = getTimezoneOffset("America/New_York", new Date());
+// => "2026-03-10T10:00:00"
+const valid = isValidTimezone("America/New_York"); // true
+const offset = getTimezoneOffset("America/New_York", new Date("2026-03-10T14:00:00.000Z"));
+// => "-04:00"
 ```
 
 | Function | Description |
 |---|---|
-| `normalizeToUTC(localTime, timezone)` | Convert local time to UTC Date |
+| `normalizeToUTC(localTime, timezone)` | Convert local time to a UTC ISO-8601 string |
 | `utcToLocal(utcDate, timezone)` | Convert UTC Date to local time string |
-| `isValidTimezone(timezone)` | Validate IANA timezone string |
-| `getTimezoneOffset(timezone, date)` | Get UTC offset in minutes |
+| `isValidTimezone(timezone)` | Check that the runtime accepts the timezone string |
+| `getTimezoneOffset(timezone, date?)` | Get the UTC offset as a string, such as `"-05:00"` |
 
 ## Booking Limits
 
 ```typescript
-import { computeBookingLimits, filterSlotsByLimits } from "@thebookingkit/core";
+import { computeBookingLimits, filterSlotsByLimits, type BookingLimitsConfig } from "@thebookingkit/core";
+
+const limits: BookingLimitsConfig = {
+  maxBookingsPerDay: 8,
+  maxBookingsPerWeek: 30,
+  minNoticeMinutes: 120,
+  maxFutureDays: 60,
+};
+
+// Remaining capacity for one day and its week
+const status = computeBookingLimits(existingBookings, limits, new Date("2026-03-10T16:00:00.000Z"), "America/New_York");
+// => { canBook, dailyCount, dailyRemaining, weeklyCount, weeklyRemaining, ... }
+
+// Slots a customer may still pick
+const allowed = filterSlotsByLimits(
+  slots.map((slot) => ({ start: new Date(slot.startTime), end: new Date(slot.endTime) })),
+  existingBookings,
+  limits,
+  new Date(),
+  { timezone: "America/New_York", mode: "choose_one" },
+);
 ```
 
 | Function | Description |
 |---|---|
-| `computeBookingLimits(config, existingBookings, dateRange)` | Calculate remaining capacity |
-| `filterSlotsByLimits(slots, config, existingBookings)` | Remove slots that exceed limits |
+| `computeBookingLimits(existingBookings, limits, date, timezone?)` | Count the bookings on the day and week of `date` and report what is left |
+| `filterSlotsByLimits(slots, existingBookings, limits, now?, options?)` | Remove slots that exceed the limits, are too soon, or are too far ahead |
+
+Pass the provider's timezone to both. Days and weeks are otherwise counted in UTC.
+
+`options.mode` decides how the slots count towards the limits:
+
+| Mode | Use it when |
+|---|---|
+| `"book_all"` (default) | Every returned slot will be booked, such as a series. Each slot kept uses up capacity for the next |
+| `"choose_one"` | The customer picks one slot, as on a booking page. A slot stays as long as it could be booked on its own |
+
+`getAvailableSlots()` does not apply these limits. Check them again on the server when the booking is created.
 
 ## Event Types
 
@@ -101,15 +143,17 @@ import { withAuth, assertProviderOwnership, assertCustomerAccess } from "@theboo
 
 | Function | Description |
 |---|---|
-| `withAuth(handler, adapter, options?)` | Wrap a handler with authentication |
-| `assertProviderOwnership(session, providerId)` | Assert the user owns the provider |
-| `assertCustomerAccess(session, customerEmail)` | Assert the user has access to the customer's data |
+| `withAuth(adapter, handler, options?)` | Wrap a handler with authentication. The handler reads the user from `req.user` |
+| `assertProviderOwnership(userId, resourceUserId)` | Throw `ForbiddenError` unless the user owns the provider. Pass the provider row's `userId`, not its `id` |
+| `assertCustomerAccess(userEmail, bookingCustomerEmail)` | Throw `ForbiddenError` unless the booking belongs to this email address |
 
 ## Serialization Retry
 
 ```typescript
 import { withSerializableRetry, SerializationRetryExhaustedError } from "@thebookingkit/server";
 ```
+
+`withSerializableRetry(fn, options?)` runs `fn` again after a serialization failure or deadlock. It does not open the transaction: `fn` must do that itself, with `SERIALIZABLE` isolation. See [Double-Booking Prevention](/core-concepts/double-booking-prevention/).
 
 ## Booking Tokens
 
@@ -123,10 +167,11 @@ import { generateBookingToken, verifyBookingToken } from "@thebookingkit/server"
 import { getTeamSlots, assignHost, resolveManagedEventType, isFieldLocked, propagateTemplateChanges } from "@thebookingkit/core";
 
 // Compute team slots
-const slots = getTeamSlots(teamMembers, dateRange, timezone, options);
+const slots = getTeamSlots(teamMembers, "round_robin", dateRange, "America/New_York", { duration: 30 });
 
-// Assign host for a booking
-const host = assignHost(teamMembers, bookingCounts, "round_robin");
+// Assign a host for the slot the customer picked
+const host = assignHost(teamMembers, slots[0].availableMembers, bookingCounts);
+// => { hostId, reason: "fixed_host" | "highest_priority" | "weight_balanced" }
 
 // Check field locks in managed templates
 const locked = isFieldLocked(template, "durationMinutes");
@@ -134,51 +179,68 @@ const locked = isFieldLocked(template, "durationMinutes");
 
 | Function | Description |
 |---|---|
-| `getTeamSlots(members, dateRange, timezone, options)` | Compute available slots across team |
-| `assignHost(members, counts, strategy)` | Assign team member to booking |
-| `resolveManagedEventType(template, overrides)` | Resolve template for member |
+| `getTeamSlots(members, strategy, dateRange, customerTimezone, options?)` | Compute available slots across team |
+| `assignHost(members, availableMembers, pastCounts)` | Pick a host from the user IDs that are free for the slot |
+| `resolveManagedEventType(template, memberOverride?)` | Resolve template for member |
 | `isFieldLocked(template, field)` | Check if field is locked |
-| `propagateTemplateChanges(template, eventTypes)` | Propagate template updates |
+| `propagateTemplateChanges(template, memberOverrides)` | Resolve a changed template for every member |
 
 ## Payments
 
 ```typescript
-import { evaluateCancellationFee, validateCancellationPolicy, computePaymentSummary, requiresPayment, formatPaymentAmount } from "@thebookingkit/core";
+import { evaluateCancellationFee, computeDepositAmount, computePaymentSummary, formatPaymentAmount } from "@thebookingkit/core";
 
 const policy = [
   { hoursBefore: 48, feePercentage: 0 },
   { hoursBefore: 0, feePercentage: 50 },
 ];
 
-const fee = evaluateCancellationFee(policy, 5000, appointmentStart, cancellationTime);
+const fee = evaluateCancellationFee(policy, appointmentStart, cancellationTime, 5000);
+// 24 hours before => { feeCents: 2500, feePercentage: 50, refundCents: 2500, matchedTier }
+
+const deposit = computeDepositAmount({ depositPercentage: 20 }, 5000); // 1000
 const summary = computePaymentSummary(paymentRecords);
 const formatted = formatPaymentAmount(5000, "usd");  // "$50.00"
 ```
 
 | Function | Description |
 |---|---|
-| `evaluateCancellationFee(policy, amountCents, start, cancelTime)` | Calculate cancellation fee |
+| `evaluateCancellationFee(policy, bookingStartsAt, cancelledAt, originalAmountCents)` | Calculate cancellation fee |
 | `validateCancellationPolicy(policy)` | Validate policy structure |
 | `computePaymentSummary(payments)` | Aggregate payment data |
-| `requiresPayment(eventType)` | Check if payment required |
-| `formatPaymentAmount(cents, currency)` | Format amount for display |
+| `requiresPayment(priceCents)` | Check if payment required |
+| `hasNoShowFee(noShowFeeCents)` | Check if a no-show fee is set |
+| `computeDepositAmount(config, priceCents)` | Deposit in cents, from a fixed amount or a percentage |
+| `requiresDeposit(config, priceCents)` | Check if a deposit is due |
+| `validatePaymentAmount(amountCents)` | Throw unless the amount is valid |
+| `validateCurrency(currency)` | Throw unless the code is three uppercase letters, such as `"USD"` |
+| `formatPaymentAmount(amountCents, currency)` | Format amount for display. Amounts are in the currency's smallest unit, so `500` in `"JPY"` is "¥500" |
 
 ## Webhooks
 
 ```typescript
 import { signWebhookPayload, verifyWebhookSignature, matchWebhookSubscriptions } from "@thebookingkit/server";
 
-const signature = signWebhookPayload(JSON.stringify(payload), secret, timestamp);
+// Sender: sign the exact string you send
+const body = JSON.stringify(payload);
+const timestamp = Math.floor(Date.now() / 1000);
+const signature = signWebhookPayload(body, secret, timestamp);
+
+// Receiver: verify the raw body, before parsing it
 const result = verifyWebhookSignature(body, signature, timestamp, secret);
-const matching = matchWebhookSubscriptions(subscriptions, "booking.created");
+
+// Sender: find the subscriptions of the booking's organization
+const matching = matchWebhookSubscriptions(subscriptions, "BOOKING_CREATED", {
+  organizationId: provider.organizationId,
+});
 ```
 
 | Function | Description |
 |---|---|
-| `signWebhookPayload(payload, secret, timestamp)` | Sign webhook with HMAC |
-| `verifyWebhookSignature(payload, sig, ts, secret, tolerance?)` | Verify webhook signature |
-| `matchWebhookSubscriptions(subscriptions, trigger)` | Find subscriptions for trigger |
-| `getRetryDelay(attempt, config)` | Calculate retry delay |
+| `signWebhookPayload(rawBody, secret, timestampSeconds)` | Sign webhook with HMAC |
+| `verifyWebhookSignature(rawBody, signature, timestampSeconds, secret, { toleranceSeconds }?)` | Verify webhook signature. Returns `{ valid, reason? }` |
+| `matchWebhookSubscriptions(subscriptions, trigger, scope?)` | Find subscriptions for trigger. Without `scope.organizationId`, the organization is not checked |
+| `getRetryDelay(attempt, config?)` | Retry delay in seconds, or `null` when no attempts are left |
 
 ## Recurring Bookings
 
@@ -186,21 +248,24 @@ const matching = matchWebhookSubscriptions(subscriptions, "booking.created");
 import { generateOccurrences, checkRecurringAvailability, cancelFutureOccurrences } from "@thebookingkit/core";
 
 const occurrences = generateOccurrences({
-  startsAt: new Date(),
+  startsAt: new Date("2026-03-03T14:00:00.000Z"),
   durationMinutes: 30,
   frequency: "weekly",
   count: 8,
+  timezone: "America/New_York", // keeps 9:00 AM across clock changes
 });
 
-const availability = checkRecurringAvailability(occurrences, rules, overrides, bookings);
+const availability = checkRecurringAvailability(occurrences, existingBookings);
+// => { allAvailable, occurrences, conflicts: [indexes that overlap a booking] }
 const cancelled = cancelFutureOccurrences(seriesBookings, new Date("2026-04-01"));
+// => { cancelledIds, skippedIds }
 ```
 
 | Function | Description |
 |---|---|
 | `generateOccurrences(input)` | Generate series occurrences |
-| `checkRecurringAvailability(occurrences, rules, overrides, bookings)` | Validate availability |
-| `cancelFutureOccurrences(bookings, fromDate)` | Cancel future bookings |
+| `checkRecurringAvailability(occurrences, existingBookings)` | Find occurrences that overlap a booking. It does not check opening hours; use `isSlotAvailable()` for that |
+| `cancelFutureOccurrences(seriesBookings, now?)` | List the bookings to cancel. It does not write to the database |
 | `isValidFrequency(frequency)` | Validate frequency string |
 
 ## Seats / Group Bookings
@@ -242,7 +307,7 @@ import { createErrorResponse, createSuccessResponse, createPaginatedResponse, ge
 ## CLI Utilities
 
 ```typescript
-import { COMPONENT_REGISTRY, findComponent, resolveComponentDependencies, listComponents, createManifestEntry, hasLocalModifications, generateThebookingkitConfig, generateEnvTemplate, parseMigrationFiles, getPendingMigrations, DEFAULT_MANIFEST } from "@thebookingkit/cli";
+import { COMPONENT_REGISTRY, findComponent, resolveComponentDependencies, listComponents, createManifestEntry, hasLocalModifications, generateThebookingkitConfig, generateEnvTemplate, parseMigrationFiles, getPendingMigrations, getDefaultManifest } from "@thebookingkit/cli";
 ```
 
 ## Multi-Tenancy
@@ -254,15 +319,19 @@ import { resolveEffectiveSettings, getRolePermissions, roleHasPermission, assert
 ## Errors
 
 ```typescript
-import { BookingConflictError, SerializationRetryExhaustedError, UnauthorizedError, ForbiddenError } from "@thebookingkit/core";
+import { BookingConflictError, ResourceUnavailableError, SerializationRetryExhaustedError, UnauthorizedError, ForbiddenError } from "@thebookingkit/core";
 ```
+
+See [Error Classes](#error-classes) for the full list.
 
 ## Adapters
 
 ```typescript
 import type { AuthAdapter, EmailAdapter, CalendarAdapter, JobAdapter, PaymentAdapter, StorageAdapter, SmsAdapter } from "@thebookingkit/server";
-import { generateICSAttachment, JOB_NAMES } from "@thebookingkit/server";
+import { generateICSAttachment, JOB_NAMES, StripePaymentAdapter } from "@thebookingkit/server";
 ```
+
+These are interfaces that you implement for the services you use. `StripePaymentAdapter` is the only implementation that ships. See [Adapters](/database/adapters/) for examples.
 
 ## Walk-In Queue
 
@@ -276,14 +345,16 @@ bookings, with automatic wait-time estimation and a lifecycle state machine.
 |---|---|
 | `BookingSource` | `"online" \| "walk_in" \| "phone" \| "admin"` — how a booking was created |
 | `WalkInStatus` | `"queued" \| "in_service" \| "completed" \| "no_show" \| "cancelled"` |
-| `WalkInQueueEntry` | Full walk-in record: `id`, `bookingId`, `providerId`, `queuePosition`, `estimatedWaitMinutes`, `checkedInAt`, `serviceStartedAt`, `completedAt`, `status`, `customerName`, `durationMinutes`, and optional contact fields |
-| `AddWalkInInput` | Input shape for adding a walk-in: `providerId`, `eventTypeId`, `durationMinutes`, `customerName`, optional contact, optional buffers |
+| `WalkInQueueEntry` | Full walk-in record: `id`, `bookingId`, `providerId`, `queuePosition`, `estimatedWaitMinutes`, `checkedInAt`, `serviceStartedAt`, `completedAt`, `status`, `customerName`, `eventTypeId`, `durationMinutes`, `createdAt`, `updatedAt`, and optional contact fields and notes |
+| `AddWalkInInput` | Input shape for adding a walk-in: `providerId`, `eventTypeId`, `durationMinutes`, `customerName`, optional contact, notes, and buffers |
 | `AddWalkInResult` | Result of adding a walk-in: `queueEntry`, `estimatedStartTime`, `estimatedWaitMinutes`, `queuePosition` |
 | `WaitTimeEstimate` | `estimatedMinutes`, `queueLength`, `nextAvailableAt` |
 | `ProviderWalkInState` | `acceptingWalkIns: boolean`, `withinWorkingHours: boolean` |
 | `WalkInAnalytics` | Aggregated analytics — see `computeWalkInAnalytics` |
 
 ### Functions
+
+Include each booking's `id` in `existingBookings`. A walk-in has a booking row of its own, and without the `id` it is counted twice.
 
 ```typescript
 import {
@@ -331,15 +402,15 @@ const analytics = computeWalkInAnalytics(entriesInRange, totalBookings);
 
 | Function | Signature | Description |
 |---|---|---|
-| `estimateWaitTime` | `(queue, existingBookings, serviceDuration, now?)` | Estimate wait minutes for a new walk-in based on active queue and any in-progress appointment |
-| `findNextAvailableGap` | `(queue, existingBookings, durationMinutes, bufferBefore?, bufferAfter?, now?)` | Find the earliest moment the provider can begin serving a new walk-in |
+| `estimateWaitTime` | `(queue, existingBookings, serviceDuration, now?)` | Estimate wait minutes for a new walk-in from the active queue and the scheduled bookings: the first moment the whole service fits |
+| `findNextAvailableGap` | `(queue, existingBookings, durationMinutes, bufferBefore?, bufferAfter?, now?)` | Find the earliest moment the provider can begin serving a new walk-in. Working hours are not considered; check `isAcceptingWalkIns` |
 | `isValidQueueTransition` | `(from, to)` | Return `true` if the `WalkInStatus` transition is permitted by the state machine |
 | `validateQueueTransition` | `(current, target)` | Assert the transition is valid; throws `InvalidQueueTransitionError` otherwise |
 | `recomputeQueuePositions` | `(entries)` | Renumber `queuePosition` fields starting from 1, preserving input order |
 | `reorderQueue` | `(entries, orderedIds)` | Apply a new position order by entry ID; keeps the in-service entry at position 1 |
 | `recomputeWaitTimes` | `(queue, existingBookings, now?)` | Refresh `estimatedWaitMinutes` on every queued entry after any queue change |
 | `isAcceptingWalkIns` | `(acceptingWalkIns, rules, overrides, now?)` | Check the provider's toggle and current availability window |
-| `computeWalkInAnalytics` | `(entries, totalBookings)` | Return aggregated `WalkInAnalytics` including no-show rate, hourly/daily distributions, and walk-in ratio |
+| `computeWalkInAnalytics` | `(entries, totalBookings)` | Return aggregated `WalkInAnalytics` including no-show rate, hourly/daily distributions (in UTC), and walk-in ratio |
 
 ### State Machine
 
@@ -357,8 +428,8 @@ Valid transitions for `WalkInStatus`:
 
 | Class | `code` | Thrown when |
 |---|---|---|
-| `WalkInsDisabledError` | `WALK_INS_DISABLED` | Provider's `acceptingWalkIns` flag is `false` |
-| `QueueEntryNotFoundError` | `QUEUE_ENTRY_NOT_FOUND` | Referenced queue entry ID does not exist |
+| `WalkInsDisabledError` | `WALK_INS_DISABLED` | For your code to throw when the provider's `acceptingWalkIns` flag is `false` |
+| `QueueEntryNotFoundError` | `QUEUE_ENTRY_NOT_FOUND` | For your code to throw when a queue entry ID does not exist |
 | `InvalidQueueTransitionError` | `INVALID_QUEUE_TRANSITION` | `validateQueueTransition` is called with a disallowed `from → to` pair |
 
 ---
@@ -436,7 +507,7 @@ const notReschedulable = canReschedule("completed"); // false
 
 // Human-readable conflict summary
 const message = describeConflicts(conflicts);
-// => "2 conflicts: Jane Smith (2:00 PM – 3:00 PM), Walk-in (3:15 PM – 3:45 PM)"
+// => "2 conflicts: Jane Smith (2:00 PM – 3:00 PM), Booking (3:15 PM – 3:45 PM)"
 
 // Full reschedule validation
 const result = validateReschedule(
@@ -471,13 +542,13 @@ const providers = resolveKioskProviders(allProviders, ["prov-1", "prov-2"]);
 |---|---|---|
 | `validateKioskSettings` | `(settings)` | Validate a partial `KioskSettings` object; returns `{ valid, errors[] }` |
 | `resolveKioskSettings` | `(providerSettings?, orgDefaults?)` | Deep-merge provider and org settings over `DEFAULT_KIOSK_SETTINGS`; provider values win |
-| `findConflicts` | `(existing, newStart, newEnd, excludeId?)` | Detect bookings that overlap `[newStart, newEnd)` using half-open interval math; inactive statuses are excluded automatically |
+| `findConflicts` | `(existing, newStart, newEnd, excludeId?)` | Detect bookings that overlap `[newStart, newEnd)` using half-open interval math; cancelled, rejected, no-show, and rescheduled bookings are ignored |
 | `canReschedule` | `(status)` | Return `true` if status is `"confirmed"` or `"pending"` |
 | `describeConflicts` | `(conflicts, formatTime?)` | Produce a human-readable conflict summary string; optionally supply a custom time formatter |
 | `validateReschedule` | `(bookingStatus, rules, overrides, existingBookings, newStart, newEnd, bufferBefore?, bufferAfter?)` | Full reschedule pre-flight: checks status, availability, and buffer conflicts; returns `RescheduleValidation` |
 | `validateBreakBlock` | `(block, existingBookings)` | Check a break/block against active bookings; returns `{ valid, conflictingBookings }` |
-| `breakBlockToOverride` | `(block, providerTimezone?)` | Convert a `BreakBlockInput` to an `AvailabilityOverrideInput` ready for DB storage; defaults timezone to `"UTC"` — always pass the provider's actual timezone |
-| `resolveKioskProviders` | `(providers, visibleIds?)` | Annotate each provider with `visible: true/false`; if `visibleIds` is omitted, all providers are visible |
+| `breakBlockToOverride` | `(block, providerTimezone?)` | Convert a `BreakBlockInput` to an `AvailabilityOverrideInput` ready for DB storage; defaults timezone to `"UTC"` — always pass the provider's actual timezone. Covers one block of up to a day per call: throws `RangeError` for a longer one or one that does not end after it starts. A `recurring` block logs a warning, because only its own date is blocked |
+| `resolveKioskProviders` | `(providers, visibleIds?)` | Annotate each provider with `visible: true/false`; if `visibleIds` is omitted or empty, all providers are visible |
 
 ### `RescheduleValidation` reasons
 
@@ -488,13 +559,14 @@ const providers = resolveKioskProviders(allProviders, ["prov-1", "prov-2"]);
 | `"outside_availability"` | Proposed slot is not within the provider's availability rules |
 | `"blocked_date"` | An override marks the date as unavailable |
 | `"invalid_status"` | The booking's current status does not permit rescheduling |
+| `"invalid_range"` | The new end is not after the new start |
 
 ---
 
 ## Error Classes
 
-All error classes carry a `code` string property that can be used for programmatic
-error handling without string-matching the message.
+Most error classes carry a `code` string property for programmatic error handling
+without string-matching the message. For those without one, use `instanceof` or `name`.
 
 ```typescript
 import {
@@ -525,17 +597,17 @@ import {
 |---|---|---|---|
 | `BookingConflictError` | `BOOKING_CONFLICT` | — | DB `EXCLUDE` constraint fires; slot was taken by a concurrent booking |
 | `ResourceUnavailableError` | `RESOURCE_UNAVAILABLE` | `reason: "no_capacity" \| "no_matching_type" \| "all_booked"` | No resource can be assigned to the booking |
-| `SerializationRetryExhaustedError` | `SERIALIZATION_RETRY_EXHAUSTED` | — | All serializable-transaction retries failed (SQLSTATE 40001 × 3) |
+| `SerializationRetryExhaustedError` | `SERIALIZATION_RETRY_EXHAUSTED` | — | All serializable-transaction retries failed (SQLSTATE 40001 or 40P01) |
 | `UnauthorizedError` | `UNAUTHORIZED` | `statusCode: 401` | Request carries no valid session or token |
 | `ForbiddenError` | `FORBIDDEN` | `statusCode: 403` | Session exists but user lacks permission for the resource |
 | `InvalidRRuleError` | `INVALID_RRULE` | — | `parseRecurrence` receives a malformed or unsupported RRULE string |
 | `InvalidTimezoneError` | `INVALID_TIMEZONE` | — | An unrecognised IANA timezone identifier is passed to a timezone utility |
-| `EventTypeValidationError` | `EVENT_TYPE_VALIDATION` | — | `validateEventType` finds invalid or conflicting event type configuration |
-| `PaymentValidationError` | `PAYMENT_VALIDATION` | — | Cancellation policy or payment config fails validation |
-| `EmbedConfigError` | `EMBED_CONFIG` | — | `validateEmbedConfig` rejects invalid embed configuration |
-| `RoutingFormValidationError` | `ROUTING_FORM_VALIDATION` | — | `validateRoutingForm` or `validateRoutingResponses` fails |
-| `SeatError` | `SEAT_ERROR` | — | Seat reservation violates capacity constraints |
-| `RecurringBookingError` | `RECURRING_BOOKING` | — | Recurring series configuration or occurrence generation fails |
-| `WalkInsDisabledError` | `WALK_INS_DISABLED` | — | Walk-in is attempted while provider's `acceptingWalkIns` flag is `false` |
-| `QueueEntryNotFoundError` | `QUEUE_ENTRY_NOT_FOUND` | — | Referenced walk-in queue entry ID does not exist |
+| `EventTypeValidationError` | `EVENT_TYPE_VALIDATION` | `field: string` | `validateEventType` finds invalid or conflicting event type configuration |
+| `PaymentValidationError` | — | — | Cancellation policy, amount, or currency fails validation |
+| `EmbedConfigError` | — | — | `validateEmbedConfig` rejects invalid embed configuration |
+| `RoutingFormValidationError` | — | `field?: string` | `validateRoutingForm` or `validateRoutingResponses` fails |
+| `SeatError` | — | — | Seat reservation violates capacity constraints |
+| `RecurringBookingError` | — | — | Recurring series configuration or occurrence generation fails |
+| `WalkInsDisabledError` | `WALK_INS_DISABLED` | — | For your code to throw when a provider does not accept walk-ins |
+| `QueueEntryNotFoundError` | `QUEUE_ENTRY_NOT_FOUND` | — | For your code to throw when a queue entry ID does not exist |
 | `InvalidQueueTransitionError` | `INVALID_QUEUE_TRANSITION` | — | `validateQueueTransition` called with a disallowed `from → to` pair |

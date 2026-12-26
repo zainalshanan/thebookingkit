@@ -13,6 +13,29 @@ import { Aside } from '@astrojs/starlight/components';
 
 All notable changes to The Booking Kit will be documented in this file.
 
+## 0.6.0 (2026-12-27)
+
+A full audit of every package. All packages move to 0.6.0 together.
+
+### Before you upgrade
+
+- **Postgres:** push the schema, then run `npx -p @thebookingkit/db thebookingkit-db-migrate` at a quiet time. The SQL migrations were missing from earlier npm releases, so check that `bookings_no_overlap` exists: without it, the database does not prevent double-booking. Then repeat past GDPR erasures. See [Migrations](/database/migrations/).
+- **Every-other-week rules** without `DTSTART` or `validFrom` may change which week is "on". They used to open every week. Add a start date to choose.
+- **Unequal buffers:** the larger of `bufferBefore` and `bufferAfter` now applies on both sides of a booking, so fewer slots may be offered.
+- **Notification senders** throw when delivery fails, so your job runner can retry.
+- **Webhooks in multi-tenant apps:** pass `organizationId` to `matchWebhookSubscriptions`.
+- **CLI:** the command is `npx @thebookingkit/cli`. Do not run `npx thebookingkit`; that is not our package.
+
+### Fixes
+
+- **Slots** (`core`): a slot is accepted exactly when it is offered. Corrects DST days, overnight hours, partial-day blocks, replacement hours and recurring rules.
+- **D1** (`d1`): new `updateBookingIfFree` guards moving and re-activating bookings. The booking lock no longer mistakes some database errors for a busy slot.
+- **Postgres** (`db`): migrations ship in the package and run in one transaction. `anonymize_customer()` now covers logs and metadata.
+- **Payments** (`server`): a retried cancellation cannot refund twice, and Stripe webhooks refuse to run without a secret.
+- **Security** (`server`): stricter private-address checks for webhook URLs, unknown `requiredRole` values are denied, and invalid expiry dates no longer mean "never expires".
+- **CLI** (`cli`): `add` works on Windows and produces code that compiles, and `migrate` now runs the migrations.
+- **Components:** `PaymentGate` requires `onConfirmPayment` and cannot report success before a payment is confirmed. Currency, timezone, double-submit and accessibility fixes throughout. Copied components do not change until you update them.
+
 ## 0.5.0 (2026-10-13)
 
 Dependency and correctness release. All packages move to 0.5.0 together.

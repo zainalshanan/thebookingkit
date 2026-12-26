@@ -1,11 +1,11 @@
 ---
 title: UI Components Overview
-description: 31 copy-paste React components following the shadcn/ui convention.
+description: 32 copy-paste React components following the shadcn/ui convention.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
-The Booking Kit provides **31 React components** and **2 hooks** built on shadcn/ui, react-day-picker, react-big-calendar, and react-hook-form. Following the shadcn/ui convention, you **copy the source code** into your project and own it completely.
+The Booking Kit provides **32 React components** and **2 hooks**. Following the shadcn/ui convention, you **copy the source code** into your project and own it completely. The calendars use react-day-picker and react-big-calendar, and most forms use react-hook-form.
 
 <Aside type="tip">
   Every component page includes the full source code. Copy it directly or use the CLI.
@@ -15,16 +15,19 @@ The Booking Kit provides **31 React components** and **2 hooks** built on shadcn
 
 ```bash
 # Add a single component
-npx thebookingkit add booking-calendar
+npx @thebookingkit/cli add booking-calendar
 
 # Add multiple components
-npx thebookingkit add booking-calendar time-slot-picker booking-questions
+npx @thebookingkit/cli add booking-calendar time-slot-picker booking-questions
 
-# List all available components
-npx thebookingkit list
+# Add a hook
+npx @thebookingkit/cli add use-availability
+
+# List everything you can add
+npx @thebookingkit/cli list
 ```
 
-The CLI copies the component source file into your project and installs any required npm dependencies.
+The CLI writes the source file to `src/components/thebookingkit/` together with every file it imports, and prints the `npm install` command for the packages it needs. It does not install them for you. See the [CLI reference](/api-reference/cli) for the options.
 
 ## Manual Installation
 
@@ -38,6 +41,8 @@ cp registry/ui/src/components/booking-calendar.tsx src/components/thebookingkit/
 cp registry/ui/src/utils/cn.ts src/components/thebookingkit/utils/
 ```
 
+Then correct the relative imports, because the components sit one folder deeper in the repository: `"../utils/cn.js"` becomes `"./utils/cn"`. The CLI does this for you. Also copy any other file the component imports, such as `kiosk-calendar.css` or `utils/currency.ts`.
+
 ## Dependencies
 
 Components depend on these npm packages:
@@ -46,20 +51,26 @@ Components depend on these npm packages:
 |---|---|
 | `react-day-picker` | BookingCalendar |
 | `react-big-calendar` | AdminScheduleView, KioskCalendar |
-| `react-hook-form` | BookingQuestions, ManualBookingForm, WorkflowBuilder, ProviderAuth, RoutingForm |
-| `date-fns` | Date formatting across multiple components |
-| `@thebookingkit/core` | Hooks (useAvailability, useProvider) |
+| `react-hook-form` | BookingQuestions, BreakBlockForm, ManualBookingForm, ProviderAuth, RoutingForm, WalkInEntryForm |
+| `date-fns` | AdminScheduleView, BookingCalendar, KioskCalendar |
+| `@thebookingkit/core` | `useAvailability`, and the types of BookingConfirmation, BookingQuestions, and TimeSlotPicker |
 
 ## Customization
 
 All components accept `className` and `style` props. They use the `cn()` utility for class merging (compatible with Tailwind CSS) and a `tbk-` CSS prefix to avoid collisions:
 
 ```tsx
-<BookingCalendar
-  className="rounded-lg shadow-md"
-  style={{ maxWidth: 400 }}
-  {...otherProps}
-/>
+import { BookingCalendar } from "@/components/thebookingkit/booking-calendar";
+
+export function StyledCalendar({ onSelect }: { onSelect: (date: Date) => void }) {
+  return (
+    <BookingCalendar
+      className="rounded-lg shadow-md"
+      style={{ maxWidth: 400 }}
+      onSelect={onSelect}
+    />
+  );
+}
 ```
 
 ---
@@ -121,14 +132,14 @@ All components accept `className` and `style` props. They use the `cn()` utility
 
 | Component | Description |
 |---|---|
-| [KioskCalendar](/components/kiosk-calendar) | Multi-provider day/week calendar view |
+| [KioskCalendar](/components/kiosk-calendar) | Multi-provider calendar with day, 3-day, and week views |
 | [KioskSettingsPanel](/components/kiosk-settings-panel) | Kiosk display configuration |
-| [KioskShell](/components/kiosk-shell) | Full-screen kiosk shell with provider tabs |
+| [KioskShell](/components/kiosk-shell) | Full-screen kiosk wrapper with PIN lock, auto-lock, and screen wake lock |
 | [BreakBlockForm](/components/break-block-form) | Break/block-off period form |
 
 ## Hooks
 
 | Hook | Description |
 |---|---|
-| `useAvailability` | Fetches and caches available slots from API |
-| `useProvider` | Fetches provider profile and settings |
+| `useAvailability` | Fetches the available slots of a day from your API |
+| `useProvider` | Fetches the signed-in provider's profile and signs them out |

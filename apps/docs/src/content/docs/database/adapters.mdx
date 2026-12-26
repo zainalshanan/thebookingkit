@@ -3,7 +3,21 @@ title: Adapters
 description: Pluggable interfaces for auth, email, calendar, jobs, payments, and more.
 ---
 
-The Booking Kit uses the adapter pattern to abstract external dependencies. Each adapter is a TypeScript interface — implement it for your preferred provider.
+The Booking Kit uses the adapter pattern to abstract external dependencies. Each adapter is a TypeScript interface, exported from `@thebookingkit/server` — implement it for your preferred provider.
+
+:::note[What ships and what you write]
+Only the Stripe payment adapter is included. There is no built-in adapter for auth, email, calendar, jobs, SMS, or encryption: for those, The Booking Kit defines the interface and you write the implementation. This page has a working example of each.
+:::
+
+| Interface | Included implementation | Example on this page |
+|---|---|---|
+| [`AuthAdapter`](#authadapter) | None | Auth.js, Supabase |
+| [`EmailAdapter`](#emailadapter) | None | SendGrid |
+| [`CalendarAdapter`](#calendaradapter) | None | Google Calendar |
+| [`JobAdapter`](#jobadapter) | None | See [Background Jobs](/deployment/background-jobs/) |
+| [`PaymentAdapter`](#paymentadapter) | `StripePaymentAdapter` | Stripe |
+| [`StorageAdapter`](#storageadapter) | None | AES-256-GCM |
+| [`SmsAdapter`](#smsadapter) | None | Twilio |
 
 ## Available adapters
 
@@ -11,19 +25,36 @@ The Booking Kit uses the adapter pattern to abstract external dependencies. Each
 
 ```typescript
 interface AuthAdapter {
+  /** The signed-in user, or null */
+  getCurrentUser(request: Request): Promise<AuthUser | null>;
+  /** The session, or null */
   getSession(request: Request): Promise<AuthSession | null>;
-  getUser(userId: string): Promise<AuthUser | null>;
+  /** Verify a Bearer token. Return null if tokens are not supported */
+  verifyToken(token: string): Promise<AuthUser | null>;
+}
+
+interface AuthUser {
+  id: string;
+  email: string;
+  name?: string;
+  role?: "admin" | "provider" | "member" | "customer";
+}
+
+interface AuthSession {
+  user: AuthUser;
+  expires: Date;
 }
 ```
 
-**Default:** NextAuth.js 5.x
-**Alternatives:** Supabase Auth, Clerk, Lucia, custom JWT
+[`withAuth`](/api-reference/server/) calls `getCurrentUser` first, then `verifyToken` if there is an `Authorization: Bearer` header. A user without a `role` counts as a `customer`.
 
 ### EmailAdapter
 
 ```typescript
 interface EmailAdapter {
-  sendEmail(options: SendEmailOptions): Promise<EmailResult>;
+  send(options: SendEmailOptions): Promise<EmailResult>;
+  sendBatch(emails: SendEmailOptions[]): Promise<EmailResult[]>;
+  getDeliveryStatus?(messageId: string): Promise<EmailDeliveryStatus>;
 }
 
 interface SendEmailOptions {
@@ -33,38 +64,74 @@ interface SendEmailOptions {
   text?: string;
   from?: string;
   replyTo?: string;
+  headers?: Record<string, string>;
   attachments?: EmailAttachment[];
+  tags?: Record<string, string>;
+  /** The same on every attempt at the same email */
+  idempotencyKey?: string;
+}
+
+interface EmailAttachment {
+  filename: string;
+  /** Raw content, not base64 */
+  content: string | Buffer;
+  contentType?: string;
+}
+
+interface EmailResult {
+  success: boolean;
+  messageId?: string;
+  error?: string;
 }
 ```
 
-**Default:** Resend
-**Alternatives:** SendGrid, AWS SES, Postmark, Nodemailer
+The notification functions do not set `from`, so your adapter must supply a default sender. They throw when `send` returns `success: false`, so that a job runner can retry. If your provider accepts an idempotency key (Resend does), pass `idempotencyKey` on, so that a retry does not send the same email twice.
 
 ### CalendarAdapter
 
 ```typescript
 interface CalendarAdapter {
   createEvent(options: CalendarEventOptions): Promise<CalendarEventResult>;
-  updateEvent(eventId: string, options: CalendarEventOptions): Promise<CalendarEventResult>;
+  updateEvent(eventId: string, options: Partial<CalendarEventOptions>): Promise<CalendarEventResult>;
   deleteEvent(eventId: string): Promise<void>;
-  getConflicts(start: Date, end: Date): Promise<CalendarConflict[]>;
+  /** Busy periods between two times */
+  getConflicts(timeMin: Date, timeMax: Date): Promise<CalendarConflict[]>;
+}
+
+interface CalendarEventOptions {
+  title: string;
+  description?: string;
+  startsAt: Date;
+  endsAt: Date;
+  location?: string;
+  attendees?: string[];
+  timezone?: string;
+  bookingId?: string;
+}
+
+interface CalendarEventResult {
+  eventId: string;
+  eventUrl?: string;
+}
+
+interface CalendarConflict {
+  start: Date;
+  end: Date;
 }
 ```
-
-**Default:** Google Calendar (OAuth)
-**Alternatives:** Microsoft Outlook, CalDAV
 
 ### JobAdapter
 
 ```typescript
 interface JobAdapter {
-  enqueue(jobName: string, payload: unknown, options?: { delay?: number }): Promise<void>;
-  scheduleAt(jobName: string, payload: unknown, runAt: Date): Promise<void>;
+  enqueue<T>(jobName: string, payload: T): Promise<void>;
+  /** Returns an ID for `cancel` */
+  schedule<T>(jobName: string, payload: T, runAt: Date): Promise<string>;
+  cancel(jobId: string): Promise<void>;
 }
 ```
 
-**Default:** Inngest 3.x
-**Alternatives:** Trigger.dev, BullMQ, Vercel Cron, pg-boss
+[Background Jobs](/deployment/background-jobs/) has implementations for Inngest and BullMQ.
 
 ### PaymentAdapter
 
@@ -72,15 +139,43 @@ interface JobAdapter {
 interface PaymentAdapter {
   createPaymentIntent(options: CreatePaymentIntentOptions): Promise<CreatePaymentIntentResult>;
   createSetupIntent(options: CreateSetupIntentOptions): Promise<CreateSetupIntentResult>;
-  capturePayment(paymentIntentId: string): Promise<CaptureResult>;
-  refundPayment(paymentIntentId: string, amountCents?: number): Promise<RefundResult>;
+  capturePaymentIntent(
+    paymentIntentId: string,
+    amountCents?: number,
+    connectedAccountId?: string,
+  ): Promise<CaptureResult>;
+  cancelPaymentIntent(paymentIntentId: string, connectedAccountId?: string): Promise<void>;
+  refund(
+    paymentIntentId: string,
+    amountCents?: number,
+    connectedAccountId?: string,
+    idempotencyKey?: string,
+  ): Promise<RefundResult>;
+  createConnectOnboardingUrl(options: {
+    returnUrl: string;
+    refreshUrl: string;
+    connectedAccountId?: string;
+  }): Promise<string>;
+  disconnectAccount(connectedAccountId: string): Promise<void>;
 }
 ```
 
-**Default:** Stripe
-**Alternatives:** Implement for your payment provider
+**Included:** `StripePaymentAdapter`. Install `stripe` and pass in your own client:
+
+```typescript
+import Stripe from "stripe";
+import { StripePaymentAdapter } from "@thebookingkit/server";
+
+export const paymentAdapter = new StripePaymentAdapter({
+  stripe: new Stripe(process.env.STRIPE_SECRET_KEY!),
+});
+```
+
+See [Payments](/features/payments) for full details.
 
 ### StorageAdapter
+
+Encrypts secrets before you store them, such as calendar OAuth tokens.
 
 ```typescript
 interface StorageAdapter {
@@ -89,19 +184,24 @@ interface StorageAdapter {
 }
 ```
 
-**Default:** Env var encryption key (AES-256)
-**Alternatives:** HashiCorp Vault, AWS KMS, Azure Key Vault
-
 ### SmsAdapter
 
 ```typescript
 interface SmsAdapter {
-  sendSms(options: SendSmsOptions): Promise<SmsResult>;
+  send(options: SendSmsOptions): Promise<SmsResult>;
+}
+
+interface SendSmsOptions {
+  to: string;
+  body: string;
+  from?: string;
+}
+
+interface SmsResult {
+  messageId: string;
+  status: "queued" | "sent" | "delivered" | "failed";
 }
 ```
-
-**Default:** Not implemented (optional)
-**Alternatives:** Twilio, MessageBird, Vonage
 
 ## Database Adapters
 
@@ -112,28 +212,31 @@ While The Booking Kit is built for PostgreSQL, it provides specialized adapters 
 Cloudflare D1 requires special handling for date storage and concurrency. This package provides:
 
 - **Canonical Date Encoding**: SQLite has no native timestamp type. `D1DateCodec` ensures all dates are stored as sortable UTC-Z strings.
-- **Atomic Booking Guard**: Since SQLite lacks `EXCLUDE` constraints, `insertBookingIfFree()` performs the overlap check and the INSERT in a single SQL statement — concurrent requests cannot interleave, so no two bookings written through it can overlap. Writes that bypass it entirely are covered by the optional `BOOKINGS_UNIQUE_SLOT_DDL` index.
+- **Atomic Booking Guard**: Since SQLite lacks `EXCLUDE` constraints, `insertBookingIfFree()` performs the overlap check and the INSERT in a single SQL statement — concurrent requests cannot interleave, so no two bookings written through it can overlap. `updateBookingIfFree()` does the same for moving a booking. Writes that bypass them are partly covered by the optional `BOOKINGS_UNIQUE_SLOT_DDL` index, which rejects a second booking with the same start time.
 - **Advisory Locking**: `D1BookingLock` adds fencing-token mutexes to keep contention low and produce friendly errors. It is defence in depth, not the guarantee.
 - **Schedule Adapters**: Utilities to intersect personal and location schedules into RRULE windows.
 
 ```typescript
-import { insertBookingIfFree } from "@thebookingkit/d1";
+import { insertBookingIfFree, type GuardDb } from "@thebookingkit/d1";
 
-// The overlap check and the INSERT are one atomic statement — no lock required
-const { inserted } = await insertBookingIfFree(db, {
-  id: crypto.randomUUID(),
-  provider_id: providerId,
-  starts_at: slot.startTime,
-  ends_at: slot.endTime,
-  status: "confirmed",
-});
+async function book(guardDb: GuardDb, providerId: string, startTime: string, endTime: string) {
+  // The overlap check and the INSERT are one atomic statement — no lock required
+  const { inserted } = await insertBookingIfFree(guardDb, {
+    id: crypto.randomUUID(),
+    provider_id: providerId,
+    starts_at: startTime,
+    ends_at: endTime,
+    status: "confirmed",
+  });
 
-if (!inserted) {
-  return Response.json({ error: "Slot just taken" }, { status: 409 });
+  if (!inserted) {
+    return Response.json({ error: "Slot just taken" }, { status: 409 });
+  }
+  return Response.json({ ok: true });
 }
 ```
 
-See the [D1 API reference](/api-reference/d1/) for buffer time, rescheduling, resource-scoped bookings, and the optional schema-level unique index.
+See the [D1 API reference](/api-reference/d1/) for how to build a `GuardDb`, buffer time, rescheduling, resource-scoped bookings, and the optional schema-level unique index.
 
 ## Implementing an adapter
 
@@ -141,99 +244,219 @@ See the [D1 API reference](/api-reference/d1/) for buffer time, rescheduling, re
 
 ```typescript
 import sgMail from "@sendgrid/mail";
-import type { EmailAdapter } from "@thebookingkit/core";
+import type { EmailAdapter, EmailResult, SendEmailOptions } from "@thebookingkit/server";
+
+sgMail.setApiKey(process.env.SENDGRID_API_KEY!);
+
+async function send(options: SendEmailOptions): Promise<EmailResult> {
+  try {
+    const [response] = await sgMail.send({
+      to: options.to,
+      from: options.from ?? "bookings@example.com",
+      subject: options.subject,
+      html: options.html,
+      text: options.text,
+      replyTo: options.replyTo,
+      headers: options.headers,
+      attachments: options.attachments?.map((file) => ({
+        filename: file.filename,
+        content: Buffer.from(file.content).toString("base64"), // SendGrid wants base64
+        type: file.contentType,
+      })),
+    });
+    return { success: true, messageId: response.headers["x-message-id"] };
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : "Unknown error",
+    };
+  }
+}
 
 export const sendGridEmailAdapter: EmailAdapter = {
-  async sendEmail(options) {
-    sgMail.setApiKey(process.env.SENDGRID_API_KEY!);
-
-    try {
-      const [response] = await sgMail.send({
-        to: options.to,
-        from: options.from || "bookings@example.com",
-        subject: options.subject,
-        html: options.html,
-        text: options.text,
-        replyTo: options.replyTo,
-      });
-
-      return {
-        messageId: response.headers["x-message-id"] as string,
-        status: "sent" as const,
-      };
-    } catch (error) {
-      console.error("SendGrid error:", error);
-      return {
-        status: "failed" as const,
-        error: error instanceof Error ? error.message : "Unknown error",
-      };
-    }
-  },
+  send,
+  sendBatch: (emails) => Promise.all(emails.map(send)),
 };
 ```
+
+### Auth adapter with Auth.js (NextAuth.js 5)
+
+`@/lib/auth` is the file where you call `NextAuth()`:
+
+```typescript
+import { auth } from "@/lib/auth";
+import type { AuthAdapter, AuthSession } from "@thebookingkit/server";
+
+async function getSession(): Promise<AuthSession | null> {
+  const session = await auth();
+  if (!session?.user?.id || !session.user.email) return null;
+
+  return {
+    user: {
+      id: session.user.id,
+      email: session.user.email,
+      name: session.user.name ?? undefined,
+      // Set `role` here if you store one. Without it, the user is a customer
+    },
+    expires: new Date(session.expires),
+  };
+}
+
+export const authJsAdapter: AuthAdapter = {
+  getSession,
+  getCurrentUser: async () => (await getSession())?.user ?? null,
+  verifyToken: async () => null, // no Bearer tokens
+};
+```
+
+Auth.js includes `user.id` in the session only if you add it in your `session` callback.
 
 ### Auth adapter with Supabase
 
 ```typescript
 import { createClient } from "@supabase/supabase-js";
-import type { AuthAdapter, AuthSession, AuthUser } from "@thebookingkit/core";
+import type { AuthAdapter, AuthUser } from "@thebookingkit/server";
 
 const supabase = createClient(
   process.env.SUPABASE_URL!,
-  process.env.SUPABASE_ANON_KEY!
+  process.env.SUPABASE_ANON_KEY!,
 );
 
+async function verifyToken(token: string): Promise<AuthUser | null> {
+  const { data, error } = await supabase.auth.getUser(token);
+  if (error || !data.user?.email) return null;
+
+  return {
+    id: data.user.id,
+    email: data.user.email,
+    // Read the role from app_metadata. Users can edit user_metadata themselves
+    role: data.user.app_metadata?.role,
+  };
+}
+
+async function getCurrentUser(request: Request): Promise<AuthUser | null> {
+  const token = request.headers.get("authorization")?.replace(/^Bearer +/i, "");
+  return token ? verifyToken(token) : null;
+}
+
 export const supabaseAuthAdapter: AuthAdapter = {
-  async getSession(request: Request): Promise<AuthSession | null> {
-    const token = request.headers.get("authorization")?.split("Bearer ")[1];
-    if (!token) return null;
-
-    const { data, error } = await supabase.auth.getUser(token);
-    if (error || !data.user) return null;
-
-    return {
-      userId: data.user.id,
-      email: data.user.email!,
-      role: "user",
-    };
-  },
-
-  async getUser(userId: string): Promise<AuthUser | null> {
-    const { data, error } = await supabase.auth.admin.getUserById(userId);
-    if (error || !data.user) return null;
-
-    return {
-      id: data.user.id,
-      email: data.user.email!,
-      name: data.user.user_metadata?.name,
-    };
+  verifyToken,
+  getCurrentUser,
+  async getSession(request) {
+    const user = await getCurrentUser(request);
+    // Supabase access tokens last one hour by default
+    return user ? { user, expires: new Date(Date.now() + 60 * 60 * 1000) } : null;
   },
 };
 ```
 
-### Job adapter with Trigger.dev
+### Calendar adapter with Google Calendar
+
+`auth` is an OAuth client that holds the provider's refresh token. Create one adapter per provider:
 
 ```typescript
-import { TriggerClient, eventTrigger } from "@trigger.dev/sdk/v3";
-import type { JobAdapter } from "@thebookingkit/core";
+import { google } from "googleapis";
+import type { CalendarAdapter, CalendarEventOptions } from "@thebookingkit/server";
 
-const client = new TriggerClient({ id: "booking-kit" });
+const when = (date: Date | undefined, timeZone?: string) =>
+  date && { dateTime: date.toISOString(), timeZone };
 
-export const triggerJobAdapter: JobAdapter = {
-  async enqueue(jobName: string, payload: unknown, options?: { delay?: number }) {
-    await client.sendEvent({
-      name: jobName,
-      payload,
-      timestamp: new Date(Date.now() + (options?.delay || 0)),
-    });
+const toGoogleEvent = (options: Partial<CalendarEventOptions>) => ({
+  summary: options.title,
+  description: options.description,
+  location: options.location,
+  start: when(options.startsAt, options.timezone),
+  end: when(options.endsAt, options.timezone),
+  attendees: options.attendees?.map((email) => ({ email })),
+});
+
+export function googleCalendarAdapter(
+  auth: InstanceType<typeof google.auth.OAuth2>,
+  calendarId = "primary",
+): CalendarAdapter {
+  const calendar = google.calendar({ version: "v3", auth });
+
+  return {
+    async createEvent(options) {
+      const { data } = await calendar.events.insert({
+        calendarId,
+        requestBody: toGoogleEvent(options),
+      });
+      return { eventId: data.id!, eventUrl: data.htmlLink ?? undefined };
+    },
+    async updateEvent(eventId, options) {
+      const { data } = await calendar.events.patch({
+        calendarId,
+        eventId,
+        requestBody: toGoogleEvent(options),
+      });
+      return { eventId: data.id!, eventUrl: data.htmlLink ?? undefined };
+    },
+    async deleteEvent(eventId) {
+      await calendar.events.delete({ calendarId, eventId });
+    },
+    async getConflicts(timeMin, timeMax) {
+      const { data } = await calendar.freebusy.query({
+        requestBody: {
+          timeMin: timeMin.toISOString(),
+          timeMax: timeMax.toISOString(),
+          items: [{ id: calendarId }],
+        },
+      });
+      return (data.calendars?.[calendarId]?.busy ?? []).map((period) => ({
+        start: new Date(period.start!),
+        end: new Date(period.end!),
+      }));
+    },
+  };
+}
+```
+
+### Storage adapter with AES-256-GCM
+
+`ENCRYPTION_KEY` holds 32 random bytes in hex. Create one with `openssl rand -hex 32`:
+
+```typescript
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import type { StorageAdapter } from "@thebookingkit/server";
+
+const key = Buffer.from(process.env.ENCRYPTION_KEY!, "hex");
+
+export const aesStorageAdapter: StorageAdapter = {
+  async encrypt(plaintext) {
+    const iv = randomBytes(12); // never reuse an IV with the same key
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    const data = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), data]).toString("base64");
   },
-
-  async scheduleAt(jobName: string, payload: unknown, runAt: Date) {
-    await client.sendEvent({
-      name: jobName,
-      payload,
-      timestamp: runAt,
+  async decrypt(ciphertext) {
+    const buffer = Buffer.from(ciphertext, "base64");
+    const decipher = createDecipheriv("aes-256-gcm", key, buffer.subarray(0, 12), {
+      authTagLength: 16,
     });
+    decipher.setAuthTag(buffer.subarray(12, 28));
+    return decipher.update(buffer.subarray(28), undefined, "utf8") + decipher.final("utf8");
+  },
+};
+```
+
+### SMS adapter with Twilio
+
+```typescript
+import twilio from "twilio";
+import type { SmsAdapter } from "@thebookingkit/server";
+
+const client = twilio(process.env.TWILIO_ACCOUNT_SID!, process.env.TWILIO_AUTH_TOKEN!);
+
+export const twilioSmsAdapter: SmsAdapter = {
+  async send(options) {
+    const message = await client.messages.create({
+      to: options.to,
+      from: options.from ?? process.env.TWILIO_FROM_NUMBER!,
+      body: options.body,
+    });
+    // Twilio accepts the message now and delivers it later
+    return { messageId: message.sid, status: "queued" };
   },
 };
 ```
@@ -248,24 +471,36 @@ import { sendGridEmailAdapter } from "@/adapters/email";
 
 // Email will be sent via SendGrid
 await sendConfirmationEmail(
-  bookingPayload,
-  sendGridEmailAdapter
+  {
+    bookingId: "booking-uuid",
+    eventTitle: "Consultation",
+    providerName: "Dr. Smith",
+    providerEmail: "smith@example.com",
+    customerName: "Jane Doe",
+    customerEmail: "jane@example.com",
+    startsAt: "2026-03-10T14:00:00.000Z",
+    endsAt: "2026-03-10T14:30:00.000Z",
+    timezone: "America/New_York",
+  },
+  sendGridEmailAdapter,
 );
 ```
 
 ### Adapter composition for testing
 
 ```typescript
-import type { EmailAdapter } from "@thebookingkit/core";
+import { sendConfirmationEmail } from "@thebookingkit/server";
+import type { EmailAdapter, SendEmailOptions } from "@thebookingkit/server";
 
-// Mock adapter for testing
+// Mock adapter that records what would be sent
+const sent: SendEmailOptions[] = [];
 const mockEmailAdapter: EmailAdapter = {
-  async sendEmail(options) {
-    console.log(`[MOCK] Sending email to ${options.to}: ${options.subject}`);
-    return {
-      messageId: "mock-" + Date.now(),
-      status: "sent" as const,
-    };
+  async send(options) {
+    sent.push(options);
+    return { success: true, messageId: `mock-${sent.length}` };
+  },
+  async sendBatch(emails) {
+    return Promise.all(emails.map((email) => this.send(email)));
   },
 };
 
@@ -273,7 +508,7 @@ const mockEmailAdapter: EmailAdapter = {
 describe("Booking confirmation", () => {
   it("sends confirmation email", async () => {
     await sendConfirmationEmail(bookingData, mockEmailAdapter);
-    // Email was logged to console for verification
+    expect(sent[0].to).toBe(bookingData.customerEmail);
   });
 });
 ```

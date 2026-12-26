@@ -3,11 +3,13 @@ title: "CLI Reference"
 description: "Complete reference for the @thebookingkit/cli command-line tool — scaffold configs, add components, run migrations, and check your setup."
 ---
 
-The Booking Kit CLI scaffolds project files, manages copy-paste UI components from the registry, and provides health-check utilities.
+The Booking Kit CLI scaffolds project files, manages copy-paste UI components from the registry, applies the custom SQL migrations, and checks your setup.
 
 ```bash
-npx thebookingkit <command> [arguments] [flags]
+npx @thebookingkit/cli <command> [arguments] [flags]
 ```
+
+Always use the scoped name, `@thebookingkit/cli`. It needs Node.js 22.12 or later.
 
 All commands are run from your project root (the directory containing `package.json`).
 
@@ -20,63 +22,59 @@ All commands are run from your project root (the directory containing `package.j
 Scaffold the required project files to get started with The Booking Kit.
 
 ```bash
-npx thebookingkit init [--auth <adapter>] [--jobs <adapter>] [--email <adapter>]
+npx @thebookingkit/cli init [--auth <adapter>] [--jobs <adapter>] [--email <adapter>]
 ```
 
 **What it creates**
 
 | File / Directory | Description |
 |---|---|
-| `thebookingkit.config.ts` | Main configuration file with your chosen adapter wiring |
-| `.env.local` | Environment variable template with all required keys |
-| `src/components/thebookingkit/` | Default directory for installed UI components |
+| `thebookingkit.config.ts` | [Configuration file](#configuration-file) |
+| `.env.local` | Environment variable template for your choices |
+| `src/components/thebookingkit/` | Directory for installed UI components. `components/thebookingkit/` when `app/` or `pages/` is at the project root |
 | `.thebookingkit-manifest.json` | Component manifest tracking installed versions and checksums |
 
-If `.env.local` is not already listed in `.gitignore`, `init` appends it automatically.
+Files that already exist are left alone. If `.env.local` is not already listed in `.gitignore`, `init` appends it automatically.
 
 **Interactive mode**
 
-When no adapter flags are provided and stdin is a TTY, `init` prompts for each adapter interactively:
-
-```
-The Booking Kit — interactive setup
-
-Auth adapter [nextauth, clerk, supabase, lucia] (default: nextauth):
-Job adapter [inngest, trigger, bullmq, none] (default: inngest):
-Email adapter [resend, sendgrid, ses, none] (default: resend):
-```
+When no adapter flags are provided and stdin is a TTY, `init` prompts for each adapter. The choices decide which variables go into `.env.local`. They do not install or generate an adapter: see [Adapters](/database/adapters).
 
 **Non-interactive mode flags**
 
-| Flag | Options | Default | Description |
-|---|---|---|---|
-| `--auth <adapter>` | `nextauth`, `clerk`, `supabase`, `lucia` | `nextauth` | Auth adapter to configure |
-| `--jobs <adapter>` | `inngest`, `trigger`, `bullmq`, `none` | `inngest` | Background job adapter |
-| `--email <adapter>` | `resend`, `sendgrid`, `ses`, `none` | `resend` | Email delivery adapter |
+| Flag | Options | Default |
+|---|---|---|
+| `--auth <adapter>` | `nextauth`, `clerk`, `supabase`, `lucia` | `nextauth` |
+| `--jobs <adapter>` | `inngest`, `trigger`, `bullmq`, `none` | `inngest` |
+| `--email <adapter>` | `resend`, `sendgrid`, `ses`, `none` | `resend` |
 
 **Example — non-interactive CI setup**
 
 ```bash
-npx thebookingkit init --auth clerk --jobs inngest --email resend
+npx @thebookingkit/cli init --auth clerk --jobs inngest --email resend
 ```
 
 **Next steps after `init`**
 
 ```
 1. Update .env.local with your database URL
-2. Run: npx thebookingkit add booking-calendar
-3. Run: npx thebookingkit migrate
+2. Run: npx @thebookingkit/cli add booking-calendar
+3. Create the tables: npm install @thebookingkit/db drizzle-kit, then
+   npx drizzle-kit push --dialect postgresql --schema node_modules/@thebookingkit/db/dist/schema/index.js --url <DATABASE_URL>
+4. Add constraints and triggers: npx @thebookingkit/cli migrate
 ```
 
 ---
 
 ### `add`
 
-Add one or more UI components from the registry to your project. Dependencies are resolved and fetched automatically.
+Add one or more UI components or hooks from the registry to your project.
 
 ```bash
-npx thebookingkit add <components...> [flags]
+npx @thebookingkit/cli add <components...> [flags]
 ```
+
+The CLI also fetches every file a component imports (other components, hooks, `utils/`, CSS) and rewrites the imports to match your components directory.
 
 **Arguments**
 
@@ -88,65 +86,75 @@ npx thebookingkit add <components...> [flags]
 
 | Flag | Default | Description |
 |---|---|---|
-| `-d, --dir <path>` | `src/components/thebookingkit` | Directory to write components into |
-| `-f, --force` | `false` | Overwrite locally modified files |
-| `--registry <url>` | `https://docs.thebookingkit.dev/registry` | Custom registry base URL (must be `https://`) |
+| `-d, --dir <path>` | `componentsDir` from the config | Directory to write components into |
+| `-f, --force` | `false` | Overwrite the named components even if they already exist or were modified |
+| `--registry <url>` | `https://docs.thebookingkit.dev/registry` | Custom registry base URL (`https://`, or `http://localhost` for testing) |
 | `--dry-run` | `false` | Print what would be written without creating any files |
 
-The CLI detects your package manager from lockfiles (`pnpm-lock.yaml`, `yarn.lock`, `bun.lockb`, or `package-lock.json`) and prints the correct install command for npm dependencies.
+A file is skipped when you edited it, or when it was already there and not installed by the CLI. `--force` overwrites the components you name, not the files they depend on.
 
-Components that have been locally modified are skipped unless `--force` is passed. The manifest checksum is used to detect modifications.
+npm dependencies are not installed for you. The CLI prints the install command for the ones missing from `package.json`, using your package manager.
 
 **Examples**
 
 ```bash
 # Add a single component
-npx thebookingkit add booking-calendar
+npx @thebookingkit/cli add booking-calendar
 
 # Add multiple components at once
-npx thebookingkit add booking-calendar time-slot-picker booking-confirmation
+npx @thebookingkit/cli add booking-calendar time-slot-picker booking-confirmation
 
 # Preview without writing
-npx thebookingkit add booking-calendar --dry-run
+npx @thebookingkit/cli add booking-calendar --dry-run
 
 # Overwrite a locally modified component
-npx thebookingkit add booking-calendar --force
+npx @thebookingkit/cli add booking-calendar --force
 
 # Write to a custom directory
-npx thebookingkit add time-slot-picker --dir src/components/ui/booking
+npx @thebookingkit/cli add time-slot-picker --dir src/components/ui/booking
+```
+
+**Example output**
+
+```
+Fetching booking-confirmation...
+  Added src/components/thebookingkit/booking-confirmation.tsx
+  Added src/components/thebookingkit/utils/cn.ts
+  Added src/components/thebookingkit/booking-questions.tsx
+
+Install required dependencies:
+  npm install "react-hook-form@^7.54.0"
 ```
 
 ---
 
 ### `list`
 
-List all components available in the registry, grouped by category.
+List all components and hooks in the registry, grouped by category.
 
 ```bash
-npx thebookingkit list [--category <category>] [--json]
+npx @thebookingkit/cli list [--category <category>] [--json]
 ```
 
 **Flags**
 
 | Flag | Description |
 |---|---|
-| `-c, --category <category>` | Filter output to a single category |
-| `--json` | Output the full registry as a JSON array |
+| `-c, --category <category>` | Filter output to a single category: `customer`, `admin`, `payment`, `routing`, `team`, `embed`, `walk-in`, `kiosk` or `hook` |
+| `--json` | Output the registry as a JSON array |
 
 **Example output**
 
 ```
-BOOKING
-  booking-calendar             Full booking calendar with slot picker
-  time-slot-picker             Standalone time slot grid (depends: booking-calendar)
-  booking-confirmation         Post-booking confirmation screen
+$ npx @thebookingkit/cli list --category payment
 
-ADMIN
-  admin-schedule-view          Provider schedule management view
-  availability-editor          Weekly availability editor
+PAYMENT
+  payment-gate                 Payment form wrapper for Stripe Elements
+  payment-history              Payment history table with filtering and revenue summary
+  event-type-deposit-fields    Fieldset for a fixed or percentage deposit per event type
 
-17 components available
-Run 'npx thebookingkit add <name>' to add a component.
+3 components available
+Run 'npx @thebookingkit/cli add <name>' to add a component.
 ```
 
 ---
@@ -156,33 +164,34 @@ Run 'npx thebookingkit add <name>' to add a component.
 Show which installed components have been locally modified since they were fetched from the registry.
 
 ```bash
-npx thebookingkit diff
+npx @thebookingkit/cli diff
 ```
 
-Reads `.thebookingkit-manifest.json` and compares the stored SHA-256 checksum of each component against the current file content. Reports one of three states per component:
+Compares the checksum in `.thebookingkit-manifest.json` with each file. It does not contact the registry, so it does not tell you about newer versions.
 
 | State | Meaning |
 |---|---|
-| `CLEAN` | File matches the registry checksum |
+| `CLEAN` | File is unchanged since it was installed |
 | `MODIFIED` | File has been edited since it was added |
 | `MISSING` | File was deleted but is still in the manifest |
 
 ```
-  CLEAN     booking-confirmation
   MODIFIED  booking-calendar  (src/components/thebookingkit/booking-calendar.tsx)
-  MISSING   time-slot-picker  (expected at src/components/thebookingkit/time-slot-picker.tsx)
+  CLEAN     utils/cn.ts
+  MISSING   booking-confirmation  (expected at src/components/thebookingkit/booking-confirmation.tsx)
+  CLEAN     booking-questions
 
-3 component(s) checked — 1 modified, 1 missing.
+4 component(s) checked — 1 modified, 1 missing.
 ```
 
 ---
 
 ### `update`
 
-Re-fetch one or more components from the registry, replacing the local file with the latest version.
+Re-fetch components from the registry, replacing the local files with the latest version.
 
 ```bash
-npx thebookingkit update [components...] [flags]
+npx @thebookingkit/cli update [components...] [flags]
 ```
 
 **Arguments**
@@ -199,22 +208,22 @@ npx thebookingkit update [components...] [flags]
 | `--registry <url>` | `https://docs.thebookingkit.dev/registry` | Custom registry base URL |
 | `--dry-run` | `false` | Show what would be updated without writing files |
 
-Locally modified components are skipped unless `--force` is passed. The manifest is updated with the new checksum after each successful update.
+Locally modified components are skipped unless `--force` is passed. Deleted files are installed again. If a download fails, the command exits with code `1`.
 
 **Examples**
 
 ```bash
 # Update all installed components
-npx thebookingkit update
+npx @thebookingkit/cli update
 
 # Update a specific component
-npx thebookingkit update booking-calendar
+npx @thebookingkit/cli update booking-calendar
 
 # Force-update a locally modified component
-npx thebookingkit update booking-calendar --force
+npx @thebookingkit/cli update booking-calendar --force
 
 # Preview updates without writing
-npx thebookingkit update --dry-run
+npx @thebookingkit/cli update --dry-run
 ```
 
 ---
@@ -224,20 +233,17 @@ npx thebookingkit update --dry-run
 Run a health check on your Booking Kit setup and report any configuration problems.
 
 ```bash
-npx thebookingkit doctor
+npx @thebookingkit/cli doctor
 ```
-
-Checks the following and reports `PASS` or `FAIL` for each:
 
 | Check | Hint on failure |
 |---|---|
-| `thebookingkit.config.ts` exists | Run `npx thebookingkit init` |
+| `thebookingkit.config.ts` exists | Run `npx @thebookingkit/cli init` |
 | `@thebookingkit/core` in `package.json` | Run `npm install @thebookingkit/core` |
-| `.thebookingkit-manifest.json` exists | Run `npx thebookingkit init` |
-| Each installed component file is present | Run `npx thebookingkit add <name>` to reinstall |
-| Each installed component checksum is clean | File has local modifications (informational) |
+| `.thebookingkit-manifest.json` exists | Run `npx @thebookingkit/cli init` |
+| Each installed component file is present | Run `npx @thebookingkit/cli add <name>` to reinstall |
 
-Exits with code `1` if any check fails, making it suitable for CI pipelines.
+Local modifications are reported as `INFO`, not as a failure. Exits with code `1` if any check fails, making it suitable for CI pipelines.
 
 ```
 The Booking Kit — doctor
@@ -246,46 +252,50 @@ The Booking Kit — doctor
   PASS  @thebookingkit/core is in package.json
   PASS  .thebookingkit-manifest.json exists
   PASS  booking-calendar file present (src/components/thebookingkit/booking-calendar.tsx)
-  PASS  booking-calendar checksum clean
+  INFO  booking-calendar has local modifications; 'update' skips it unless --force is passed.
 
-5 passed, 0 failed.
+4 passed, 0 failed.
 ```
 
 ---
 
 ### `migrate`
 
-Run pending Booking Kit database migrations.
+Apply the SQL migrations that ship with `@thebookingkit/db`: extensions, exclusion constraints, triggers and functions. Without them, the database does not prevent double bookings.
 
 ```bash
-npx thebookingkit migrate
+npx @thebookingkit/cli migrate
 ```
 
-This command is a guided wrapper. It prints the Drizzle commands needed to apply your schema:
+It runs the migrations of the `@thebookingkit/db` version installed in your project, and reads `DATABASE_URL` from the environment, `.env.local` or `.env`. It is safe to run again.
 
-```
-Migration support requires @thebookingkit/db.
-Run: npx drizzle-kit push
-Or:  npx drizzle-kit migrate
+It does not create the tables. Do that first:
+
+```bash
+npm install @thebookingkit/db drizzle-kit
+npx drizzle-kit push --dialect postgresql \
+  --schema node_modules/@thebookingkit/db/dist/schema/index.js --url "$DATABASE_URL"
 ```
 
-For custom migrations (extensions, exclusion constraints, audit triggers), use `runCustomMigrations` from `@thebookingkit/db` directly.
+:::caution
+A push compares the whole database with the given schema and offers to drop tables it does not know. If your app has tables of its own, re-export `@thebookingkit/db/schema` from your own Drizzle schema instead. See [Migrations](/database/migrations).
+:::
 
 ---
 
 ## Manifest File
 
-The `.thebookingkit-manifest.json` file tracks installed components. It is created by `init` and updated by `add` and `update`. Commit this file to version control so your team can see which component versions are installed.
+The `.thebookingkit-manifest.json` file tracks installed files. It is created by `init` and updated by `add` and `update`. Commit this file to version control so your team can see which component versions are installed.
 
 ```json
 {
-  "version": "0.2.0",
+  "version": "1.0",
   "components": {
     "booking-calendar": {
       "name": "booking-calendar",
-      "kitVersion": "0.2.0",
+      "version": "0.6.0",
       "installedPath": "src/components/thebookingkit/booking-calendar.tsx",
-      "checksum": "a3f2...",
+      "checksum": "97096e3e...",
       "installedAt": "2026-04-04T10:00:00.000Z"
     }
   }
@@ -296,22 +306,19 @@ The `.thebookingkit-manifest.json` file tracks installed components. It is creat
 
 ## Configuration File
 
-`thebookingkit.config.ts` is generated by `init` and wires your chosen adapters together. Example output for the default adapter combination:
+`thebookingkit.config.ts` is generated by `init`. The default output:
 
 ```typescript
-import type { BookingKitConfig } from "@thebookingkit/core";
-
-const config: BookingKitConfig = {
-  auth: {
-    adapter: "nextauth",
-  },
-  jobs: {
-    adapter: "inngest",
-  },
-  email: {
-    adapter: "resend",
-  },
+const config = {
+  databaseUrl: process.env.DATABASE_URL,
+  componentsDir: "src/components/thebookingkit",
+  typesOutput: "src/types/thebookingkit.ts",
+  authAdapter: "nextauth",
+  jobAdapter: "inngest",
+  emailAdapter: "resend",
 };
 
 export default config;
 ```
+
+The CLI reads `componentsDir`. The other fields record your choices; no command and no package reads them yet, and changing them has no effect.

@@ -20,7 +20,6 @@ import {
   getInitialBookingStatus,
   getAutoRejectDeadline,
   isPendingBookingOverdue,
-  CONFIRMATION_TIMEOUT_HOURS,
 } from "@thebookingkit/core";
 
 // Determine initial status based on event type config
@@ -31,6 +30,9 @@ const status = getInitialBookingStatus(eventType.requiresConfirmation);
 const deadline = getAutoRejectDeadline(booking.createdAt);
 // Returns a Date 24 hours after creation (default)
 
+// Both take the timeout in hours as their last argument
+const shortDeadline = getAutoRejectDeadline(booking.createdAt, 2);
+
 // Check if a pending booking has exceeded its deadline
 const overdue = isPendingBookingOverdue(booking.createdAt);
 // Returns true if past the deadline
@@ -38,16 +40,25 @@ const overdue = isPendingBookingOverdue(booking.createdAt);
 
 ## Auto-reject
 
-The default timeout is 24 hours (`CONFIRMATION_TIMEOUT_HOURS = 24`). A background job should run periodically to reject overdue bookings:
+The default timeout is 24 hours (`CONFIRMATION_TIMEOUT_HOURS = 24`). Nothing rejects bookings by itself: run a background job periodically to reject overdue ones.
 
 ```typescript
-// In your job handler (Inngest, BullMQ, etc.)
-const overdueBookings = await findOverduePendingBookings();
+import { isPendingBookingOverdue } from "@thebookingkit/core";
+import { bookings, type Database } from "@thebookingkit/db";
+import { and, eq } from "drizzle-orm";
 
-for (const booking of overdueBookings) {
-  if (isPendingBookingOverdue(booking.createdAt)) {
-    await updateBookingStatus(booking.id, "rejected");
-    await sendRejectionEmail(booking);
+// Call this from your job handler (Inngest, BullMQ, a cron route, etc.)
+export async function rejectOverdueBookings(db: Database) {
+  const pending = await db.select().from(bookings).where(eq(bookings.status, "pending"));
+
+  for (const booking of pending) {
+    if (!isPendingBookingOverdue(booking.createdAt)) continue;
+    await db
+      .update(bookings)
+      .set({ status: "rejected" })
+      // Only while it is still pending: the provider may have just confirmed it
+      .where(and(eq(bookings.id, booking.id), eq(bookings.status, "pending")));
+    // Notify the customer here
   }
 }
 ```
@@ -57,7 +68,13 @@ for (const booking of overdueBookings) {
 Set `requiresConfirmation: true` on the event type:
 
 ```typescript
-await db.update(eventTypes).set({
-  requiresConfirmation: true,
-}).where(eq(eventTypes.id, eventTypeId));
+import { eventTypes, type Database } from "@thebookingkit/db";
+import { eq } from "drizzle-orm";
+
+export async function requireConfirmation(db: Database, eventTypeId: string) {
+  await db
+    .update(eventTypes)
+    .set({ requiresConfirmation: true })
+    .where(eq(eventTypes.id, eventTypeId));
+}
 ```

@@ -34,7 +34,7 @@ const slots = getAvailableSlots(
   rules,                // availability rules
   [],                   // no overrides
   [],                   // no existing bookings
-  {                     // date range (UTC) — Dates must be UTC — use new Date("...Z") or Date.UTC()
+  {                     // date range: use new Date("...Z") or Date.UTC()
     start: new Date("2026-03-09T00:00:00Z"),
     end: new Date("2026-03-14T23:59:59Z"),
   },
@@ -48,17 +48,21 @@ const slots = getAvailableSlots(
 
 console.log(slots[0]);
 // {
-//   startTime: "2026-03-09T14:00:00.000Z",  // UTC
-//   endTime: "2026-03-09T14:30:00.000Z",
+//   startTime: "2026-03-09T13:00:00.000Z",  // UTC
+//   endTime: "2026-03-09T13:30:00.000Z",
 //   localStart: "2026-03-09T09:00:00",      // Eastern
 //   localEnd: "2026-03-09T09:30:00",
 // }
 ```
 
+Slots in the past are left out. Pass `now` in the options to get repeatable results in tests.
+
 ## 3. Check if a specific slot is available
 
 ```typescript
-import { isSlotAvailable } from "@thebookingkit/core";
+import { isSlotAvailable, type BookingInput } from "@thebookingkit/core";
+
+const existingBookings: BookingInput[] = []; // load from your database
 
 const result = isSlotAvailable(
   rules,                                    // availability rules
@@ -113,34 +117,48 @@ const dateRange = {
   end: new Date("2026-03-14T23:59:59Z"),
 };
 
-const slots = getAvailableSlots(rules, overrides, bookings, dateRange, 'America/New_York', { duration: 30 });
+const slotsLeft = getAvailableSlots(rules, overrides, bookings, dateRange, "America/New_York", {
+  duration: 30,
+});
 ```
 
 ## 5. Render the booking UI
 
-Copy the UI components from `registry/ui/src/components/` into your project:
+Copy the UI components into your project with the CLI, and install the packages it lists:
+
+```bash
+npx @thebookingkit/cli add booking-calendar time-slot-picker
+```
 
 ```tsx
-import { BookingCalendar } from "./components/booking-calendar";
-import { TimeSlotPicker } from "./components/time-slot-picker";
+"use client";
 
-function BookingPage() {
-  const [selectedDate, setSelectedDate] = useState<Date | null>(null);
-  const [selectedSlot, setSelectedSlot] = useState<Slot | null>(null);
+import { useState } from "react";
+import { format } from "date-fns";
+import type { Slot } from "@thebookingkit/core";
+import { BookingCalendar } from "@/components/thebookingkit/booking-calendar";
+import { TimeSlotPicker } from "@/components/thebookingkit/time-slot-picker";
+
+export function SlotStep({ slots }: { slots: Slot[] }) {
+  const [selectedDate, setSelectedDate] = useState<Date>();
+  const [selectedSlot, setSelectedSlot] = useState<Slot>();
+
+  // localStart starts with the date in the customer's timezone: "2026-03-09T09:00:00"
+  const days = [...new Set(slots.map((s) => s.localStart.slice(0, 10)))];
 
   return (
     <div>
       <BookingCalendar
-        availableDates={dates}
-        selectedDate={selectedDate}
-        onDateSelect={setSelectedDate}
+        availableDates={days.map((day) => new Date(day))}
+        selected={selectedDate}
+        onSelect={setSelectedDate}
       />
 
       {selectedDate && (
         <TimeSlotPicker
-          slots={slotsForDate}
+          slots={slots.filter((s) => s.localStart.startsWith(format(selectedDate, "yyyy-MM-dd")))}
           selectedSlot={selectedSlot}
-          onSlotSelect={setSelectedSlot}
+          onSelect={setSelectedSlot}
         />
       )}
     </div>
@@ -156,76 +174,48 @@ The example below uses React with `useState`/`useEffect`. The `'use client'` dir
 'use client'; // Next.js App Router only — remove for Remix, Vite, Astro, etc.
 
 import { useState, useEffect } from 'react';
-import { getAvailableSlots, isSlotAvailable } from '@thebookingkit/core';
-import type { AvailabilityRuleInput, Slot } from '@thebookingkit/core';
+import { getAvailableSlots } from '@thebookingkit/core';
+import type { AvailabilityRuleInput, BookingInput, Slot } from '@thebookingkit/core';
+
+// Provider's availability (example: Mon-Fri 9am-5pm Eastern)
+const rules: AvailabilityRuleInput[] = [
+  {
+    rrule: 'RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR',
+    startTime: '09:00',
+    endTime: '17:00',
+    timezone: 'America/New_York',
+  },
+];
 
 export default function BookingPage() {
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
   const [selectedSlot, setSelectedSlot] = useState<Slot | null>(null);
   const [slots, setSlots] = useState<Slot[]>([]);
-  const [loading, setLoading] = useState(false);
 
-  // Provider's availability (example: Mon-Fri 9am-5pm Eastern)
-  const rules: AvailabilityRuleInput[] = [
-    {
-      rrule: 'RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR',
-      startTime: '09:00',
-      endTime: '17:00',
-      timezone: 'America/New_York',
-    },
-  ];
-
-  // Load provider's bookings from your database
-  const [existingBookings, setExistingBookings] = useState([]);
+  // Load the provider's bookings from your API: only times, no customer data
+  const [existingBookings, setExistingBookings] = useState<BookingInput[]>([]);
 
   useEffect(() => {
     if (!selectedDate) return;
 
-    setLoading(true);
-
-    // Compute available slots for the selected date
-    const dateStart = new Date(selectedDate);
-    dateStart.setUTCHours(0, 0, 0, 0);
-
+    // <input type="date"> gives UTC midnight of the chosen date
     const dateEnd = new Date(selectedDate);
     dateEnd.setUTCHours(23, 59, 59, 999);
 
-    const availableSlots = getAvailableSlots(
-      rules,                             // availability rules
-      [],                                // overrides
-      existingBookings,                  // existing bookings
-      { start: dateStart, end: dateEnd }, // date range (UTC)
-      'America/New_York',                // customer timezone
-      { duration: 30, bufferAfter: 15 }  // options
+    setSlots(
+      getAvailableSlots(
+        rules,                                // availability rules
+        [],                                   // overrides
+        existingBookings,                     // existing bookings
+        { start: selectedDate, end: dateEnd }, // date range (UTC)
+        'America/New_York',                   // customer timezone
+        { duration: 30, bufferAfter: 15 }     // options
+      )
     );
-
-    setSlots(availableSlots);
-    setLoading(false);
-  }, [selectedDate]);
+  }, [selectedDate, existingBookings]);
 
   const handleSlotSelect = async (slot: Slot) => {
     setSelectedSlot(slot);
-
-    // Verify the slot is still available before booking
-    const slotStart = new Date(slot.startTime);
-    const slotEnd = new Date(slot.endTime);
-
-    const available = isSlotAvailable(
-      rules,
-      [],
-      existingBookings,
-      slotStart,
-      slotEnd,
-      0,
-      15
-    );
-
-    if (!available.available) {
-      alert('This slot is no longer available. Please select another.');
-      return;
-    }
-
-    // Proceed with booking
     await submitBooking(slot);
   };
 
@@ -243,6 +233,8 @@ export default function BookingPage() {
 
     if (response.ok) {
       alert('Booking confirmed!');
+    } else if (response.status === 409) {
+      alert('This slot is no longer available. Please select another.');
     } else {
       alert('Booking failed. Please try again.');
     }
@@ -254,8 +246,9 @@ export default function BookingPage() {
 
       {/* Date Picker */}
       <div className="mb-8">
-        <label className="block text-sm font-medium mb-2">Select a date:</label>
+        <label htmlFor="date" className="block text-sm font-medium mb-2">Select a date:</label>
         <input
+          id="date"
           type="date"
           onChange={(e) => setSelectedDate(e.target.valueAsDate)}
           className="px-4 py-2 border rounded"
@@ -267,15 +260,13 @@ export default function BookingPage() {
       {selectedDate && (
         <div>
           <h2 className="text-xl font-semibold mb-4">Available times</h2>
-          {loading ? (
-            <p>Loading slots...</p>
-          ) : slots.length === 0 ? (
+          {slots.length === 0 ? (
             <p>No availability on this date</p>
           ) : (
             <div className="grid grid-cols-4 gap-2">
-              {slots.map((slot, i) => (
+              {slots.map((slot) => (
                 <button
-                  key={i}
+                  key={slot.startTime}
                   onClick={() => handleSlotSelect(slot)}
                   className={`px-4 py-2 rounded ${
                     selectedSlot === slot
@@ -283,7 +274,7 @@ export default function BookingPage() {
                       : 'bg-gray-200 hover:bg-gray-300'
                   }`}
                 >
-                  {slot.localStart.split('T')[1]}
+                  {slot.localStart.slice(11, 16)}
                 </button>
               ))}
             </div>
@@ -295,8 +286,8 @@ export default function BookingPage() {
       {selectedSlot && (
         <div className="mt-8 p-4 border rounded bg-gray-50">
           <h3 className="font-semibold mb-2">Booking Summary</h3>
-          <p>Date: {new Date(selectedSlot.startTime).toLocaleDateString()}</p>
-          <p>Time: {selectedSlot.localStart.split('T')[1]} - {selectedSlot.localEnd.split('T')[1]}</p>
+          <p>Date: {selectedSlot.localStart.slice(0, 10)}</p>
+          <p>Time: {selectedSlot.localStart.slice(11, 16)} - {selectedSlot.localEnd.slice(11, 16)}</p>
         </div>
       )}
     </div>
@@ -304,15 +295,18 @@ export default function BookingPage() {
 }
 ```
 
+The slot list in the browser can be stale, so it is only a hint. Your `/api/bookings` route has to load the bookings again, check the slot with `isSlotAvailable()`, and insert the booking in a serializable transaction. See [Double-Booking Prevention](/core-concepts/double-booking-prevention).
+
 ## Resource Booking Quick Start
 
 The examples above show provider-based booking (1:1 appointments with people). The Booking Kit also supports **resource-based booking** for physical spaces: restaurant tables, hotel rooms, coworking desks, tennis courts, etc.
 
 ```typescript
 import { getResourceAvailableSlots, assignResource } from '@thebookingkit/core';
+import type { ResourceInput } from '@thebookingkit/core';
 
-// Define a pool of restaurant tables
-const tables = [
+// Define a pool of restaurant tables. bookings: the reservations of that table
+const tables: ResourceInput[] = [
   {
     id: 'table-1',
     name: 'Table 1',
@@ -320,13 +314,13 @@ const tables = [
     capacity: 2,            // seats 2 people
     isActive: true,
     rules: [{
-      rrule: 'FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR,SA,SU',
+      rrule: 'RRULE:FREQ=DAILY',
       startTime: '11:00',
       endTime: '22:00',
       timezone: 'America/Los_Angeles',
     }],
     overrides: [],
-    bookings: existingReservations,
+    bookings: [],
   },
   {
     id: 'table-4',
@@ -335,13 +329,13 @@ const tables = [
     capacity: 4,            // seats 4 people
     isActive: true,
     rules: [{
-      rrule: 'FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR,SA,SU',
+      rrule: 'RRULE:FREQ=DAILY',
       startTime: '11:00',
       endTime: '22:00',
       timezone: 'America/Los_Angeles',
     }],
     overrides: [],
-    bookings: existingReservations,
+    bookings: [],
   },
 ];
 
@@ -357,6 +351,7 @@ const availableSlots = getResourceAvailableSlots(
     duration: 90,        // 90-minute seating
     minCapacity: 4,      // party size
     bufferAfter: 15,     // 15-min turnover between seatings
+    sharedCapacity: false, // one reservation takes the whole table
   }
 );
 
@@ -369,17 +364,16 @@ console.log(`${availableSlots.length} available time slots`);
 // Auto-assign the best-fit table (smallest table that fits the party)
 const assignment = assignResource(
   tables,
-  new Date('2026-03-15T18:00:00Z'),
-  new Date('2026-03-15T19:30:00Z'),
+  new Date('2026-03-16T01:00:00Z'), // 6 PM in Los Angeles
+  new Date('2026-03-16T02:30:00Z'),
   {
     strategy: 'best_fit',  // Options: best_fit, first_available, round_robin, largest_first
-    minCapacity: 4,
     requestedCapacity: 4,
   }
 );
 
 console.log(`Assigned: ${assignment.resourceName} via ${assignment.reason}`);
-// Output: Assigned Table 4 via best_fit
+// Output: Assigned: Table 4 via best_fit
 ```
 
 Resource booking uses the same three-step availability pipeline as provider booking but operates on capacity instead of individual availability windows. Use `getResourceAvailableSlots` to show customers available times and `assignResource` to pick the best resource programmatically.
@@ -388,7 +382,7 @@ Resource booking uses the same three-step availability pipeline as provider book
 
 - [Architecture](/getting-started/architecture) — Understand the three-layer model
 - [Slot Engine](/core-concepts/slot-engine) — Deep dive into slot computation
-- [Resource Engine](/core-concepts/resource-engine) — Resource pool scheduling
+- [Resource Booking](/features/resource-booking) — Resource pool scheduling
 - [Event Types](/features/event-types) — Configure duration, questions, and limits
 - [Team Scheduling](/features/team-scheduling) — Handle multiple providers
 - [Payments](/features/payments) — Accept payments and manage fees

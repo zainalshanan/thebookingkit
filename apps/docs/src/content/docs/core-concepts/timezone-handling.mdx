@@ -19,19 +19,21 @@ import {
 
 ### `normalizeToUTC(localTime, timezone)`
 
-Converts a local time string to a UTC Date:
+Converts a local time string to a UTC ISO string:
 
 ```typescript
 const utc = normalizeToUTC("2026-03-10T09:00:00", "America/New_York");
-// Date: 2026-03-10T14:00:00.000Z (EST is UTC-5)
+// "2026-03-10T13:00:00.000Z" (EDT is UTC-4)
 ```
+
+A local time that is skipped when the clocks go forward gives the first moment after the gap. A time that occurs twice when they go back gives the first one.
 
 ### `utcToLocal(utcDate, timezone)`
 
-Converts a UTC Date to a local time string:
+Converts a UTC `Date` or ISO string to a local time string:
 
 ```typescript
-const local = utcToLocal(new Date("2026-03-10T14:00:00Z"), "America/New_York");
+const local = utcToLocal(new Date("2026-03-10T13:00:00Z"), "America/New_York");
 // "2026-03-10T09:00:00"
 ```
 
@@ -42,17 +44,19 @@ Validates an IANA timezone string:
 ```typescript
 isValidTimezone("America/New_York");  // true
 isValidTimezone("US/Eastern");        // true
-isValidTimezone("EST");               // false (abbreviation, not IANA)
+isValidTimezone("EST");               // true, but avoid it: a fixed UTC-5 all year
 isValidTimezone("Invalid/Zone");      // false
 ```
 
+It accepts whatever the JavaScript runtime accepts, which includes some abbreviations and fixed offsets. Those ignore daylight saving time, so let users pick from region names such as `America/New_York`.
+
 ### `getTimezoneOffset(timezone, date)`
 
-Returns the UTC offset in minutes for a timezone at a specific date:
+Returns the UTC offset of a timezone at a specific date, as a string:
 
 ```typescript
-getTimezoneOffset("America/New_York", new Date("2026-03-10")); // -300 (EST)
-getTimezoneOffset("America/New_York", new Date("2026-07-10")); // -240 (EDT)
+getTimezoneOffset("America/New_York", new Date("2026-01-15")); // "-05:00" (EST)
+getTimezoneOffset("America/New_York", new Date("2026-07-10")); // "-04:00" (EDT)
 ```
 
 ## How timezones flow through the system
@@ -60,12 +64,14 @@ getTimezoneOffset("America/New_York", new Date("2026-07-10")); // -240 (EDT)
 ### 1. Rules are defined in provider timezone
 
 ```typescript
-{
+import type { AvailabilityRuleInput } from "@thebookingkit/core";
+
+const rule: AvailabilityRuleInput = {
   rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
   startTime: "09:00",
   endTime: "17:00",
   timezone: "America/New_York",  // Provider's timezone
-}
+};
 ```
 
 ### 2. Slots are computed in UTC
@@ -77,11 +83,15 @@ The slot engine converts rule times to UTC before computing availability. All ov
 The `customerTimezone` parameter controls the `localStart` and `localEnd` fields on each slot:
 
 ```typescript
-const slots = getAvailableSlots(rules, overrides, bookings, dateRange, "Asia/Tokyo");
+import { getAvailableSlots } from "@thebookingkit/core";
 
-// slots[0].startTime  → "2026-03-10T14:00:00.000Z" (UTC)
-// slots[0].localStart → "11:00 PM"                  (JST, UTC+9)
+const slots = getAvailableSlots(rules, overrides, existingBookings, dateRange, "Asia/Tokyo");
+
+// slots[0].startTime  → "2026-03-09T13:00:00.000Z" (UTC)
+// slots[0].localStart → "2026-03-09T22:00:00"      (JST, UTC+9)
 ```
+
+Format `localStart` for display in your UI. It has no offset, so do not turn it back into a `Date`; use `startTime` for that.
 
 ### 4. Bookings are stored in UTC
 
@@ -89,43 +99,39 @@ The `bookings` table stores `starts_at` and `ends_at` as UTC timestamps. This en
 
 ## Common pitfall: `dateRange` must be UTC
 
-The `dateRange` parameter passed to `getAvailableSlots()` **must use UTC Date objects**. The RRULE expansion uses `dateRange.start` as `dtstart`, which determines the time-of-day reference for generated occurrences. Passing local-time dates on a non-UTC server silently shifts the boundary and can exclude an entire day's occurrences.
+The `dateRange` parameter passed to `getAvailableSlots()` **must use UTC Date objects**. A range from UTC midnight to the end of the UTC day means "the provider's whole local day of that date", wherever the provider is.
 
 ```typescript
 // ✅ Correct — explicit UTC with Z suffix
-const dateRange = {
+const range = {
   start: new Date("2026-03-09T00:00:00.000Z"),
   end:   new Date("2026-03-09T23:59:59.999Z"),
 };
 
 // ✅ Also correct — Date.UTC()
-const dateRange = {
+const sameRange = {
   start: new Date(Date.UTC(2026, 2, 9, 0, 0, 0)),
   end:   new Date(Date.UTC(2026, 2, 9, 23, 59, 59, 999)),
 };
 
 // ❌ WRONG — parsed as server's local time, breaks on non-UTC servers
-const dateRange = {
+const wrongRange = {
   start: new Date("2026-03-09T00:00:00"),   // no Z!
   end:   new Date("2026-03-09T23:59:59"),
 };
 ```
 
-**Why it breaks:** On a server running in `Australia/Sydney` (UTC+11), `new Date("2026-03-09T00:00:00")` becomes `2026-03-08T13:00:00Z`. The RRULE generates Monday's occurrence at `13:00 UTC` on March 9 — but `dateRange.end` is `12:59:59 UTC`, so the entire day is excluded.
+**Why it breaks:** A bound that is not at the start or end of a UTC day is taken as an exact instant, and slots outside it are dropped. On a server running in `Australia/Sydney` (UTC+11 in March), `new Date("2026-03-09T00:00:00")` becomes `2026-03-08T13:00:00Z`, so you get slots between two unintended instants instead of the provider's day. The code works on a UTC server, which hides the mistake.
 
-:::tip[Database queries are separate]
-If your database stores booking times as local ISO strings (common with SQLite/D1), use separate date boundaries for the DB query (local strings) and the slot engine (`Date` objects with UTC). Don't reuse the same values for both:
+You can use instants on purpose. For example, `start: new Date()` leaves out everything before now.
+
+:::tip[SQLite and D1]
+If your database stores booking times as text, store and query them in one format. [`@thebookingkit/d1`](/api-reference/d1/#d1localdayquery) builds the query bounds and the matching `dateRange` together:
 
 ```typescript
-const dateStr = "2026-03-09";
+import { d1LocalDayQuery } from "@thebookingkit/d1";
 
-// For SQLite/D1 string comparison
-const dbStart = `${dateStr}T00:00:00`;
-const dbEnd   = `${dateStr}T23:59:59`;
-
-// For slot engine — always UTC
-const rangeStart = new Date(`${dateStr}T00:00:00.000Z`);
-const rangeEnd   = new Date(`${dateStr}T23:59:59.999Z`);
+const { bounds, dateRange } = d1LocalDayQuery("2026-03-09", "Australia/Sydney");
 ```
 :::
 
@@ -134,8 +140,8 @@ const rangeEnd   = new Date(`${dateStr}T23:59:59.999Z`);
 The Booking Kit handles DST transitions correctly:
 
 - **Spring forward:** If a provider is available 9am-5pm Eastern and DST springs forward on March 8, slots on March 9 correctly map to UTC-4 instead of UTC-5
-- **Fall back:** The extra hour during fall-back does not create duplicate slots
-- **Recurring bookings:** Weekly series maintain the same local time across DST boundaries (e.g., "every Monday at 9am" stays at 9am local time)
+- **Fall back:** The repeated hour gives two sets of slots with the same `localStart` but different `startTime`. They are different times, so identify slots by `startTime`
+- **Recurring bookings:** Weekly series maintain the same local time across DST boundaries (e.g., "every Monday at 9am" stays at 9am local time), as long as you pass `timezone` to `generateOccurrences()`
 
 ## Practical Examples
 
@@ -146,11 +152,11 @@ import { normalizeToUTC, utcToLocal } from "@thebookingkit/core";
 
 // Convert a local time (9 AM Eastern) to UTC
 const utc = normalizeToUTC("2026-03-10T09:00:00", "America/New_York");
-console.log(utc.toISOString());
-// Output: "2026-03-10T14:00:00.000Z" (Eastern is UTC-5 in March)
+console.log(utc);
+// Output: "2026-03-10T13:00:00.000Z" (UTC-4: daylight saving time began on March 8)
 
 // Convert UTC back to local time
-const local = utcToLocal(new Date("2026-03-10T14:00:00.000Z"), "America/New_York");
+const local = utcToLocal(new Date("2026-03-10T13:00:00.000Z"), "America/New_York");
 console.log(local);
 // Output: "2026-03-10T09:00:00" (back to 9 AM Eastern)
 
@@ -167,14 +173,14 @@ The Booking Kit handles DST correctly across time changes:
 ```typescript
 import { normalizeToUTC } from "@thebookingkit/core";
 
-// Before spring forward (DST) — EST (UTC-5)
-const beforeDST = normalizeToUTC("2026-03-08T09:00:00", "America/New_York");
-console.log(beforeDST.toISOString());
-// Output: "2026-03-08T14:00:00.000Z"
+// Friday before spring forward — EST (UTC-5)
+const beforeDST = normalizeToUTC("2026-03-06T09:00:00", "America/New_York");
+console.log(beforeDST);
+// Output: "2026-03-06T14:00:00.000Z"
 
-// After spring forward — EDT (UTC-4)
+// Monday after spring forward — EDT (UTC-4)
 const afterDST = normalizeToUTC("2026-03-09T09:00:00", "America/New_York");
-console.log(afterDST.toISOString());
+console.log(afterDST);
 // Output: "2026-03-09T13:00:00.000Z" (one hour earlier in UTC)
 
 // Recurring bookings stay at the same local time
@@ -190,18 +196,13 @@ isValidTimezone("America/New_York");    // true
 isValidTimezone("Europe/London");       // true
 isValidTimezone("Asia/Tokyo");          // true
 
-isValidTimezone("US/Eastern");          // true (also IANA-compliant)
-isValidTimezone("EST");                 // false (abbreviation, not IANA)
+isValidTimezone("US/Eastern");          // true (an older alias)
 isValidTimezone("Invalid/Zone");        // false
 
-// Use in validation logic
-try {
-  if (!isValidTimezone(userTimezone)) {
-    throw new InvalidTimezoneError(`Invalid timezone: ${userTimezone}`);
-  }
-  // Proceed with timezone
-} catch (error) {
-  console.error(error.message);
+// Use in validation logic. The core functions throw the same error themselves
+if (!isValidTimezone(userTimezone)) {
+  throw new InvalidTimezoneError(userTimezone);
+  // Invalid timezone: "..." — with code "INVALID_TIMEZONE"
 }
 ```
 
@@ -210,18 +211,17 @@ try {
 ```typescript
 import { getTimezoneOffset } from "@thebookingkit/core";
 
-// Get offset in minutes for a specific date
+// January 15 is in EST (UTC-5)
+const januaryOffset = getTimezoneOffset("America/New_York", new Date("2026-01-15"));
+console.log(januaryOffset);  // Output: "-05:00"
+
 // March 10 is in EDT (UTC-4)
 const marchOffset = getTimezoneOffset("America/New_York", new Date("2026-03-10"));
-console.log(marchOffset);  // Output: -240 (UTC-4 = -240 minutes)
-
-// July 10 is in EDT (UTC-4)
-const julyOffset = getTimezoneOffset("America/New_York", new Date("2026-07-10"));
-console.log(julyOffset);   // Output: -240 (still EDT in July)
+console.log(marchOffset);    // Output: "-04:00"
 
 // Tokyo doesn't observe DST
 const tokyoOffset = getTimezoneOffset("Asia/Tokyo", new Date("2026-03-10"));
-console.log(tokyoOffset);  // Output: 540 (UTC+9 = 540 minutes, all year)
+console.log(tokyoOffset);    // Output: "+09:00" (all year)
 ```
 
 ### Cross-timezone booking flow
@@ -229,10 +229,10 @@ console.log(tokyoOffset);  // Output: 540 (UTC+9 = 540 minutes, all year)
 Complete example: customer in Tokyo booking with provider in New York:
 
 ```typescript
-import { getAvailableSlots, normalizeToUTC, utcToLocal } from "@thebookingkit/core";
+import { getAvailableSlots, normalizeToUTC } from "@thebookingkit/core";
 import type { AvailabilityRuleInput } from "@thebookingkit/core";
 
-// Provider in New York, available Mon-Fri 9am-5pm EST
+// Provider in New York, available Mon-Fri 9am-5pm local time
 const providerRules: AvailabilityRuleInput[] = [
   {
     rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
@@ -254,23 +254,28 @@ const slots = getAvailableSlots(
     start: new Date("2026-03-09T00:00:00.000Z"),
     end: new Date("2026-03-13T23:59:59.999Z"),
   },
-  customerTimezone  // Slots will show local Tokyo times
+  customerTimezone, // Slots will show local Tokyo times
+  { now: new Date("2026-03-01T00:00:00.000Z") }, // fixed for this example
 );
 
 // Customer sees times in their local timezone
 console.log(slots[0]);
 // {
-//   startTime: "2026-03-09T14:00:00.000Z",      // UTC
-//   endTime: "2026-03-09T14:30:00.000Z",
-//   localStart: "2026-03-09T23:00:00",          // 11 PM Tokyo time
-//   localEnd: "2026-03-09T23:30:00",
+//   startTime: "2026-03-09T13:00:00.000Z",      // UTC
+//   endTime: "2026-03-09T13:30:00.000Z",
+//   localStart: "2026-03-09T22:00:00",          // 10 PM Tokyo time
+//   localEnd: "2026-03-09T22:30:00",
 // }
 
-// When customer selects a slot in their time, convert to UTC for booking
-const selectedLocalTime = "2026-03-10T08:00:00";  // Customer selects 8 AM Tokyo
-const selectedUTC = normalizeToUTC(selectedLocalTime, customerTimezone);
-console.log(selectedUTC.toISOString());
-// Output: "2026-03-09T23:00:00.000Z" (11 PM New York time previous day)
+// When the customer selects a slot, book its UTC times
+const startsAt = new Date(slots[0].startTime);
+const endsAt = new Date(slots[0].endTime);
+
+// Only if they typed a time themselves do you need to convert it
+const typedTime = "2026-03-10T02:00:00";  // 2 AM in Tokyo
+const typedUTC = normalizeToUTC(typedTime, customerTimezone);
+console.log(typedUTC);
+// Output: "2026-03-09T17:00:00.000Z" (1 PM in New York)
 ```
 
 ### Preventing timezone pitfalls
@@ -308,10 +313,4 @@ const slots = getAvailableSlots(
 
 ## Libraries used
 
-The Booking Kit uses `date-fns` and `date-fns-tz` for all date/time operations:
-
-- `fromZonedTime()` — Convert local time to UTC
-- `toZonedTime()` — Convert UTC to local time
-- `format()` — Format dates in a specific timezone
-
-These are peer dependencies of `@thebookingkit/core`.
+The Booking Kit uses `date-fns` and `date-fns-tz` for date arithmetic and conversion, and `rrule` for recurrence. They are dependencies of `@thebookingkit/core`, so they are installed with it. Timezone data comes from the JavaScript runtime (`Intl`).

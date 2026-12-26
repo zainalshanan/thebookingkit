@@ -8,14 +8,21 @@ For a conceptual overview of resource-based booking and practical examples, see 
 ## Slot Computation
 
 ```typescript
-import { getResourceAvailableSlots, isResourceSlotAvailable } from "@thebookingkit/core";
+import {
+  assignResource,
+  getResourceAvailableSlots,
+  getResourcePoolSummary,
+  isResourceSlotAvailable,
+  ResourceUnavailableError,
+  type ResourceInput,
+} from "@thebookingkit/core";
 
 // Compute available slots across a resource pool
 const slots = getResourceAvailableSlots(
   resources,
   { start: new Date("2026-03-09"), end: new Date("2026-03-13") },
   "America/New_York",
-  { duration: 60, minCapacity: 4 }
+  { duration: 60, minCapacity: 4, sharedCapacity: false }
 );
 
 // Check if a specific slot is available
@@ -26,6 +33,17 @@ const available = isResourceSlotAvailable(
   new Date("2026-03-10T15:00:00.000Z")
 );
 ```
+
+### One party at a time, or shared capacity
+
+`capacity` is the largest party a resource can take. Whether several bookings may hold the same resource at once is a separate choice, made with `options.sharedCapacity`:
+
+- **`false`** — a table, room, or court. Any overlapping booking takes the whole resource. This is what the database enforces: the `bookings_resource_no_overlap` constraint, and `insertResourceBookingIfFree()` on D1, accept one booking per resource at a time.
+- **`true`** — a class or a shared desk area. Overlapping bookings are accepted while their combined `guestCount` leaves room. The database constraint would reject these, so store them as one booking with [seats](/features/seats/), or without a `resource_id`.
+
+:::caution[Pass it to every function]
+When you leave `sharedCapacity` out, the functions differ: `getResourceAvailableSlots()` and `getResourcePoolSummary()` share capacity, while `assignResource()` and `isResourceSlotAvailable()` do not. For tables and rooms, pass `false` everywhere, or customers are offered slots that they cannot book.
+:::
 
 ## getResourceAvailableSlots
 
@@ -47,8 +65,9 @@ The function runs the three-step pipeline (expand rules, apply overrides, genera
 **Filtering:**
 - Inactive resources (`isActive !== true`) are excluded.
 - `options.resourceType` limits computation to a specific type.
-- `options.minCapacity` filters out resources too small for the party.
-- `options.bufferBefore`/`bufferAfter` apply per resource.
+- `options.minCapacity` filters out resources too small for the party, and slots at which other bookings leave less than that.
+- `options.sharedCapacity` decides whether a partly occupied resource is still offered. It is, unless you pass `false`.
+- `options.bufferBefore`/`bufferAfter` apply per resource. The gap on either side of a booking is the larger of the two.
 - Slots whose end is before `options.now` (default: current time) are discarded.
 
 **Merge semantics:**
@@ -77,6 +96,8 @@ interface ResourceSlot {
   localStart: string;
   /** End time formatted in customer's local timezone */
   localEnd: string;
+  /** Set only by the "discount_incentive" slot release strategy */
+  releaseMetadata?: { discountPercent: number };
   /** Resources still available at this slot, with their remaining capacities */
   availableResources: AvailableResource[];
 }
@@ -96,7 +117,7 @@ interface AvailableResource {
 ### Example
 
 ```typescript
-const resources = [
+const resources: ResourceInput[] = [
   {
     id: "table-1",
     name: "Table 1",
@@ -105,7 +126,7 @@ const resources = [
     isActive: true,
     rules: [
       {
-        rrule: "RRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR,SA,SU",
+        rrule: "RRULE:FREQ=DAILY",
         startTime: "11:00",
         endTime: "22:00",
         timezone: "America/New_York"
@@ -114,8 +135,8 @@ const resources = [
     overrides: [],
     bookings: [
       {
-        startsAt: new Date("2026-03-10T12:00:00.000Z"),
-        endsAt: new Date("2026-03-10T13:00:00.000Z"),
+        startsAt: new Date("2026-03-10T15:00:00.000Z"), // 11:00 AM in New York
+        endsAt: new Date("2026-03-10T16:30:00.000Z"),
         status: "confirmed",
         guestCount: 2
       }
@@ -129,7 +150,7 @@ const resources = [
     isActive: true,
     rules: [
       {
-        rrule: "RRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR,SA,SU",
+        rrule: "RRULE:FREQ=DAILY",
         startTime: "11:00",
         endTime: "22:00",
         timezone: "America/New_York"
@@ -147,7 +168,7 @@ const slots = getResourceAvailableSlots(
     end: new Date("2026-03-10T23:59:59.999Z")
   },
   "America/New_York",
-  { duration: 90, minCapacity: 4 }
+  { duration: 90, minCapacity: 4, sharedCapacity: false }
 );
 
 // Result:
@@ -155,11 +176,20 @@ const slots = getResourceAvailableSlots(
 //   {
 //     startTime: "2026-03-10T15:00:00.000Z",
 //     endTime: "2026-03-10T16:30:00.000Z",
-//     localStart: "3/10/2026, 11:00 AM",
-//     localEnd: "3/10/2026, 12:30 PM",
+//     localStart: "2026-03-10T11:00:00",
+//     localEnd: "2026-03-10T12:30:00",
+//     availableResources: [   // Table 1 is booked
+//       { resourceId: "table-2", resourceName: "Table 2", resourceType: "dining_table", remainingCapacity: 6 }
+//     ]
+//   },
+//   {
+//     startTime: "2026-03-10T16:30:00.000Z",
+//     endTime: "2026-03-10T18:00:00.000Z",
+//     localStart: "2026-03-10T12:30:00",
+//     localEnd: "2026-03-10T14:00:00",
 //     availableResources: [
-//       { resourceId: "table-1", resourceName: "Table 1", resourceType: "dining_table", remainingCapacity: 2 },
-//       { resourceId: "table-2", resourceName: "Table 2", resourceType: "dining_table", remainingCapacity: 4 }
+//       { resourceId: "table-1", resourceName: "Table 1", resourceType: "dining_table", remainingCapacity: 4 },
+//       { resourceId: "table-2", resourceName: "Table 2", resourceType: "dining_table", remainingCapacity: 6 }
 //     ]
 //   },
 //   // ... more slots
@@ -187,7 +217,8 @@ The function applies the requested allocation strategy after narrowing the pool 
 - Active
 - Match the optional `resourceType`
 - Have sufficient capacity for the party (`requestedCapacity`)
-- Are free at the requested time (no overlapping active bookings within buffer boundaries)
+- Are open at the requested time, according to their rules and overrides. A resource with neither counts as open here, although the other functions report it as closed
+- Are free at the requested time (no overlapping active bookings within buffer boundaries). With `sharedCapacity: true`, overlaps are allowed as long as the party fits
 
 **Assignment strategies:**
 - `"best_fit"` (default) — smallest resource whose `capacity >= requestedCapacity`
@@ -198,7 +229,7 @@ The function applies the requested allocation strategy after narrowing the pool 
 **Error escalation:**
 1. No resource matches the requested `resourceType` → throws `ResourceUnavailableError("no_matching_type")`
 2. No matching resource has sufficient `capacity` → throws `ResourceUnavailableError("no_capacity")`
-3. All capacity-sufficient resources are booked → throws `ResourceUnavailableError("all_booked")`
+3. All capacity-sufficient resources are booked or closed → throws `ResourceUnavailableError("all_booked")`
 
 ### Parameters
 
@@ -217,8 +248,8 @@ interface ResourceAssignmentResult {
   resourceId: string;
   /** Display name of the assigned resource */
   resourceName: string;
-  /** Human-readable reason for the selection (e.g. "best_fit", "round_robin") */
-  reason: string;
+  /** The allocation strategy that selected this resource */
+  reason: "best_fit" | "first_available" | "round_robin" | "largest_first";
 }
 ```
 
@@ -226,22 +257,29 @@ interface ResourceAssignmentResult {
 
 ```typescript
 class ResourceUnavailableError extends Error {
-  code: "RESOURCE_UNAVAILABLE";
-  reason: "no_capacity" | "no_matching_type" | "all_booked";
+  readonly code: "RESOURCE_UNAVAILABLE";
+  readonly reason: "no_capacity" | "no_matching_type" | "all_booked";
 }
 ```
 
 ### Example
 
 ```typescript
-const resources = [
+const resources: ResourceInput[] = [
   {
     id: "desk-1",
     name: "Desk 1",
     type: "standing_desk",
     capacity: 1,
     isActive: true,
-    rules: [/* ... */],
+    rules: [
+      {
+        rrule: "RRULE:FREQ=DAILY",
+        startTime: "08:00",
+        endTime: "18:00",
+        timezone: "UTC"
+      }
+    ],
     overrides: [],
     bookings: [
       {
@@ -257,7 +295,14 @@ const resources = [
     type: "standing_desk",
     capacity: 1,
     isActive: true,
-    rules: [/* ... */],
+    rules: [
+      {
+        rrule: "RRULE:FREQ=DAILY",
+        startTime: "08:00",
+        endTime: "18:00",
+        timezone: "UTC"
+      }
+    ],
     overrides: [],
     bookings: []
   }
@@ -323,7 +368,7 @@ When `resourceId` is `undefined`, the check is a pool-level query: any active re
 | `endTime` | `Date` | Yes | — | Proposed slot end time (UTC) |
 | `bufferBefore` | `number` | No | `0` | Buffer minutes before the slot |
 | `bufferAfter` | `number` | No | `0` | Buffer minutes after the slot |
-| `options` | `ResourceSlotOptions` | No | — | Optional `options.now` for test determinism |
+| `options` | `ResourceSlotOptions` | No | — | `sharedCapacity: true` accepts overlapping bookings while capacity remains. `now` rejects slots that are already over. A pool-level check also applies `resourceType` and `minCapacity` |
 
 ### Return Type
 
@@ -347,7 +392,7 @@ type ResourceSlotAvailabilityResult =
 ### Example: Specific Resource Check
 
 ```typescript
-const resources = [
+const resources: ResourceInput[] = [
   {
     id: "room-301",
     name: "Conference Room 301",
@@ -356,7 +401,7 @@ const resources = [
     isActive: true,
     rules: [
       {
-        rrule: "RRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR",
+        rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
         startTime: "08:00",
         endTime: "18:00",
         timezone: "America/New_York"
@@ -388,7 +433,8 @@ const result = isResourceSlotAvailable(
   15  // bufferAfter
 );
 
-// Result: { available: true, remainingCapacity: 6 }
+// Result: { available: true, remainingCapacity: 12 }
+// The booking from 14:00 to 15:00 is over by then, so the whole room is free
 ```
 
 ### Example: Pool-Level Check
@@ -468,7 +514,7 @@ interface ResourcePoolSummary {
 ### Example
 
 ```typescript
-const resources = [
+const resources: ResourceInput[] = [
   {
     id: "court-1",
     name: "Court 1",
@@ -519,16 +565,28 @@ const summary = getResourcePoolSummary(
     end: new Date("2026-03-10T23:59:59.999Z")
   },
   "America/Los_Angeles",
-  { duration: 60 }
+  { duration: 60, sharedCapacity: false }
 );
 
 // Result:
 // [
 //   {
+//     startTime: "2026-03-10T15:00:00.000Z",
+//     endTime: "2026-03-10T16:00:00.000Z",
+//     localStart: "2026-03-10T08:00:00",
+//     localEnd: "2026-03-10T09:00:00",
+//     totalResources: 2,
+//     availableResources: 2,
+//     utilizationPercent: 0,
+//     byType: {
+//       tennis_court: { total: 2, available: 2 }
+//     }
+//   },
+//   {
 //     startTime: "2026-03-10T16:00:00.000Z",
 //     endTime: "2026-03-10T17:00:00.000Z",
-//     localStart: "3/10/2026, 8:00 AM",
-//     localEnd: "3/10/2026, 9:00 AM",
+//     localStart: "2026-03-10T09:00:00",
+//     localEnd: "2026-03-10T10:00:00",
 //     totalResources: 2,
 //     availableResources: 1,
 //     utilizationPercent: 50,
@@ -536,18 +594,7 @@ const summary = getResourcePoolSummary(
 //       tennis_court: { total: 2, available: 1 }
 //     }
 //   },
-//   {
-//     startTime: "2026-03-10T17:00:00.000Z",
-//     endTime: "2026-03-10T18:00:00.000Z",
-//     localStart: "3/10/2026, 9:00 AM",
-//     localEnd: "3/10/2026, 10:00 AM",
-//     totalResources: 2,
-//     availableResources: 2,
-//     utilizationPercent: 0,
-//     byType: {
-//       tennis_court: { total: 2, available: 2 }
-//     }
-//   }
+//   // ... more slots
 // ]
 ```
 
@@ -624,6 +671,8 @@ interface Slot {
   localStart: string;
   /** End time formatted in the customer's local timezone */
   localEnd: string;
+  /** Set only by the "discount_incentive" slot release strategy */
+  releaseMetadata?: { discountPercent: number };
 }
 ```
 
@@ -656,8 +705,8 @@ interface ResourceAssignmentResult {
   resourceId: string;
   /** Display name of the assigned resource */
   resourceName: string;
-  /** Human-readable reason for the selection (e.g. "best_fit", "round_robin") */
-  reason: string;
+  /** The allocation strategy that selected this resource */
+  reason: "best_fit" | "first_available" | "round_robin" | "largest_first";
 }
 ```
 
@@ -723,9 +772,9 @@ Options for resource slot computation, extending the base `SlotComputeOptions`.
 interface ResourceSlotOptions extends SlotComputeOptions {
   /** Slot duration in minutes (default: 30) */
   duration?: number;
-  /** Buffer time in minutes before each slot (default: 0) */
+  /** Minutes to keep free before each appointment (default: 0) */
   bufferBefore?: number;
-  /** Buffer time in minutes after each slot (default: 0) */
+  /** Minutes to keep free after each appointment (default: 0) */
   bufferAfter?: number;
   /** Slot interval in minutes (default: same as duration) */
   slotInterval?: number;
@@ -744,6 +793,8 @@ interface ResourceSlotOptions extends SlotComputeOptions {
   pastCounts?: Array<{ resourceId: string; bookingCount: number }>;
   /** Requested party size for `assignResource()` (default: 1) */
   requestedCapacity?: number;
+  /** Whether several bookings may hold the same resource at the same time */
+  sharedCapacity?: boolean;
 }
 ```
 
@@ -753,8 +804,8 @@ Thrown when no resource can be assigned to a booking.
 
 ```typescript
 class ResourceUnavailableError extends Error {
-  code: "RESOURCE_UNAVAILABLE";
-  reason: "no_capacity" | "no_matching_type" | "all_booked";
+  readonly code: "RESOURCE_UNAVAILABLE";
+  readonly reason: "no_capacity" | "no_matching_type" | "all_booked";
 
   constructor(
     reason: "no_capacity" | "no_matching_type" | "all_booked",
@@ -767,7 +818,7 @@ class ResourceUnavailableError extends Error {
 |---|---|
 | `"no_capacity"` | No matching resource has sufficient capacity for the requested party size |
 | `"no_matching_type"` | No resource in the pool matches the requested `resourceType` |
-| `"all_booked"` | All capacity-sufficient resources are booked at the requested time |
+| `"all_booked"` | All capacity-sufficient resources are booked or closed at the requested time |
 
 ### Shared Types
 
@@ -786,17 +837,19 @@ interface AvailabilityRuleInput {
 
 /** Availability override input */
 interface AvailabilityOverrideInput {
-  date: Date;
+  date: Date;           // UTC midnight of the local date
   startTime?: string | null;
   endTime?: string | null;
   isUnavailable: boolean;
+  timezone?: string;    // Only needed when there are no rules
 }
 
 /** Existing booking input */
 interface BookingInput {
+  id?: string;
   startsAt: Date;
   endsAt: Date;
-  status: string;
+  status: BookingStatus;    // "pending", "confirmed", "completed", ...
   resourceId?: string;      // Resource ID for resource-based bookings
   guestCount?: number;      // Number of guests/seats (defaults to 1)
 }

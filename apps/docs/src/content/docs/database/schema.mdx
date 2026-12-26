@@ -12,11 +12,12 @@ The Booking Kit's database schema consists of 26 tables managed by Drizzle ORM w
 | Table | Description |
 |---|---|
 | `providers` | Service providers (doctors, stylists, consultants). Includes `metadata` JSONB for settings. |
-| `event_types` | Bookable services. Duration, price, questions, limits, confirmation mode. |
-| `availability_rules` | Recurring schedules using RRULE. Linked to providers. |
-| `availability_overrides` | Date-specific schedule modifications (block/extend hours). |
+| `event_types` | Bookable services. Duration, buffers, price, deposit, questions, limits, confirmation mode. |
+| `availability_rules` | Recurring schedules using RRULE. Linked to providers, optionally to one event type. |
+| `availability_overrides` | Date-specific schedule modifications (block dates or hours, replace hours). |
 | `bookings` | Customer appointments. `starts_at`/`ends_at` in UTC with `EXCLUDE USING gist`. Includes optional `resource_id` FK. |
-| `booking_events` | Append-only audit trail for every booking status change. |
+| `booking_events` | Append-only audit trail for every booking change. |
+| `booking_questions_responses` | Answers to an event type's custom questions. |
 | `out_of_office` | Extended unavailability periods (vacations, leave). |
 
 ### Resource tables
@@ -32,14 +33,15 @@ The Booking Kit's database schema consists of 26 tables managed by Drizzle ORM w
 | Table | Description |
 |---|---|
 | `teams` | Groups of providers with assignment strategy. |
-| `team_members` | Provider membership in teams with role. |
-| `team_event_types` | Event types associated with teams. |
+| `team_members` | Users in a team, with role, priority, and weight. |
+
+A team's event types are the `event_types` rows with its `team_id`.
 
 ### Payment tables
 
 | Table | Description |
 |---|---|
-| `payments` | Payment records linked to bookings. Amount, status, Stripe IDs. |
+| `payments` | Payment records linked to bookings. Amount, type, status, Stripe payment intent ID. |
 
 ### Automation tables
 
@@ -47,8 +49,15 @@ The Booking Kit's database schema consists of 26 tables managed by Drizzle ORM w
 |---|---|
 | `workflows` | Workflow definitions (trigger, conditions, actions). |
 | `workflow_logs` | Execution history for workflows. |
-| `webhook_subscriptions` | Registered webhook endpoints with triggers and secrets. |
-| `webhook_deliveries` | Delivery attempts with response status and retry count. |
+| `webhooks` | Registered webhook endpoints with triggers and secrets. |
+| `webhook_deliveries` | Delivery attempts with payload and response code. |
+
+### Routing form tables
+
+| Table | Description |
+|---|---|
+| `routing_forms` | Form fields and routing rules. |
+| `routing_submissions` | Submitted answers and where each one was routed. |
 
 ### Recurring & seats tables
 
@@ -75,19 +84,20 @@ The Booking Kit's database schema consists of 26 tables managed by Drizzle ORM w
 | Table | Description |
 |---|---|
 | `organizations` | Tenant organizations with branding and settings. |
-| `organization_members` | User membership in organizations with roles. |
+
+There is no table for organization membership. Store who belongs to an organization, and with which role, next to your own user table.
 
 ## Common columns
 
-All tables include:
-
 | Column | Type | Description |
 |---|---|---|
-| `id` | `uuid` | Primary key (auto-generated) |
-| `created_at` | `timestamp` | Row creation time |
-| `updated_at` | `timestamp` | Last modification (auto-updated via trigger) |
+| `id` | `uuid` | Primary key (auto-generated). On every table. |
+| `created_at` | `timestamptz` | Row creation time. On every table except `webhook_deliveries` (`delivered_at`) and `workflow_logs` (`executed_at`). |
+| `updated_at` | `timestamptz` | Last modification. Not on the append-only tables: `booking_events`, `booking_questions_responses`, `routing_submissions`, `email_delivery_log`, `webhook_deliveries`, `workflow_logs`. |
 
-Most tables include an optional `organization_id` column for multi-tenancy scoping.
+`updated_at` is set by Drizzle's `$onUpdate` when you update through Drizzle. There is no database trigger, so set it yourself in raw SQL.
+
+`teams`, `providers`, `event_types`, `resources`, `routing_forms`, `workflows`, and `webhooks` have an optional `organization_id` for multi-tenancy. Other tables, including `bookings`, belong to an organization through their parent row: join it when you scope a query.
 
 ## Key constraints
 
@@ -97,38 +107,55 @@ Most tables include an optional `organization_id` column for multi-tenancy scopi
 EXCLUDE USING gist (
   provider_id WITH =,
   tstzrange(starts_at, ends_at) WITH &&
-) WHERE (status NOT IN ('cancelled', 'rejected', 'rescheduled'))
+) WHERE (status NOT IN ('cancelled', 'rejected', 'no_show', 'rescheduled'))
 ```
 
-This constraint prevents overlapping bookings for the same provider, except for cancelled, rejected, and rescheduled bookings. Requires the `btree_gist` extension.
+This constraint prevents overlapping bookings for the same provider, except for bookings in one of the four statuses that free the slot. A second one does the same for `resource_id`. Both require the `btree_gist` extension and are created by the [custom migrations](/database/migrations/), not by Drizzle.
+
+### CHECK constraints
+
+| Constraint | Rule |
+|---|---|
+| `bookings_time_range_chk` | A booking ends after it starts |
+| `event_types_scheduling_chk` | Duration and seats are at least 1; buffers are not negative |
+| `event_types_amounts_chk` | Prices, fees, and deposits are not negative; deposit percentage is 0 to 100 |
+| `payments_amounts_chk` | Payment and refund amounts are not negative |
+| `resources_capacity_chk` | Capacity is at least 1 |
 
 ### Enums
 
 | Enum | Values |
 |---|---|
-| `booking_status` | `pending`, `confirmed`, `completed`, `cancelled`, `rescheduled`, `no_show`, `rejected` |
+| `booking_status` | `pending`, `confirmed`, `cancelled`, `rescheduled`, `completed`, `no_show`, `rejected` |
+| `booking_event_type` | `created`, `confirmed`, `cancelled`, `rescheduled`, `completed`, `no_show`, `rejected`, `updated`, `payment_received`, `payment_failed` |
+| `booking_source` | `online`, `walk_in`, `phone`, `admin` |
 | `payment_status` | `pending`, `authorized`, `succeeded`, `failed`, `refunded`, `partially_refunded`, `released` |
-| `payment_type` | `prepayment`, `deposit`, `no_show_hold`, `cancellation_fee` |
+| `payment_type` | `prepayment`, `no_show_hold`, `cancellation_fee`, `deposit` |
+| `location_type` | `in_person`, `video`, `phone`, `custom` |
+| `question_field_type` | `short_text`, `long_text`, `single_select`, `multi_select`, `phone`, `email`, `number`, `checkbox` |
 | `assignment_strategy` | `round_robin`, `collective`, `managed`, `fixed` |
+| `team_member_role` | `admin`, `member` |
 | `recurring_frequency` | `weekly`, `biweekly`, `monthly` |
 | `seat_status` | `confirmed`, `cancelled` |
 | `workflow_trigger` | `booking_created`, `booking_confirmed`, `booking_cancelled`, `booking_rescheduled`, `before_event`, `after_event`, `payment_received`, `payment_failed`, `deposit_collected`, `deposit_refunded`, `no_show_confirmed`, `form_submitted` |
-| `booking_source` | `online`, `walk_in`, `phone`, `admin` |
+| `workflow_action_type` | `send_email`, `send_sms`, `fire_webhook`, `update_status`, `create_calendar_event` |
+| `email_delivery_status` | `sent`, `delivered`, `bounced`, `complained`, `failed` |
 | `walk_in_status` | `queued`, `in_service`, `completed`, `no_show`, `cancelled` |
 
 ## Example queries
 
-Insert a booking:
+`@/db` in these examples is your own module that exports the result of `createDb()`. See the [`@thebookingkit/db` reference](/api-reference/db/).
+
+Insert a booking (`id`, `created_at`, and `updated_at` are filled in for you):
 
 ```typescript
 import { db } from "@/db";
 import { bookings } from "@thebookingkit/db";
-import { v4 as uuid } from "uuid";
 
-const newBooking = await db
+const [newBooking] = await db
   .insert(bookings)
   .values({
-    id: uuid(),
+    eventTypeId: "event-type-uuid",
     providerId: "provider-uuid",
     startsAt: new Date("2026-03-10T14:00:00.000Z"),
     endsAt: new Date("2026-03-10T14:30:00.000Z"),
@@ -136,49 +163,51 @@ const newBooking = await db
     customerName: "John Doe",
     customerPhone: "+1-555-0123",
     status: "pending",
-    createdAt: new Date(),
-    updatedAt: new Date(),
   })
   .returning();
 
-console.log("Booking created:", newBooking[0].id);
+console.log("Booking created:", newBooking.id);
 ```
 
-Query bookings with related data:
+For bookings made by customers, wrap the insert as shown in [Double-Booking Prevention](/core-concepts/double-booking-prevention/).
+
+Query a booking with related data. The schema does not declare Drizzle relations, so use joins rather than `with`:
 
 ```typescript
 import { db } from "@/db";
-import { bookings } from "@thebookingkit/db";
+import { bookings, eventTypes, payments, providers } from "@thebookingkit/db";
 import { eq } from "drizzle-orm";
 
-const booking = await db.query.bookings.findFirst({
-  where: eq(bookings.id, "booking-uuid"),
-  with: {
-    provider: true,
-    eventType: true,
-    payments: true,
-    bookingEvents: true,
-  },
-});
+const rows = await db
+  .select({
+    booking: bookings,
+    provider: providers,
+    eventType: eventTypes,
+    payment: payments, // null if there is none; one row per payment
+  })
+  .from(bookings)
+  .innerJoin(providers, eq(bookings.providerId, providers.id))
+  .innerJoin(eventTypes, eq(bookings.eventTypeId, eventTypes.id))
+  .leftJoin(payments, eq(payments.bookingId, bookings.id))
+  .where(eq(bookings.id, "booking-uuid"));
 ```
 
-Find available providers with their schedules:
+Load a provider with their schedule:
 
 ```typescript
 import { db } from "@/db";
-import { providers, availabilityRules } from "@thebookingkit/db";
+import { availabilityOverrides, availabilityRules, providers } from "@thebookingkit/db";
 import { eq } from "drizzle-orm";
 
-const provider = await db.query.providers.findFirst({
-  where: eq(providers.userId, "user-123"),
-  with: {
-    availabilityRules: true,
-    availabilityOverrides: true,
-    bookings: {
-      where: eq(bookings.status, "confirmed"),
-    },
-  },
-});
+const [provider] = await db
+  .select()
+  .from(providers)
+  .where(eq(providers.userId, "user-123"));
+
+const [rules, overrides] = await Promise.all([
+  db.select().from(availabilityRules).where(eq(availabilityRules.providerId, provider.id)),
+  db.select().from(availabilityOverrides).where(eq(availabilityOverrides.providerId, provider.id)),
+]);
 ```
 
 Create an availability rule:
@@ -186,42 +215,42 @@ Create an availability rule:
 ```typescript
 import { db } from "@/db";
 import { availabilityRules } from "@thebookingkit/db";
-import { v4 as uuid } from "uuid";
 
-const rule = await db
+const [rule] = await db
   .insert(availabilityRules)
   .values({
-    id: uuid(),
     providerId: "provider-uuid",
     rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
     startTime: "09:00",
     endTime: "17:00",
     timezone: "America/New_York",
-    createdAt: new Date(),
-    updatedAt: new Date(),
   })
   .returning();
 ```
 
-Find bookings on a specific date:
+Find bookings on a specific date. The day starts and ends in the provider's timezone, not in UTC, and a booking counts if any part of it falls on that day:
 
 ```typescript
 import { db } from "@/db";
 import { bookings } from "@thebookingkit/db";
-import { eq, and, gte, lt } from "drizzle-orm";
+import { normalizeToUTC } from "@thebookingkit/core";
+import { and, eq, gt, lt } from "drizzle-orm";
 
 const providerId = "provider-uuid";
-const dayStart = new Date(Date.UTC(2026, 2, 10, 0, 0, 0));
-const dayEnd = new Date(Date.UTC(2026, 2, 10, 23, 59, 59, 999));
+const dayStart = new Date(normalizeToUTC("2026-03-10T00:00:00", "America/New_York"));
+const dayEnd = new Date(normalizeToUTC("2026-03-11T00:00:00", "America/New_York"));
 
-const dayBookings = await db.query.bookings.findMany({
-  where: and(
-    eq(bookings.providerId, providerId),
-    gte(bookings.startsAt, dayStart),
-    lt(bookings.endsAt, dayEnd),
-    eq(bookings.status, "confirmed")
-  ),
-});
+const dayBookings = await db
+  .select()
+  .from(bookings)
+  .where(
+    and(
+      eq(bookings.providerId, providerId),
+      lt(bookings.startsAt, dayEnd),
+      gt(bookings.endsAt, dayStart),
+      eq(bookings.status, "confirmed"),
+    ),
+  );
 
 console.log(`${dayBookings.length} confirmed bookings on March 10`);
 ```
@@ -233,3 +262,5 @@ packages/db/src/schema/
 ├── tables.ts    # All 26 table definitions
 └── enums.ts     # All enum definitions
 ```
+
+Import tables from `@thebookingkit/db` or `@thebookingkit/db/schema`.

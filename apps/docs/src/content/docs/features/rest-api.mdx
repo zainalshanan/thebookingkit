@@ -3,71 +3,89 @@ title: REST API
 description: API key authentication, rate limiting, cursor pagination, and response formatting.
 ---
 
-The Booking Kit provides utilities for building a REST API layer on top of the core logic.
+The Booking Kit provides utilities for building a REST API layer on top of the core logic. They are pure functions in `@thebookingkit/server`: the routes, the key lookup and the storage are yours.
 
 ## API key management
 
+Keys are hashed with HMAC-SHA256. Set `THEBOOKINGKIT_API_KEY_SECRET` to a random string of 32 or more characters; without it these functions throw.
+
 ```typescript
-import { generateApiKey, hashApiKey, verifyApiKey, hasScope, isKeyExpired } from "@thebookingkit/core";
+import {
+  generateApiKey,
+  hashApiKey,
+  verifyApiKey,
+  hasScope,
+  isKeyExpired,
+  type ApiKeyRecord,
+} from "@thebookingkit/server";
 
 // Generate a new API key
-const key = generateApiKey();
-// Returns: GeneratedApiKey { key: "sk_live_...", hashedKey: "sha256:..." }
+const { key, prefix, hash } = generateApiKey();
+// key:    "sk_live_..."  show it to the user once, never store it
+// prefix: "sk_live_1a2b3c4d..."  safe to display later
+// hash:   store this
 
-// Hash for storage (never store the raw key)
-const hashed = hashApiKey(key.key);
-
-// Verify a key from a request
-const valid = verifyApiKey(rawKey, storedHashedKey);
+// Authenticate a request
+function authenticate(rawKey: string, findByHash: (hash: string) => ApiKeyRecord | undefined) {
+  const record = findByHash(hashApiKey(rawKey));
+  if (!record || !verifyApiKey(rawKey, record.keyHash)) return null;
+  if (isKeyExpired(record.expiresAt)) return null; // a separate check
+  return record;
+}
 
 // Check scopes
-hasScope(apiKeyRecord, "bookings:read");   // true/false
-hasScope(apiKeyRecord, "bookings:write");  // true/false
-
-// Check expiry
-isKeyExpired(apiKeyRecord); // true if past expiresAt
+const scopes: ApiKeyRecord["scopes"] = ["read:bookings"];
+hasScope(scopes, "read:bookings");  // true
+hasScope(scopes, "write:bookings"); // false
 ```
 
 ### Key scopes
 
 | Scope | Description |
 |---|---|
-| `bookings:read` | Read booking data |
-| `bookings:write` | Create, update, cancel bookings |
-| `availability:read` | Read available slots |
-| `event_types:read` | Read event type configuration |
-| `event_types:write` | Modify event types |
-| `webhooks:manage` | Create and manage webhook subscriptions |
+| `read:bookings` | Read booking data |
+| `write:bookings` | Create, update, cancel bookings |
+| `read:availability` | Read available slots |
+| `write:availability` | Change availability rules and overrides |
+| `read:event-types` | Read event type configuration |
+| `write:event-types` | Modify event types |
+| `read:webhooks` | Read webhook subscriptions |
+| `write:webhooks` | Create and manage webhook subscriptions |
+| `read:analytics` | Read analytics |
+| `admin` | Grants every scope |
+
+A scope says what a key may do, not whose data it may touch. Also filter each query by the key's `providerId` or `teamId`.
 
 ## Rate limiting
 
-Token bucket algorithm with configurable limits:
+A fixed one-minute window. The function is pure: you load the state, call it, and save the new state.
 
 ```typescript
-import { checkRateLimit } from "@thebookingkit/core";
+import { checkRateLimit, type RateLimitState } from "@thebookingkit/server";
 
-const result = checkRateLimit(currentState, {
-  maxTokens: 120,       // 120 requests
-  refillRate: 2,        // 2 tokens per second (120/min)
-  refillInterval: 1000, // Refill every 1 second
-});
+const state: RateLimitState | null = null; // load it by API key ID; null for a new key
 
-// Returns: RateLimitResult
-// { allowed: true, remaining: 119, resetAt: Date, state: RateLimitState }
+const { result, newState } = checkRateLimit(state, 120); // 120 requests per minute
+// result:   { allowed: true, remaining: 119, resetMs: 1798323600000, limit: 120 }
+// newState: { count: 1, windowStartMs: 1798323540000 }
 ```
+
+Load and save the state atomically, or concurrent requests are undercounted. Up to twice the limit can pass around a window boundary.
 
 ## Cursor-based pagination
 
 ```typescript
-import { encodeCursor, decodeCursor } from "@thebookingkit/core";
+import { encodeCursor, decodeCursor } from "@thebookingkit/server";
 
 // Encode the last item's ID and timestamp into a cursor
-const cursor = encodeCursor({ id: "abc123", createdAt: new Date() });
-// Returns: base64 string
+const cursor = encodeCursor({ id: "abc123", createdAt: new Date().toISOString() });
 
 // Decode a cursor from a request
-const { id, createdAt } = decodeCursor(cursorString);
+const data = decodeCursor(cursor);
+// Record<string, unknown>, or null if the cursor is invalid
 ```
+
+Cursors are neither signed nor encrypted. Check each decoded field before using it in a query, and take tenant filters from the session, never from the cursor.
 
 ## Response formatting
 
@@ -77,33 +95,39 @@ import {
   createErrorResponse,
   createPaginatedResponse,
   API_ERROR_CODES,
-} from "@thebookingkit/core";
+} from "@thebookingkit/server";
 
 // Success
 createSuccessResponse(booking);
 // { data: booking }
 
 // Error
-createErrorResponse("not_found", "Booking not found");
-// { error: { code: "not_found", message: "Booking not found" } }
+createErrorResponse(API_ERROR_CODES.NOT_FOUND, "Booking not found");
+// { error: { code: "NOT_FOUND", message: "Booking not found" } }
 
-// Paginated
-createPaginatedResponse(bookings, { cursor: nextCursor, hasMore: true, total: 42 });
-// { data: bookings, meta: { cursor, hasMore, total } }
+// Paginated: items, next cursor (null on the last page), optional total
+createPaginatedResponse([booking], cursor, 42);
+// { data: [booking], meta: { nextCursor: "...", hasMore: true, total: 42 } }
 ```
+
+Error codes: `NOT_FOUND`, `UNAUTHORIZED`, `FORBIDDEN`, `VALIDATION_ERROR`, `CONFLICT`, `RATE_LIMITED`, `INTERNAL_ERROR`, `PAYMENT_REQUIRED`.
 
 ## Query validation
 
 ```typescript
-import { validateSlotQueryParams, parseSortParam } from "@thebookingkit/core";
+import { validateSlotQueryParams, parseSortParam } from "@thebookingkit/server";
 
-const params = validateSlotQueryParams({
-  date: "2026-03-10",
+const { valid, errors } = validateSlotQueryParams({
+  providerId: "7d9f3c52-6f0b-4a6e-9f0e-2f4f0c1b8a11", // or teamId; must be a UUID
+  start: "2026-03-10T00:00:00Z",
+  end: "2026-03-11T00:00:00Z", // at most 90 days after start
   timezone: "America/New_York",
-  duration: "30",
 });
-// Returns validated and parsed params, or throws with validation details
+// Does not throw. errors: { field, message }[]
 
-const sort = parseSortParam("-createdAt,title");
-// Returns: [{ field: "createdAt", direction: "desc" }, { field: "title", direction: "asc" }]
+const sort = parseSortParam("-createdAt", ["createdAt", "startsAt"]);
+// { field: "createdAt", direction: "desc" }
+// null when the field is not in the allowed list
 ```
+
+`parseSortParam` reads one field, not a comma-separated list.

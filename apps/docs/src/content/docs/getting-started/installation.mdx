@@ -5,7 +5,7 @@ description: How to install and configure The Booking Kit in your project.
 
 ## Prerequisites
 
-- **Node.js** 22+ (the `thebookingkit` CLI needs 22.12+). The runtime packages also run on Cloudflare Workers, Deno and in the browser.
+- **Node.js** 22+ (the CLI needs 22.12+). The runtime packages also run on Cloudflare Workers, Deno and in the browser.
 - **PostgreSQL** 15+ (local, Neon, Supabase, Railway, Vercel Postgres, AWS RDS) — or **Cloudflare D1** via `@thebookingkit/d1`.
 
 ## Install packages
@@ -22,7 +22,7 @@ Add the packages for the parts you use:
 | `@thebookingkit/db` | store bookings in **PostgreSQL** (Drizzle schema + migrations) |
 | `@thebookingkit/d1` | store bookings in **Cloudflare D1 / SQLite** (atomic overlap guard, advisory lock) |
 | `@thebookingkit/server` | need API helpers, auth, webhooks, or the Stripe adapter |
-| `@thebookingkit/cli` | want to scaffold and add components (`npx thebookingkit`) |
+| `@thebookingkit/cli` | want to scaffold and add components (`npx @thebookingkit/cli`, no install needed) |
 
 ### Compatible versions
 
@@ -34,7 +34,13 @@ Add the packages for the parts you use:
 
 The packages are ESM and load both in bundlers (Vite, Next.js, esbuild) and under plain Node.
 
-The UI components follow the shadcn/ui convention — you copy them into your project rather than installing via npm. See the [Components overview](/components/overview) for details.
+The UI components follow the shadcn/ui convention — you copy them into your project rather than installing via npm:
+
+```bash
+npx @thebookingkit/cli add booking-calendar time-slot-picker
+```
+
+See the [Components overview](/components/overview) for details.
 
 ## Database setup
 
@@ -46,32 +52,38 @@ Create a `.env` file with your Postgres connection string:
 DATABASE_URL="postgresql://user:pass@localhost:5432/thebookingkit"
 ```
 
-### 2. Push schema
+### 2. Create the tables
 
 ```bash
+npm install -D drizzle-kit
+
 # Create tables, enums, and indexes
-npx drizzle-kit push
+npx drizzle-kit push --dialect postgresql \
+  --schema node_modules/@thebookingkit/db/dist/schema/index.js --url "$DATABASE_URL"
 
-# Apply custom SQL migrations (btree_gist extension, audit triggers, GDPR functions)
-# If using the CLI, this is handled automatically via 'npx thebookingkit migrate'
-npx tsx packages/db/src/migrate.ts
+# Apply the custom SQL: double-booking constraints, audit trigger, GDPR functions
+npx @thebookingkit/cli migrate
 ```
 
-### 3. Seed sample data (optional)
+Do not skip the second command. Drizzle cannot express the exclusion constraints, so without it the database accepts overlapping bookings. `migrate` reads `DATABASE_URL` from the environment, `.env.local` or `.env`; for the first command, the variable has to be set in your shell.
 
-```bash
-npm run db:seed -w @thebookingkit/db
-```
+:::caution
+A push offers to drop tables that are not in the given schema. If your app has its own Drizzle schema, re-export `@thebookingkit/db/schema` from it and push that instead. See [Migrations](/database/migrations).
+:::
+
+For Cloudflare D1, see the [D1 reference](/api-reference/d1).
 
 ## Local development with Docker
 
-If you don't have a Postgres instance, use the included `docker-compose.yml`:
+If you don't have a Postgres instance, start one with Docker:
 
 ```bash
-docker compose up -d
+docker run -d --name bookingkit-db -p 5432:5432 \
+  -e POSTGRES_DB=thebookingkit -e POSTGRES_USER=user -e POSTGRES_PASSWORD=pass \
+  postgres:15-alpine
 ```
 
-This starts Postgres 15 on port 5432 with a `thebookingkit` database.
+This matches the `DATABASE_URL` above. The repository also has a `docker-compose.yml` for working on The Booking Kit itself.
 
 ## Monorepo development
 
@@ -82,14 +94,14 @@ git clone https://github.com/zainalshanan/thebookingkit.git
 cd thebookingkit
 npm install
 
-# Run all tests
-turbo test
+# Build all packages (the tests need the build output)
+npm run build
 
-# Build all packages
-turbo build
+# Run all tests
+npm test
 
 # Type check
-turbo typecheck
+npm run typecheck
 ```
 
 ## Verify installation

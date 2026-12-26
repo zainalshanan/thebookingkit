@@ -17,6 +17,10 @@ SQLite stores dates as `TEXT`. String-range queries (`>=`, `<=`) only produce co
 
 ---
 
+In the examples below, `db` is your Drizzle instance (`drizzle(env.DB)`), with your own table definitions. The guard and the lock take a different object, called `guardDb` here: see [Building a `GuardDb`](#building-a-guarddb--lockdb).
+
+---
+
 ## D1DateCodec
 
 The canonical date codec. All methods are pure functions with no side effects. Use `D1DateCodec` on every date value that crosses the D1 boundary.
@@ -31,7 +35,7 @@ Converts a date value to the canonical UTC-Z string for storage or query bounds.
 
 ```typescript
 // From a Date object (most common — slot returned by getAvailableSlots)
-const stored = D1DateCodec.encode(slot.startTime);
+D1DateCodec.encode(new Date("2026-03-09T14:00:00Z"));
 // => "2026-03-09T14:00:00.000Z"
 
 // From a UTC-Z string (pass-through, normalized)
@@ -54,7 +58,7 @@ D1DateCodec.encode("2026-03-10T09:00:00", { timezone: "Australia/Sydney" });
 
 **Throws**
 - `D1DateEncodeError` — local ISO string passed without `options.timezone`.
-- `RangeError` — unrecognized format or invalid timezone.
+- `RangeError` — unrecognized format, invalid timezone, or a date that does not exist, such as `2026-02-30`.
 
 ### `D1DateCodec.decode()`
 
@@ -82,17 +86,19 @@ Legacy local-ISO rows written before this codec was adopted are handled transpar
 Builds `gte`/`lte` string bounds for a single-day range query.
 
 ```typescript
-const { gte, lte } = D1DateCodec.dayBounds("2026-03-09");
+const bounds = D1DateCodec.dayBounds("2026-03-09");
 // gte => "2026-03-09T00:00:00.000Z"
 // lte => "2026-03-09T23:59:59.999Z"
 
 const rows = await db.select().from(bookings)
   .where(and(
     eq(bookings.barberId, barberId),
-    gte(bookings.startsAt, bounds.gte),
-    lte(bookings.startsAt, bounds.lte),
+    lte(bookings.startsAt, bounds.lte), // starts before the day ends
+    gt(bookings.endsAt, bounds.gte), // and ends after it starts
   )).all();
 ```
+
+Match on overlap, as here. A query on `startsAt` alone misses bookings that began the day before and run into this one.
 
 **Parameters**
 
@@ -116,13 +122,15 @@ const { gte, lte } = D1DateCodec.rangeBounds({
 Builds a `{ start: Date; end: Date }` range from a date string for passing to `getAvailableSlots()`.
 
 ```typescript
+import { getAvailableSlots } from "@thebookingkit/core";
+
 const range = D1DateCodec.toDateRange("2026-03-09");
-getAvailableSlots(rules, overrides, bookings, range, timezone, opts);
+getAvailableSlots(rules, overrides, existingBookings, range, timezone, opts);
 ```
 
 ### `D1DateCodec.isLegacyFormat()`
 
-Returns `true` if the string is in legacy local-ISO format (no Z suffix). Use during migration to identify rows that need updating.
+Returns `true` if the string is in legacy local-ISO format (no Z suffix). To find rows to migrate, use [`findLegacyRows()`](#findlegacyrows) instead: it also catches SQLite's `CURRENT_TIMESTAMP` format, UTC offsets, and missing milliseconds.
 
 ```typescript
 D1DateCodec.isLegacyFormat("2026-03-09T14:00:00");   // true
@@ -142,7 +150,7 @@ import { D1DateDecodeError, D1DateEncodeError } from "@thebookingkit/d1";
 | `D1DateDecodeError` | `D1_DATE_DECODE_ERROR` | Raw string cannot be parsed to a valid UTC Date |
 | `D1DateEncodeError` | `D1_DATE_ENCODE_ERROR` | Local ISO string passed to `encode()` without a timezone |
 
-Both expose a `raw` property with the original string and a descriptive message explaining the required format.
+Both have a message explaining the required format. `D1DateDecodeError` also has a `raw` property with the original string.
 
 ---
 
@@ -161,6 +169,7 @@ import {
   d1LocalDayQuery,
   localToday,
 } from "@thebookingkit/d1";
+import { getAvailableSlots } from "@thebookingkit/core";
 ```
 
 ### `d1BookingRowsToInputs()`
@@ -171,8 +180,8 @@ Converts raw D1 booking rows into `BookingInput[]` for `getAvailableSlots()` and
 const rows = await db.select().from(bookings)
   .where(and(
     eq(bookings.barberId, barberId),
-    gte(bookings.startsAt, bounds.gte),
-    lte(bookings.startsAt, bounds.lte),
+    lte(bookings.startsAt, bounds.lte), // starts before the day ends
+    gt(bookings.endsAt, bounds.gte), // and ends after it starts
   )).all();
 
 const inputs = d1BookingRowsToInputs(rows);
@@ -204,7 +213,7 @@ const overrideInputs = d1OverrideRowsToInputs(overrideRows);
 | `date` | `string` | Date as UTC-Z string |
 | `startTime` | `string \| null` | Wall-clock time in `"HH:mm"` format, or `null` |
 | `endTime` | `string \| null` | Wall-clock time in `"HH:mm"` format, or `null` |
-| `isUnavailable` | `number \| boolean` | Whether the provider is blocked for this date |
+| `isUnavailable` | `number \| boolean` | Whether the provider is blocked: for these hours, or for the whole date if they are `null` |
 
 ### `d1AvailabilityRuleRowsToInputs()`
 
@@ -235,15 +244,16 @@ const rules = d1AvailabilityRuleRowsToInputs(ruleRows);
 Convenience wrapper around `D1DateCodec.encode()` for use at INSERT/UPDATE time.
 
 ```typescript
-await db.insert(bookings).values({
-  startsAt: encodeD1Date(slot.startTime),
-  endsAt:   encodeD1Date(slot.endTime),
-  // ...
-});
+await db.update(availabilityRules)
+  .set({ validUntil: encodeD1Date(new Date("2026-06-30T00:00:00Z")) })
+  .where(eq(availabilityRules.providerId, providerId));
+
 
 // With local ISO string and explicit timezone:
 encodeD1Date("2026-03-10T09:00:00", "Australia/Sydney");
 ```
+
+To write bookings, use [`insertBookingIfFree()`](#insertbookingiffree), which encodes dates itself.
 
 ### `d1DayBounds()`
 
@@ -264,8 +274,8 @@ const { bounds, dateRange } = d1DayQuery("2026-03-09");
 const rows = await db.select().from(bookings)
   .where(and(
     eq(bookings.barberId, barberId),
-    gte(bookings.startsAt, bounds.gte),
-    lte(bookings.startsAt, bounds.lte),
+    lte(bookings.startsAt, bounds.lte), // starts before the day ends
+    gt(bookings.endsAt, bounds.gte), // and ends after it starts
   )).all();
 
 // 2. Feed into slot engine — same UTC boundary, no mismatch
@@ -276,7 +286,7 @@ const slots = getAvailableSlots(
 
 ### `d1LocalDayQuery()`
 
-Timezone-aware variant of `d1DayQuery()`. Use when the provider's timezone is far from UTC (e.g. `"Australia/Sydney"`, `"Asia/Tokyo"`). The UTC-midnight bounds from `d1DayQuery` miss bookings that cross midnight UTC.
+Timezone-aware variant of `d1DayQuery()`. Use when the provider's timezone is far from UTC (e.g. `"Australia/Sydney"`, `"Asia/Tokyo"`). The UTC-midnight bounds from `d1DayQuery` cover a different 24 hours from the provider's day.
 
 ```typescript
 const { bounds, dateRange } = d1LocalDayQuery("2026-03-09", "Australia/Sydney");
@@ -321,6 +331,7 @@ Postgres solves this with `EXCLUDE USING gist`. D1 has no range-exclusion constr
 | Layer | Mechanism | Guarantee |
 |---|---|---|
 | [`insertBookingIfFree()`](#insertbookingiffree) | Overlap check + INSERT in **one** SQL statement | **Authoritative.** Concurrent requests cannot interleave, with or without a lock |
+| [`updateBookingIfFree()`](#updatebookingiffree) | The same check for an `UPDATE` | **Authoritative.** Use it to move, reassign, or reactivate a booking |
 | [`BOOKINGS_UNIQUE_SLOT_DDL`](#bookings_unique_slot_ddl) | Opt-in partial unique index | Schema-level backstop for code paths that bypass the guard |
 | [`D1BookingLock`](#d1bookinglock) | Advisory compare-and-swap lock | Reduces contention, returns friendly errors. **Advisory only** |
 
@@ -338,13 +349,13 @@ Postgres solves this with `EXCLUDE USING gist`. D1 has no range-exclusion constr
 import type { GuardDb } from "@thebookingkit/d1";
 
 // Raw D1 binding (Workers)
-const db: GuardDb = {
+const guardDb: GuardDb = {
   run: (sql, params = []) => env.DB.prepare(sql).bind(...params).run(),
 };
 
-// Drizzle (drizzle-orm/d1) — reach through to the underlying binding
-const db: GuardDb = {
-  run: (sql, params = []) => drizzle.$client.prepare(sql).bind(...params).run(),
+// Or from a Drizzle instance (drizzle-orm/d1): reach through to the binding
+const guardDbFromDrizzle: GuardDb = {
+  run: (sql, params = []) => db.$client.prepare(sql).bind(...params).run(),
 };
 ```
 
@@ -357,7 +368,7 @@ Inserts a booking only if the slot is still free, atomically. Needs no lock and 
 ```typescript
 import { insertBookingIfFree } from "@thebookingkit/d1";
 
-const { inserted } = await insertBookingIfFree(db, {
+const { inserted } = await insertBookingIfFree(guardDb, {
   id:            crypto.randomUUID(),
   provider_id:   barberId,
   event_type_id: eventTypeId,
@@ -384,14 +395,14 @@ SELECT ?, ?, ?, ?, ?
 WHERE NOT EXISTS (
   SELECT 1 FROM "bookings"
   WHERE "provider_id" = ?
-    AND ("status" IS NULL OR "status" NOT IN (?, ?, ?))
+    AND ("status" IS NULL OR "status" NOT IN (?, ?, ?, ?))
     AND "starts_at" < ?   -- new end
     AND "ends_at"   > ?   -- new start
 )
 ```
 
-`statement.params` carries 11 entries in this example, in order: the 5 inserted
-values, the scope value, the 3 inactive statuses, the window end, then the
+`statement.params` carries 12 entries in this example, in order: the 5 inserted
+values, the scope value, the 4 inactive statuses, the window end, then the
 window start.
 
 SQLite runs a single statement inside an implicit transaction holding the write lock, and D1 serializes all writes against one primary — so the `NOT EXISTS` check cannot be invalidated between evaluation and insertion.
@@ -401,11 +412,12 @@ SQLite runs a single statement inside an implicit transaction holding the write 
 | Parameter | Type | Description |
 |---|---|---|
 | `db` | `GuardDb` | DB client with a `run(sql, params)` method returning the driver result |
-| `values` | `Record<string, unknown>` | Columns to insert. Must include the scope, start, and end columns |
+| `values` | `Record<string, unknown>` | Columns to insert. Must include the scope, start, and end columns. `Date` values in any column are encoded for you |
 | `options.columns` | `BookingGuardColumns` | Override table/column names. Defaults: `bookings`, `provider_id`, `starts_at`, `ends_at`, `status`, `id` |
-| `options.inactiveStatuses` | `readonly string[]` | Statuses that do NOT block. Default `["cancelled", "rejected", "no_show"]` |
+| `options.inactiveStatuses` | `readonly string[]` | Statuses that do NOT block. Default `["cancelled", "rejected", "no_show", "rescheduled"]` |
 | `options.conflictWindow` | `{ startsAt, endsAt }` | Widen the *conflict check* without changing inserted values — use for buffer time |
-| `options.excludeId` | `string` | Ignore this row id when checking. Required when rescheduling a booking into an overlapping window |
+| `options.excludeId` | `string` | Ignore this row id when checking. Required when the new row replaces an existing booking |
+| `options.additionalScopes` | `readonly string[]` | More columns that must also be free, e.g. `["resource_id"]` to guard the provider and the resource in one statement |
 
 **Returns** `{ inserted: boolean, changes: number, statement: { sql, params } }`.
 
@@ -423,7 +435,7 @@ Intervals are half-open `[startsAt, endsAt)`, matching the slot engine. Back-to-
 | 09:00–09:30 | 09:30–10:00 | **Allowed** |
 | 09:00–09:30 | 08:30–09:00 | **Allowed** |
 
-A row blocks unless its status is `cancelled`, `rejected`, or `no_show` — identical to `getActiveBookings()` in `@thebookingkit/core`. The predicate is `NOT IN`, so any status added in future blocks by default.
+A row blocks unless its status is `cancelled`, `rejected`, `no_show`, or `rescheduled` — identical to `getActiveBookings()` in `@thebookingkit/core` and to the Postgres `EXCLUDE` constraints. The predicate is `NOT IN`, so any status added in future blocks by default.
 
 :::note[Requires canonical dates]
 The guard compares date columns lexicographically as TEXT, which is exact only for the fixed-width UTC-Z format from `D1DateCodec.encode()`. Run [`findLegacyRows()`](#findlegacyrows) and [`migrateRowDates()`](#migraterowdates) before relying on it if your table predates the codec.
@@ -431,10 +443,10 @@ The guard compares date columns lexicographically as TEXT, which is exact only f
 
 #### Buffer time
 
-Pass a widened `conflictWindow` while `values` carries the true appointment times:
+Pass a widened `conflictWindow` while `values` carries the true appointment times. Widen both sides by the larger of your two buffers, which is the gap the slot engine keeps:
 
 ```typescript
-await insertBookingIfFree(db, values, {
+await insertBookingIfFree(guardDb, values, {
   conflictWindow: {
     startsAt: subMinutes(slot.startTime, 15),
     endsAt:   addMinutes(slot.endTime, 15),
@@ -444,48 +456,70 @@ await insertBookingIfFree(db, values, {
 
 #### Rescheduling
 
-Rescheduling writes a *new* row and retires the old one. Without `excludeId`
-the new row conflicts with the booking it is replacing:
+To move a booking in place, use [`updateBookingIfFree()`](#updatebookingiffree).
+
+To keep the old row as history, insert the new one first and retire the old one only if that worked. `excludeId` stops the booking from conflicting with its own old time:
 
 ```typescript
-// 1. Retire the old booking so it stops blocking the slot.
-await db.run(`UPDATE bookings SET status = 'rescheduled' WHERE id = ?`, [originalId]);
+import { BookingConflictError } from "@thebookingkit/core";
 
-// 2. Insert the replacement, ignoring the row being moved.
-const { inserted } = await insertBookingIfFree(db, newValues, { excludeId: originalId });
-if (!inserted) {
-  await db.run(`UPDATE bookings SET status = 'confirmed' WHERE id = ?`, [originalId]);
-  throw new BookingConflictError();
-}
+// 1. Insert the replacement, ignoring the row being moved.
+const { inserted } = await insertBookingIfFree(guardDb, newValues, { excludeId: originalId });
+if (!inserted) throw new BookingConflictError();
+
+// 2. Retire the old booking, which frees its slot.
+await guardDb.run(`UPDATE bookings SET status = 'rescheduled' WHERE id = ?`, [originalId]);
 ```
 
-`excludeId` must be a non-empty string. A non-string binds as SQL `NULL`, and
-`"id" <> NULL` is `NULL` for every row — which would null the whole predicate and
-disable the guard, so it is rejected with a `RangeError`.
+`excludeId` must be a non-empty string; anything else is rejected with a `RangeError`.
 
-Note `'rescheduled'` still blocks on D1 (it is not in `D1_INACTIVE_STATUSES`), which
-is why step 1 alone is not enough and `excludeId` is required.
+### `updateBookingIfFree()`
+
+A plain `UPDATE` bypasses the insert guard. Use this for every write that can make an existing row start occupying time: moving it, assigning it to another provider, or reactivating it.
+
+```typescript
+import { updateBookingIfFree } from "@thebookingkit/d1";
+
+// Move a booking
+const { updated } = await updateBookingIfFree(guardDb, originalId, {
+  starts_at: slot.startTime,
+  ends_at: slot.endTime,
+  updated_at: new Date(),
+});
+
+// Reactivate a cancelled booking, unless its slot has been rebooked
+await updateBookingIfFree(guardDb, originalId, { status: "confirmed" });
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+|---|---|---|
+| `db` | `GuardDb` | As for `insertBookingIfFree()` |
+| `id` | `string` | Primary key of the booking |
+| `values` | `Record<string, unknown>` | Columns to set. Give the start and end columns together. Anything left out is taken from the stored row |
+| `options` | `UpdateIfFreeOptions` | As for `insertBookingIfFree()`, without `excludeId`: the row never conflicts with itself |
+
+**Returns** `{ updated: boolean, changes: number, statement: { sql, params } }`. `updated` is `false` when the slot is taken or no row has that ID.
+
+An update that leaves the booking inactive, such as a cancellation, is not guarded. `buildUpdateIfFree()` builds the statement without running it.
 
 ### `insertBookingOrThrow()`
 
 Identical to `insertBookingIfFree()` but throws `BookingConflictError` (from `@thebookingkit/core`, code `BOOKING_CONFLICT`) instead of returning `inserted: false`. Use it when your handler already maps that error to HTTP 409, so the D1 and Postgres paths raise the same error type.
 
-:::caution[Blocking statuses differ between backends]
-The D1 guard mirrors core's `INACTIVE_STATUSES` (`cancelled`, `rejected`, `no_show`), while the Postgres `EXCLUDE` constraint uses `cancelled`, `rejected`, `rescheduled`. So a `no_show` blocks the slot in Postgres but not on D1, and a `rescheduled` blocks on D1 but not in Postgres. Align them before relying on identical behaviour across backends.
-:::
-
 ### `insertResourceBookingIfFree()`
 
 `insertBookingIfFree()` pre-scoped to `resource_id` — the D1 counterpart of the Postgres `EXCLUDE` constraint on `(resource_id, tstzrange(starts_at, ends_at))`.
 
-This guards the **resource only**. It does not check the provider, so a provider can still be double-booked across two different resources. A single statement can guard one scope atomically; see the JSDoc on `insertResourceBookingIfFree` for the two-step pattern when both must hold, or apply `BOOKINGS_UNIQUE_SLOT_DDL`, whose two indexes cover provider and resource independently.
+By default this guards the **resource only**: a provider can still be double-booked across two different resources. To check both in the same atomic statement, pass `additionalScopes`, as below.
 
 It also enforces **one booking per resource at a time**, matching Postgres. A resource's `capacity` is the party size it seats, not a number of concurrent bookings.
 
 ```typescript
 import { insertResourceBookingIfFree } from "@thebookingkit/d1";
 
-const { inserted } = await insertResourceBookingIfFree(db, {
+const { inserted } = await insertResourceBookingIfFree(guardDb, {
   id:             crypto.randomUUID(),
   resource_id:    tableId,
   provider_id:    providerId,      // NOT NULL in BOOKINGS_DDL
@@ -497,18 +531,25 @@ const { inserted } = await insertResourceBookingIfFree(db, {
   status:         "confirmed",
   created_at:     new Date(),      // NOT NULL
   updated_at:     new Date(),      // NOT NULL
+}, {
+  additionalScopes: ["provider_id"], // the provider must be free too
 });
 ```
 
 ### `buildInsertIfFree()`
 
-Builds the statement without executing it — for `db.batch([...])`, a custom driver, or inspection.
+Builds the statement without executing it — for `env.DB.batch([...])`, a custom driver, or inspection.
 
 ```typescript
+import { buildInsertIfFree } from "@thebookingkit/d1";
+import { BookingConflictError } from "@thebookingkit/core";
+
 const { sql, params } = buildInsertIfFree(values);
 const res = await env.DB.prepare(sql).bind(...params).run();
 if (res.meta.changes === 0) throw new BookingConflictError();
 ```
+
+In a batch, inserting zero rows is not an error, so the other statements still commit. Do not batch it with statements that assume it succeeded.
 
 ### `BOOKINGS_UNIQUE_SLOT_DDL`
 
@@ -516,19 +557,23 @@ if (res.meta.changes === 0) throw new BookingConflictError();
 
 ```typescript
 import { BOOKINGS_UNIQUE_SLOT_DDL } from "@thebookingkit/d1";
-await db.exec(BOOKINGS_UNIQUE_SLOT_DDL); // two statements — exec, not run
+
+// Two statements. D1's exec() treats every line as a statement, so prepare each one
+await env.DB.batch(
+  BOOKINGS_UNIQUE_SLOT_DDL.split(";\n\n").map((sql) => env.DB.prepare(sql)),
+);
 ```
 
 Scope and limits:
 
 - Catches **identical start times** only. Partial overlaps are not covered — a unique index cannot express range exclusion. `insertBookingIfFree()` remains the authoritative overlap guard.
-- Cancelled, rejected, and no-show rows are excluded, so a cancelled slot can be rebooked.
+- Cancelled, rejected, no-show, and rescheduled rows are excluded, so a cancelled slot can be rebooked.
 - **Do not apply this if your deployment writes one booking row per attendee** for group events. The standard schema models group bookings as one `bookings` row with N `booking_seats` children, which this index supports.
 - Creation fails if the table already contains violating rows. Find them first:
 
 ```sql
 SELECT provider_id, starts_at, COUNT(*) FROM bookings
-WHERE status NOT IN ('cancelled', 'rejected', 'no_show')
+WHERE status NOT IN ('cancelled', 'rejected', 'no_show', 'rescheduled')
 GROUP BY provider_id, starts_at HAVING COUNT(*) > 1;
 ```
 
@@ -570,9 +615,10 @@ A lease can still expire while its holder is mid-callback. That is detected: `wi
 ### `D1BookingLock`
 
 ```typescript
-import { D1BookingLock } from "@thebookingkit/d1";
+import { D1BookingLock, d1BookingRowsToInputs, insertBookingOrThrow } from "@thebookingkit/d1";
+import { BookingConflictError, isSlotAvailable } from "@thebookingkit/core";
 
-const lock = new D1BookingLock(rawDb, {
+const lock = new D1BookingLock(guardDb, {
   tableName:     "booking_locks", // default
   lockTtlMs:     10_000,          // 10 seconds (safety valve for crashed workers)
   maxRetries:    5,               // default
@@ -583,12 +629,17 @@ const lock = new D1BookingLock(rawDb, {
 
 await lock.withLock(`${barberId}:${dateStr}`, async () => {
   // This block is serialized per lockKey
-  const existing = await db.select().from(bookings).where(...).all();
+  const existing = await db.select().from(bookings)
+    .where(and(
+      eq(bookings.barberId, barberId),
+      lte(bookings.startsAt, bounds.lte),
+      gt(bookings.endsAt, bounds.gte),
+    )).all();
   const available = isSlotAvailable(rules, [], d1BookingRowsToInputs(existing), start, end);
   if (!available.available) throw new BookingConflictError();
 
   // Authoritative write — rejects the race even if the lease lapsed
-  await insertBookingOrThrow(db, values);
+  await insertBookingOrThrow(guardDb, values);
 });
 ```
 
@@ -596,7 +647,7 @@ await lock.withLock(`${barberId}:${dateStr}`, async () => {
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `db` | `LockDb` | — | DB client with a `run(sql, params)` method |
+| `db` | `LockDb` | — | The `{ run }` adapter from [Building a `GuardDb`](#building-a-guarddb--lockdb). Not `env.DB`, and not a Drizzle instance |
 | `options.tableName` | `string` | `"booking_locks"` | Name of the lock table |
 | `options.lockTtlMs` | `number` | `10_000` | Lock TTL in ms (prevents stale locks from crashed workers) |
 | `options.maxRetries` | `number` | `5` | Maximum acquire attempts before throwing. Must be ≥ 1 |
@@ -641,7 +692,7 @@ interface LockHandle {
 await lock.withLock(key, async (handle) => {
   await chargeCard();                       // slow
   if (!await handle.extend()) throw new Error("lost lock");
-  await insertBookingOrThrow(db, values);
+  await insertBookingOrThrow(guardDb, values);
 });
 ```
 
@@ -652,7 +703,7 @@ Factory function alternative to `new D1BookingLock()`:
 ```typescript
 import { createD1BookingLock } from "@thebookingkit/d1";
 
-const lock = createD1BookingLock(db, { lockTtlMs: 15_000 });
+const lock = createD1BookingLock(guardDb, { lockTtlMs: 15_000 });
 ```
 
 ### `LockAcquisitionError`
@@ -678,13 +729,14 @@ try {
 Thrown when the lock was no longer held by the time the critical section finished. This is decided by the release itself — the `DELETE` is scoped to the holder token, so matching no row proves the lease was lost. A slow release does not trigger it. The callback already ran to completion, so any writes it performed may have raced with a request that reclaimed the expired lock. The callback's return value is preserved on `.result`.
 
 ```typescript
+import { LockLeaseExpiredError } from "@thebookingkit/d1";
+
 try {
   await lock.withLock(key, fn);
 } catch (err) {
-  if (err instanceof LockLeaseExpiredError) {
-    // err.code === "LOCK_LEASE_EXPIRED"
-    // err.result, err.heldForMs, err.lockTtlMs
-  }
+  if (!(err instanceof LockLeaseExpiredError)) throw err;
+  // err.code === "LOCK_LEASE_EXPIRED"
+  console.warn("lease expired", err.lockKey, err.heldForMs, err.lockTtlMs, err.result);
 }
 ```
 
@@ -768,7 +820,7 @@ const rules = intersectSchedulesToRules(
 | Field | Type | Description |
 |---|---|---|
 | `startTime` | `string \| null` | Wall-clock start in `"HH:mm"` format, or `null` when `isOff` is `true` |
-| `endTime` | `string \| null` | Wall-clock end in `"HH:mm"` format, or `null` when `isOff` is `true` |
+| `endTime` | `string \| null` | Wall-clock end in `"HH:mm"` format, `"24:00"` for midnight, or `null` when `isOff` is `true`. Must be after `startTime` |
 | `isOff` | `boolean` | `true` means the provider is closed for the full day |
 
 **`DayOfWeek`** — `"monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday"`
@@ -785,19 +837,28 @@ import {
   d1ResourceOverrideRowsToInputs,
   D1ResourceBookingLock,
   createD1ResourceBookingLock,
+  insertResourceBookingIfFree,
   type D1ResourceRow,
   type D1ResourceAvailabilityRuleRow,
   type D1ResourceAvailabilityOverrideRow,
 } from "@thebookingkit/d1";
 ```
 
-These functions follow the same patterns as their booking counterparts. `D1ResourceBookingLock` uses the same advisory lock table with a resource-scoped key (e.g. `"resource:${resourceId}:${dateStr}"`).
+These functions follow the same patterns as their booking counterparts. `D1ResourceBookingLock` uses the same advisory lock table with a resource-scoped key (`"resource:${resourceId}:${dateStr}"`):
+
+```typescript
+const resourceLock = createD1ResourceBookingLock(guardDb);
+
+await resourceLock.withResourceLock(tableId, "2026-03-09", async () => {
+  await insertResourceBookingIfFree(guardDb, values);
+});
+```
 
 ---
 
 ## Migration Utilities
 
-Tools for the one-time data migration from legacy local-ISO date storage to canonical UTC-Z format.
+Tools for the one-time data migration from other date formats to canonical UTC-Z.
 
 ```typescript
 import {
@@ -811,15 +872,30 @@ import {
 
 ### `findLegacyRows()`
 
-Filters an in-memory array of rows, returning those whose date columns are in legacy local-ISO format. It does not query the database — fetch the rows yourself first.
+Filters an in-memory array of rows, returning those with a datetime that is not exactly `YYYY-MM-DDTHH:mm:ss.sssZ`: no timezone, SQLite's `CURRENT_TIMESTAMP` format, a UTC offset, or missing milliseconds. It does not query the database — fetch the rows yourself first.
 
 ### `migrateRowDates()`
 
-Returns the canonical UTC-Z replacements for one row's legacy date columns. It computes an updates object; it does not write anything. Uses `D1DateCodec.isLegacyFormat()` to detect and `D1DateCodec.encode()` to normalize.
+Returns the canonical UTC-Z replacements for one row's legacy date columns. It computes an updates object; it does not write anything. It rewrites exactly the values that `findLegacyRows()` reports. Throws `RangeError` for a date that does not exist, or for `legacyInterpretation: "tz"` without a `timezone`.
 
 ### `buildMigrationSql()`
 
 Generates the single SQL `UPDATE` statement needed to migrate one row. Useful for reviewing before applying.
+
+```typescript
+const columns: MigrationColumn[] = [{ name: "starts_at" }, { name: "ends_at" }];
+
+const { results } = await env.DB.prepare("SELECT id, starts_at, ends_at FROM bookings").all();
+for (const row of findLegacyRows(results, columns)) {
+  const { sql, params } = buildMigrationSql(
+    "bookings",
+    "id",
+    String(row.id),
+    migrateRowDates(row, columns),
+  );
+  await env.DB.prepare(sql).bind(...params).run();
+}
+```
 
 ### `TableMigrationPlan`
 
@@ -834,7 +910,7 @@ Generates the single SQL `UPDATE` statement needed to migrate one row. Useful fo
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `name` | `string` | — | Column name in the SQL table |
-| `legacyInterpretation` | `"utc" \| "tz"` | `"utc"` | How to interpret legacy local-ISO values. Use `"utc"` for Cloudflare Workers (always UTC), `"tz"` for servers with a non-UTC local timezone |
+| `legacyInterpretation` | `"utc" \| "tz"` | `"utc"` | How to interpret values that carry no timezone. Values with a `Z` or an offset ignore it. Use `"utc"` for Cloudflare Workers (always UTC), `"tz"` for servers with a non-UTC local timezone |
 | `timezone` | `string` | — | Required when `legacyInterpretation` is `"tz"` |
 
 ---
@@ -861,11 +937,16 @@ import {
   EMAIL_DDL,
   CUSTOMER_DDL,
   WALK_IN_DDL,
-  ALL_DDL,       // All of the above concatenated
+  ALL_DDL,                     // All of the above, in dependency order
+  BOOKINGS_UNIQUE_SLOT_DDL,    // Opt-in, not in ALL_DDL
+  MIGRATION_0002_DEPOSITS_DDL, // Adds deposit columns to a database created before 0.3.0
 } from "@thebookingkit/d1";
 
-// Apply all tables in one migration:
-await db.exec(ALL_DDL);
+// Apply all tables in one migration. D1's exec() treats every line as a
+// statement and rejects this SQL, so prepare the statements one by one:
+await env.DB.batch(
+  ALL_DDL.split(";\n\n").map((sql) => env.DB.prepare(sql)),
+);
 ```
 
 ---
@@ -876,16 +957,21 @@ await db.exec(ALL_DDL);
 import {
   D1BookingLock,
   insertBookingOrThrow,
-  d1DayQuery,
   d1LocalDayQuery,
   d1BookingRowsToInputs,
   d1AvailabilityRuleRowsToInputs,
-  weeklyScheduleToRules,
-  encodeD1Date,
   localToday,
+  type GuardDb,
 } from "@thebookingkit/d1";
-import { getAvailableSlots, isSlotAvailable } from "@thebookingkit/core";
-import { BookingConflictError } from "@thebookingkit/server";
+import { BookingConflictError, getAvailableSlots, isSlotAvailable } from "@thebookingkit/core";
+import { drizzle } from "drizzle-orm/d1";
+import { and, eq, gt, lte } from "drizzle-orm";
+import { availabilityRules, bookings } from "@/db/schema"; // your Drizzle SQLite tables
+
+const db = drizzle(env.DB);
+const guardDb: GuardDb = {
+  run: (sql, params = []) => env.DB.prepare(sql).bind(...params).run(),
+};
 
 // ── Step 1: Get today's date in the provider's timezone ──────────────────────
 const timezone = "Australia/Sydney";
@@ -895,15 +981,18 @@ const today = localToday(timezone);
 const { bounds, dateRange } = d1LocalDayQuery(today, timezone);
 
 // ── Step 3: Fetch data from D1 ───────────────────────────────────────────────
-const [ruleRows, bookingRows] = await Promise.all([
-  db.select().from(availabilityRules).where(eq(availabilityRules.barberId, barberId)).all(),
+const fetchBookings = () =>
   db.select().from(bookings).where(
     and(
       eq(bookings.barberId, barberId),
-      gte(bookings.startsAt, bounds.gte),
       lte(bookings.startsAt, bounds.lte),
+      gt(bookings.endsAt, bounds.gte),
     )
-  ).all(),
+  ).all();
+
+const [ruleRows, bookingRows] = await Promise.all([
+  db.select().from(availabilityRules).where(eq(availabilityRules.barberId, barberId)).all(),
+  fetchBookings(),
 ]);
 
 // ── Step 4: Convert to core types ────────────────────────────────────────────
@@ -919,25 +1008,27 @@ const slots = getAvailableSlots(rules, [], existingBookings, dateRange, timezone
 // ── Step 6: Book a slot with double-booking protection ───────────────────────
 // The lock keeps contention low and produces friendly errors; the guarded
 // insert is what actually makes a double booking impossible.
-const lock = new D1BookingLock(rawDb);
+const lock = new D1BookingLock(guardDb);
 
 await lock.withLock(`${barberId}:${today}`, async () => {
   // Re-fetch inside the lock to reject obvious conflicts early
-  const freshRows = await db.select().from(bookings).where(...).all();
-  const fresh = d1BookingRowsToInputs(freshRows);
+  const fresh = d1BookingRowsToInputs(await fetchBookings());
 
-  const available = isSlotAvailable(rules, [], fresh, selectedStart, selectedEnd);
+  const available = isSlotAvailable(rules, [], fresh, selectedStart, selectedEnd, 0, 10);
   if (!available.available) throw new BookingConflictError();
 
   // Atomic: the overlap check and the INSERT are a single SQL statement
-  await insertBookingOrThrow(rawDb, {
-    id:          crypto.randomUUID(),
-    provider_id: barberId,
-    starts_at:   selectedStart,
-    ends_at:     selectedEnd,
-    status:      "confirmed",
-    created_at:  new Date(),
-    updated_at:  new Date(),
+  await insertBookingOrThrow(guardDb, {
+    id:             crypto.randomUUID(),
+    provider_id:    barberId,
+    event_type_id:  eventTypeId,
+    customer_email: email,
+    customer_name:  name,
+    starts_at:      selectedStart,
+    ends_at:        selectedEnd,
+    status:         "confirmed",
+    created_at:     new Date(),
+    updated_at:     new Date(),
   });
 });
 ```

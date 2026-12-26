@@ -25,20 +25,22 @@ function getAvailableSlots(
 | Parameter | Type | Description |
 |---|---|---|
 | `rules` | `AvailabilityRuleInput[]` | Provider's recurring availability rules |
-| `overrides` | `AvailabilityOverrideInput[]` | Date-specific overrides (block or extend hours) |
-| `existingBookings` | `BookingInput[]` | Non-cancelled bookings in the date range |
-| `dateRange` | `DateRange` | `{ start: Date, end: Date }` to compute slots for |
+| `overrides` | `AvailabilityOverrideInput[]` | Date-specific overrides (block or replace hours) |
+| `existingBookings` | `BookingInput[]` | Bookings that overlap the date range. Cancelled, rejected, no-show, and rescheduled ones are ignored |
+| `dateRange` | `DateRange` | `{ start: Date, end: Date }` to compute slots for. See [below](#date-range) |
 | `customerTimezone` | `string` | IANA timezone for `localStart`/`localEnd` formatting |
-| `options` | `SlotComputeOptions` | Duration, buffer, and interval config |
+| `options` | `SlotComputeOptions` | Duration, buffer, interval, and release config |
 
 **Options:**
 
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `duration` | `number` | `30` | Slot duration in minutes |
-| `bufferBefore` | `number` | `0` | Minutes of padding before each slot |
-| `bufferAfter` | `number` | `0` | Minutes of padding after each slot |
+| `bufferBefore` | `number` | `0` | Minutes to keep free before each appointment |
+| `bufferAfter` | `number` | `0` | Minutes to keep free after each appointment |
 | `slotInterval` | `number` | same as duration | Minutes between slot start times |
+| `now` | `Date` | `new Date()` | Slots before this time are left out. Set it in tests to get the same result every time |
+| `slotRelease` | `SlotReleaseConfig` | — | Release slots gradually. See [Slot Release](/features/slot-release/) |
 
 **Returns:** `Slot[]` sorted by start time.
 
@@ -48,8 +50,20 @@ interface Slot {
   endTime: string;     // UTC ISO-8601
   localStart: string;  // Formatted in customer timezone
   localEnd: string;    // Formatted in customer timezone
+  releaseMetadata?: { discountPercent: number };  // Only with the "discount_incentive" release strategy
 }
 ```
+
+`localStart` and `localEnd` look like `"2026-03-09T09:00:00"`, without an offset. They are for display; use `startTime` and `endTime` to identify and store a slot.
+
+#### Date range
+
+Both dates must be UTC `Date` objects. Each is read in one of two ways:
+
+- **As a calendar date** if `start` is UTC midnight, or `end` is UTC midnight or in the last minute of the UTC day. You get the provider's whole local day of that date, wherever the provider is.
+- **As an instant** otherwise, such as `new Date()`. Slots that end by `start` or begin after `end` are left out.
+
+See [Timezone Handling](/core-concepts/timezone-handling/#common-pitfall-daterange-must-be-utc) for examples.
 
 ### `isSlotAvailable()`
 
@@ -60,10 +74,14 @@ function isSlotAvailable(
   rules: AvailabilityRuleInput[],
   overrides: AvailabilityOverrideInput[],
   existingBookings: BookingInput[],
-  slotStart: Date,
-  slotEnd: Date,
+  startTime: Date,
+  endTime: Date,
+  bufferBefore?: number,  // minutes, default 0
+  bufferAfter?: number,   // minutes, default 0
 ): SlotAvailabilityResult
 ```
+
+Pass the same buffers as you do to `getAvailableSlots()`. It does not check that the slot is in the future, or that it starts on your `slotInterval`.
 
 **Returns:**
 
@@ -80,39 +98,52 @@ type SlotAvailabilityResult =
 Each availability rule contains an RRULE string, start/end times, and a timezone. The engine expands these into concrete time windows for the requested date range.
 
 ```typescript
+import type { AvailabilityRuleInput } from "@thebookingkit/core";
+
 // A rule for Mon-Fri 9am-5pm Eastern
-{
+const rule: AvailabilityRuleInput = {
   rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
   startTime: "09:00",
   endTime: "17:00",
   timezone: "America/New_York",
-}
+};
 ```
 
 The RRULE parser supports:
-- All standard frequencies (DAILY, WEEKLY, MONTHLY, YEARLY)
-- BYDAY, BYMONTH, BYMONTHDAY, BYHOUR constraints
+- The frequencies DAILY, WEEKLY, MONTHLY, and YEARLY. Shorter ones, such as HOURLY, are rejected
+- BYDAY, BYMONTH, BYMONTHDAY constraints. BYHOUR and the like are ignored: the hours come from `startTime` and `endTime`
 - COUNT and UNTIL limits
 - EXDATE exclusions (iCalendar format)
 - `validFrom` / `validUntil` bounds on each rule
+
+An `endTime` at or before `startTime` means the next day, so 22:00 to 02:00 is an overnight shift.
 
 ### Step 2: Mask Layer (overrides)
 
 Overrides modify the base windows for specific dates:
 
 ```typescript
-// Block a specific day
-{ date: new Date("2026-03-11"), isUnavailable: true }
+import type { AvailabilityOverrideInput } from "@thebookingkit/core";
 
-// Shorten hours on a specific day
-{ date: new Date("2026-03-12"), startTime: "09:00", endTime: "12:00", isUnavailable: false }
+const overrides: AvailabilityOverrideInput[] = [
+  // Block a specific day
+  { date: new Date("2026-03-11"), isUnavailable: true },
+
+  // Block part of a day
+  { date: new Date("2026-03-10"), startTime: "12:00", endTime: "13:00", isUnavailable: true },
+
+  // Replace the hours of a specific day
+  { date: new Date("2026-03-12"), startTime: "09:00", endTime: "12:00", isUnavailable: false },
+];
 ```
 
-When `isUnavailable: true`, all windows on that date are removed. When `isUnavailable: false` with custom times, the override replaces the base windows.
+- `isUnavailable: true` without times removes the whole date. With times, it removes only those hours.
+- `isUnavailable: false` with times replaces the date's regular hours. Several of them on one date add up, for example a morning and an evening block.
+- A block always wins over a replacement.
 
 ### Step 3: Filter Layer (bookings + buffer)
 
-Existing bookings and their buffer time are subtracted from the available windows. Buffer time is applied symmetrically — `bufferBefore` minutes before the booking start, `bufferAfter` minutes after the booking end.
+Existing bookings and their buffer time are subtracted from the available windows. Two appointments next to each other need the first one's `bufferAfter` and the second one's `bufferBefore`, and these may overlap. So the gap kept on **either** side of a booking is the larger of the two values.
 
 The remaining windows are sliced into individual slots of the configured `duration` at the configured `slotInterval`.
 
@@ -149,16 +180,17 @@ const slots = getAvailableSlots(
     bufferBefore: 0,
     bufferAfter: 0,
     slotInterval: 30,
+    now: new Date("2026-03-01T00:00:00.000Z"),  // fixed for this example; leave it out in production
   }
 );
 
 console.log(slots.length);
-// Output: 80 slots (4 working days × 8 hours × 2 slots per hour)
+// Output: 80 (5 working days × 8 hours × 2 slots per hour)
 
 console.log(slots[0]);
 // Output: {
-//   startTime: "2026-03-09T14:00:00.000Z",
-//   endTime: "2026-03-09T14:30:00.000Z",
+//   startTime: "2026-03-09T13:00:00.000Z",   (9 AM in New York is UTC-4 from March 8)
+//   endTime: "2026-03-09T13:30:00.000Z",
 //   localStart: "2026-03-09T09:00:00",
 //   localEnd: "2026-03-09T09:30:00",
 // }
@@ -180,7 +212,7 @@ const existingBookings: BookingInput[] = [
   },
 ];
 
-// Check if 2:30 PM is available on March 10
+// Check if 14:30 UTC is available on March 10, right after the booking
 const result = isSlotAvailable(
   rules,
   [],
@@ -195,8 +227,8 @@ if (result.available) {
   console.log("Slot is available!");
 } else {
   console.log(`Not available: ${result.reason}`);
-  // Output: "Not available: already_booked"
-  // (the 2:30 PM slot overlaps with the buffer after the 2:00 PM booking)
+  // Output: "Not available: buffer_conflict"
+  // (it starts within 15 minutes after the 14:00 UTC booking)
 }
 ```
 
@@ -221,7 +253,7 @@ const rules: AvailabilityRuleInput[] = [
   },
 ];
 
-// Override: block Wednesday (team meeting)
+// Overrides: block Wednesday, shorten Thursday
 const overrides: AvailabilityOverrideInput[] = [
   {
     date: new Date("2026-03-11"), // Wednesday
@@ -255,29 +287,30 @@ const slots = getAvailableSlots(
   "America/New_York",
   {
     duration: 30,
-    bufferBefore: 15,  // 15-min gap before each booking
-    bufferAfter: 15,   // 15-min gap after each booking
+    bufferBefore: 15,
+    bufferAfter: 15,   // 15-min gap on both sides of the booking
     slotInterval: 30,
+    now: new Date("2026-03-01T00:00:00.000Z"),
   }
 );
 
 // Monday: 16 slots (9am-5pm, 30-min slots)
-// Tuesday: 16 slots
+// Tuesday: 12 slots (booking at 10-11am local time, plus one slot lost to the gap on each side)
 // Wednesday: 0 slots (blocked)
 // Thursday: 6 slots (9am-12pm only)
-// Friday: 15 slots (1 hour lost to existing booking at 2-3pm + buffers)
-console.log(slots.length);  // Output: 53
+// Friday: 16 slots
+console.log(slots.length);  // Output: 50
 ```
 
 ### Handling buffer time
 
-Buffer time creates "guard zones" around bookings:
+Buffer time keeps a gap around bookings:
 
 ```typescript
-import { getAvailableSlots } from "@thebookingkit/core";
+import { getAvailableSlots, type BookingInput } from "@thebookingkit/core";
 
-// Booking from 2:00 PM to 3:00 PM UTC
-const bookings = [
+// Booking from 10:00 to 11:00 in New York (14:00 to 15:00 UTC)
+const bookings: BookingInput[] = [
   {
     startsAt: new Date("2026-03-10T14:00:00.000Z"),
     endsAt: new Date("2026-03-10T15:00:00.000Z"),
@@ -286,31 +319,36 @@ const bookings = [
 ];
 
 const slots = getAvailableSlots(
-  rules,
+  rules, // Mon-Fri 9am-5pm in New York
   [],
   bookings,
   { start: new Date("2026-03-10T00:00:00.000Z"), end: new Date("2026-03-10T23:59:59.999Z") },
   "America/New_York",
   {
     duration: 30,
-    bufferBefore: 15,  // 15 min before: unavailable 1:45 PM - 2:00 PM
-    bufferAfter: 15,   // 15 min after: unavailable 3:00 PM - 3:15 PM
+    bufferBefore: 15,
+    bufferAfter: 15,
     slotInterval: 30,
+    now: new Date("2026-03-01T00:00:00.000Z"),
   }
 );
 
-// The 1:30 PM, 2:00 PM, 2:30 PM, and 3:00 PM slots are unavailable:
-// 1:30 PM: overlaps with bufferBefore (ends at 2:00 PM, starts at 1:30 PM)
-// 2:00 PM: actual booking
-// 2:30 PM: actual booking
-// 3:00 PM: overlaps with bufferAfter (starts at 3:00 PM, ends at 3:15 PM)
-// 3:15 PM: first available slot after the booking
+// 09:00  available
+// 09:30  unavailable: ends at 10:00, with no gap before the booking
+// 10:00  unavailable: booked
+// 10:30  unavailable: booked
+// 11:00  unavailable: starts with no gap after the booking
+// 11:30  available
 ```
+
+### Finishing the job: booking limits
+
+The slot engine does not apply daily or weekly limits, minimum notice, or how far ahead customers can book. Pass its result through [`filterSlotsByLimits()`](/api-reference/core/#booking-limits) for those.
 
 ## Pure computation
 
 The slot engine is a pure function — it takes data in and returns slots out. It makes no database calls. Your application is responsible for:
 
-1. Fetching rules, overrides, and bookings from the database
+1. Fetching rules, overrides, and bookings from the database. Turn `out_of_office` periods into one blocking override per day
 2. Calling `getAvailableSlots()` with the data
 3. Presenting the results to the customer

@@ -3,27 +3,37 @@ title: BookingCalendar
 description: Date picker component with available date highlighting.
 ---
 
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../../registry/ui/src/components/booking-calendar.tsx?raw';
+
 A calendar component for selecting booking dates. Built on `react-day-picker`. Highlights dates that have available slots and disables dates with no availability.
 
 ## Install
 
 ```bash
-npx thebookingkit add booking-calendar
+npx @thebookingkit/cli add booking-calendar
 ```
 
 ## Usage
 
 ```tsx
-import { BookingCalendar } from "./components/booking-calendar";
+import { useState } from "react";
+import { BookingCalendar } from "@/components/thebookingkit/booking-calendar";
 
-function DateStep() {
-  const [selected, setSelected] = useState<Date | null>(null);
+const availableDates = [
+  new Date("2026-03-10"),
+  new Date("2026-03-11"),
+  new Date("2026-03-12"),
+];
+
+export function DateStep() {
+  const [selected, setSelected] = useState<Date | undefined>();
 
   return (
     <BookingCalendar
-      availableDates={["2026-03-10", "2026-03-11", "2026-03-12"]}
-      selectedDate={selected}
-      onDateSelect={setSelected}
+      availableDates={availableDates}
+      selected={selected}
+      onSelect={setSelected}
       timezone="America/New_York"
     />
   );
@@ -33,16 +43,20 @@ function DateStep() {
 ## Props
 
 ```typescript
-interface BookingCalendarProps {
+/** Props for the BookingCalendar component */
+export interface BookingCalendarProps {
   /** Currently selected date */
   selected?: Date;
   /** Callback when a date is selected */
   onSelect: (date: Date) => void;
-  /** Dates that have available slots (all other future dates are disabled) */
+  /**
+   * Dates that have available slots (all other future dates are disabled).
+   * Either local dates or date-only values such as `new Date("2026-03-10")`.
+   */
   availableDates?: Date[];
   /** Maximum days in the future that can be booked */
   maxFutureDays?: number;
-  /** Customer's timezone (displayed below calendar) */
+  /** Customer's timezone (displayed below calendar, decides what "today" is) */
   timezone?: string;
   /** Callback when timezone is changed */
   onTimezoneChange?: (timezone: string) => void;
@@ -55,146 +69,13 @@ interface BookingCalendarProps {
 
 ## Behavior
 
-- Dates with availability are highlighted and clickable
-- Dates without availability are visually muted and disabled
-- Past dates and dates beyond `maxFutureDays` are disabled
-- Month navigation with previous/next arrows
+- Dates in `availableDates` are clickable, all others are disabled. Without the prop, every date in range is clickable
+- Past dates and dates beyond `maxFutureDays` (default 60) are disabled
+- Month navigation with previous/next arrows, limited to the bookable months
 - Current month displayed by default
 - Selected date is visually distinguished
-- Optional timezone selector dropdown
+- Optional timezone selector dropdown (pass `timezone` and `onTimezoneChange`)
 
 ## Source
 
-```tsx
-import React, { useMemo } from "react";
-import { DayPicker } from "react-day-picker";
-import { addDays, isBefore, startOfDay } from "date-fns";
-import { cn } from "../utils/cn.js";
-
-/** Props for the BookingCalendar component */
-export interface BookingCalendarProps {
-  /** Currently selected date */
-  selected?: Date;
-  /** Callback when a date is selected */
-  onSelect: (date: Date) => void;
-  /** Dates that have available slots (all other future dates are disabled) */
-  availableDates?: Date[];
-  /** Maximum days in the future that can be booked */
-  maxFutureDays?: number;
-  /** Customer's timezone (displayed below calendar) */
-  timezone?: string;
-  /** Callback when timezone is changed */
-  onTimezoneChange?: (timezone: string) => void;
-  /** Additional CSS class name */
-  className?: string;
-  /** Inline styles */
-  style?: React.CSSProperties;
-}
-
-/**
- * Customer-facing date picker calendar for booking.
- *
- * Renders a month-view calendar using react-day-picker.
- * Dates with no available slots are visually disabled.
- * Past dates and dates beyond maxFutureDays are disabled.
- */
-export function BookingCalendar({
-  selected,
-  onSelect,
-  availableDates,
-  maxFutureDays = 60,
-  timezone,
-  onTimezoneChange,
-  className,
-  style,
-}: BookingCalendarProps) {
-  const today = startOfDay(new Date());
-  const maxDate = addDays(today, maxFutureDays);
-
-  const availableSet = useMemo(() => {
-    if (!availableDates) return null;
-    const set = new Set<string>();
-    for (const d of availableDates) {
-      set.add(d.toISOString().split("T")[0]);
-    }
-    return set;
-  }, [availableDates]);
-
-  const disabledMatcher = (date: Date) => {
-    if (isBefore(date, today)) return true;
-    if (date > maxDate) return true;
-    if (availableSet) {
-      const key = date.toISOString().split("T")[0];
-      return !availableSet.has(key);
-    }
-    return false;
-  };
-
-  return (
-    <div className={cn("tbk-booking-calendar", className)} style={style}>
-      <DayPicker
-        mode="single"
-        selected={selected}
-        onSelect={(day) => day && onSelect(day)}
-        disabled={disabledMatcher}
-        fromDate={today}
-        toDate={maxDate}
-        showOutsideDays={false}
-      />
-      {timezone && (
-        <div className="tbk-timezone-display">
-          <span>Timezone: {timezone}</span>
-          {onTimezoneChange && (
-            <TimezoneSelector
-              value={timezone}
-              onChange={onTimezoneChange}
-            />
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** Simple timezone selector dropdown */
-function TimezoneSelector({
-  value,
-  onChange,
-}: {
-  value: string;
-  onChange: (tz: string) => void;
-}) {
-  const commonTimezones = [
-    "America/New_York",
-    "America/Chicago",
-    "America/Denver",
-    "America/Los_Angeles",
-    "America/Anchorage",
-    "Pacific/Honolulu",
-    "Europe/London",
-    "Europe/Paris",
-    "Europe/Berlin",
-    "Asia/Tokyo",
-    "Asia/Shanghai",
-    "Asia/Kolkata",
-    "Australia/Sydney",
-    "Pacific/Auckland",
-    "UTC",
-  ];
-
-  return (
-    <select
-      className="tbk-timezone-select"
-      value={value}
-      onChange={(e) => onChange((e.target as HTMLSelectElement).value)}
-      aria-label="Select timezone"
-    >
-      {commonTimezones.map((tz) => (
-        <option key={tz} value={tz}>
-          {tz.replace(/_/g, " ")}
-        </option>
-      ))}
-    </select>
-  );
-}
-```
+<Code code={source} lang="tsx" title="booking-calendar.tsx" />
