@@ -16,13 +16,13 @@ A barber shop with multiple locations and individual barber schedules. Each barb
 **Stack:** TanStack Start (or Next.js), Cloudflare D1 (or Postgres), `@thebookingkit/core`, `@thebookingkit/d1`, Drizzle ORM.
 
 ```typescript
-import { toWeeklyAvailabilityRules } from '@thebookingkit/d1';
-import { getAvailableSlots } from '@thebookingkit/core';
+import { weeklyScheduleToRules, type WeeklySchedule } from '@thebookingkit/d1';
+import { getAvailableSlots, type BookingInput } from '@thebookingkit/core';
 
 // Each barber stores their schedule as a simple JSON object in D1.
 // The adapter converts this to RRULE-based AvailabilityRuleInput[] that
 // @thebookingkit/core understands.
-const barberSchedule = {
+const barberSchedule: WeeklySchedule = {
   monday:    { startTime: '09:00', endTime: '18:00', isOff: false },
   tuesday:   { startTime: '09:00', endTime: '18:00', isOff: false },
   wednesday: { startTime: '09:00', endTime: '18:00', isOff: false },
@@ -32,134 +32,137 @@ const barberSchedule = {
   sunday:    { startTime: null,    endTime: null,    isOff: true  },
 };
 
-const availabilityRules = toWeeklyAvailabilityRules(
-  barberSchedule,
-  'Australia/Sydney',
-);
+const availabilityRules = weeklyScheduleToRules(barberSchedule, 'Australia/Sydney');
+
+const barberBookings: BookingInput[] = []; // fetched from D1
 
 // Compute available 30-minute slots for a given barber on a given day.
-const slots = getAvailableSlots({
-  date: new Date('2025-06-15'),
-  durationMinutes: 30,          // Classic Haircut
+const slots = getAvailableSlots(
   availabilityRules,
-  existingBookings: barberBookings,  // fetched from D1
-  bufferMinutes: 5,
-  timezone: 'Australia/Sydney',
-});
+  [],                              // date overrides
+  barberBookings,
+  {
+    start: new Date('2026-03-16T00:00:00.000Z'),
+    end: new Date('2026-03-16T23:59:59.999Z'),
+  },
+  'Australia/Sydney',              // the customer's timezone
+  { duration: 30, bufferAfter: 5 }, // Classic Haircut
+);
 ```
 
-The kiosk view uses the walk-in queue API to accept walk-in customers alongside scheduled appointments:
+If a location has its own opening hours, `intersectSchedulesToRules(barberSchedule, locationSchedule, timezone)` keeps only the hours both share.
+
+The kiosk view uses the walk-in queue functions to accept walk-in customers alongside scheduled appointments:
 
 ```typescript
-import { addWalkIn, estimateWaitTime } from '@thebookingkit/core';
+import { estimateWaitTime, isAcceptingWalkIns, type WalkInQueueEntry } from '@thebookingkit/core';
 
-// Receptionist adds a walk-in at the desk.
-const entry = addWalkIn({
-  queue: currentQueue,
-  barber: selectedBarber,
-  service: { durationMinutes: 30 },
-  existingBookings: todaysBookings,
-  walkedInAt: new Date(),
-});
+const currentQueue: WalkInQueueEntry[] = []; // rows of the walk_in_queue table
 
-// Display estimated wait time on the public queue screen.
-// See the [Walk-In Queue](/features/walk-in) guide for details
-const { estimatedWaitMinutes } = estimateWaitTime({
-  queue: currentQueue,
-  position: entry.queuePosition,
-  averageServiceMinutes: 32,
-});
+// Is this barber taking walk-ins right now? Toggle on and within working hours
+const { acceptingWalkIns, withinWorkingHours } = isAcceptingWalkIns(true, availabilityRules, []);
+
+if (acceptingWalkIns && withinWorkingHours) {
+  // When could a 30-minute service start, after the queue and today's bookings?
+  const { estimatedMinutes, queueLength, nextAvailableAt } = estimateWaitTime(
+    currentQueue,
+    barberBookings,
+    30,
+  );
+  // Store the walk-in, then show the estimate on the public queue screen
+}
 ```
 
 ---
 
 ## 2. Medical Clinic — Round-Robin Doctor Assignment
 
-A medical clinic needs to route appointment requests to available doctors using round-robin assignment, and requires manual approval before confirming any appointment. Patients book a type of appointment (GP visit, specialist review) and the system assigns a doctor — the patient does not pick one directly.
+A medical clinic needs to route appointment requests to available doctors using round-robin assignment, and requires manual approval before confirming any appointment. Patients book a type of appointment (GP visit, specialist review) and the system assigns a doctor — the patient does not pick one directly. The [Team Scheduling](/features/team-scheduling) guide has the full version with a transaction.
 
 ```typescript
-import { getTeamSlots, assignHost } from '@thebookingkit/core';
+import { getTeamSlots, assignHost, getAutoRejectDeadline } from '@thebookingkit/core';
+import type { MemberBookingCount, TeamMemberInput } from '@thebookingkit/core';
+import { scheduleAutoReject } from '@thebookingkit/server';
+import { bookings } from '@thebookingkit/db';
 
-// Get available slots across the entire GP team.
-// The team scheduling engine merges individual availability windows
-// and eliminates conflicts.
-const teamSlots = getTeamSlots({
-  date: new Date('2025-06-15'),
-  durationMinutes: 20,           // Standard GP visit
-  providers: doctors.map(doctor => ({
-    id: doctor.id,
-    availabilityRules: doctor.availabilityRules,
-    existingBookings: doctor.bookings,
-    bufferMinutes: 10,           // 10-minute buffer between patients
-  })),
-  timezone: 'Australia/Sydney',
-  algorithm: 'round-robin',
-});
+const doctors: TeamMemberInput[] = []; // userId = provider ID, plus rules and bookings
+const appointmentCounts: MemberBookingCount[] = []; // { userId, confirmedCount }
 
-// When a patient selects a slot, assign the next doctor in rotation.
-const assignedDoctor = assignHost({
-  slot: selectedSlot,
-  providers: doctors,
-  algorithm: 'round-robin',
-  lastAssignedProviderId: clinic.lastAssignedDoctorId,
-});
-
-// Create the booking with manual confirmation mode.
-// The booking is pending until a receptionist approves it.
-const booking = await createBooking({
-  slotStart: selectedSlot.start,
-  slotEnd: selectedSlot.end,
-  providerId: assignedDoctor.id,
-  eventType: {
-    confirmationMode: 'manual',          // requires staff to confirm
-    autoRejectAfterMinutes: 1440,        // auto-reject if not actioned in 24h
+// Slots at which at least one GP is free
+const teamSlots = getTeamSlots(
+  doctors,
+  'round_robin',
+  {
+    start: new Date('2026-03-16T00:00:00.000Z'),
+    end: new Date('2026-03-16T23:59:59.999Z'),
   },
-  customer: patientDetails,
-});
+  'Australia/Sydney',
+  { duration: 20, bufferAfter: 10 }, // 10 minutes between patients
+);
+
+async function requestAppointment(slot: (typeof teamSlots)[number], patient: { name: string; email: string }) {
+  // Pick the doctor who is furthest below their share of bookings
+  const { hostId } = assignHost(doctors, slot.availableMembers, appointmentCounts);
+
+  // The booking is pending until a receptionist approves it
+  const [request] = await db
+    .insert(bookings)
+    .values({
+      eventTypeId: eventType.id, // an event type with requiresConfirmation: true
+      providerId: hostId,
+      customerName: patient.name,
+      customerEmail: patient.email,
+      startsAt: new Date(slot.startTime),
+      endsAt: new Date(slot.endTime),
+      status: 'pending',
+    })
+    .returning();
+
+  // Reject it automatically if nobody acts within 24 hours
+  await scheduleAutoReject(request.id, getAutoRejectDeadline(request.createdAt, 24), jobAdapter);
+  return request;
+}
 ```
 
 ---
 
 ## 3. Fitness Studio — Seat-Based Group Classes
 
-A fitness studio runs group classes with a fixed capacity. Multiple participants can book the same time slot up to the seat limit. Classes repeat on the same days each week via a recurring schedule.
+A fitness studio runs group classes with a fixed capacity. Multiple participants can book the same time slot up to the seat limit. Classes repeat on the same days each week via a recurring schedule. Count the seats again inside the transaction that adds an attendee: the database does not limit them for you. See [Seat & Group Bookings](/features/seats).
 
 ```typescript
-import { getAvailableSlots, isSlotAvailable } from '@thebookingkit/core';
-import { rrulestr } from 'rrule';
+import { getAvailableSlots, computeSeatAvailability } from '@thebookingkit/core';
+import type { AvailabilityRuleInput, SeatAttendee } from '@thebookingkit/core';
 
-// The instructor's recurring availability is defined as an RRULE.
-// This RRULE expands to every Monday and Wednesday at 07:00.
-const morningClassRule = {
-  rrule: 'FREQ=WEEKLY;BYDAY=MO,WE;DTSTART=20250101T070000Z',
+// Every Monday and Wednesday at 07:00
+const morningClassRule: AvailabilityRuleInput = {
+  rrule: 'RRULE:FREQ=WEEKLY;BYDAY=MO,WE',
   startTime: '07:00',
   endTime: '08:00',
   timezone: 'Australia/Melbourne',
 };
 
-// getAvailableSlots respects the seatCount — a slot is still "available"
-// if fewer than seatCount bookings exist for it.
-const slots = getAvailableSlots({
-  date: new Date('2025-06-16'),  // Monday
-  durationMinutes: 60,
-  availabilityRules: [morningClassRule],
-  existingBookings: classBookings,
-  timezone: 'Australia/Melbourne',
-  seatCount: 15,                 // class capacity
-});
+// The class times. Pass no bookings: the class's own booking would hide its slot
+const classTimes = getAvailableSlots(
+  [morningClassRule],
+  [],
+  [],
+  {
+    start: new Date('2026-03-16T00:00:00.000Z'), // Monday
+    end: new Date('2026-03-22T23:59:59.999Z'),
+  },
+  'Australia/Melbourne',
+  { duration: 60 },
+);
 
-// Before confirming a new participant, verify the seat is still open.
-// This is the final check before the database write.
-const available = isSlotAvailable({
-  slotStart: selectedSlot.start,
-  slotEnd: selectedSlot.end,
-  existingBookings: classBookings,
-  seatCount: 15,
-});
+// Attendees per class: one booking per class time, one booking_seats row per person
+const attendeesByStart = new Map<string, SeatAttendee[]>();
 
-if (!available) {
-  throw new Error('This class is now full. Please join the waitlist.');
-}
+const classes = classTimes.map((slot) => ({
+  ...slot,
+  ...computeSeatAvailability(15, attendeesByStart.get(slot.startTime) ?? []),
+}));
+// [{ startTime, ..., maxSeats: 15, bookedSeats: 0, availableSeats: 15, isFull: false }, ...]
 ```
 
 ---
@@ -169,191 +172,153 @@ if (!available) {
 A tutoring marketplace connects students with tutors across multiple countries. A routing form first asks the student what subject they need, then routes them to tutors who teach that subject. Slots are displayed in the student's local timezone regardless of where the tutor is located.
 
 ```typescript
-import { evaluateRoutingForm, getAvailableSlots } from '@thebookingkit/core';
+import { evaluateRoutingRules, getAvailableSlots } from '@thebookingkit/core';
+import type { AvailabilityRuleInput, BookingInput, RoutingFormDefinition } from '@thebookingkit/core';
 
-// The routing form asks for subject and level, then resolves
-// to a filtered list of tutors and their event types.
-const routingResult = evaluateRoutingForm({
-  form: subjectRoutingForm,
-  responses: {
-    subject: 'Mathematics',
-    level: 'Year 12',
-    preferredLanguage: 'English',
-  },
+const subjectForm: RoutingFormDefinition = {
+  id: 'find-a-tutor',
+  title: 'Find a tutor',
+  fields: [
+    { key: 'subject', label: 'Subject', type: 'dropdown', required: true, options: ['Mathematics', 'Physics'] },
+    { key: 'level', label: 'Level', type: 'dropdown', required: true, options: ['Year 11', 'Year 12'] },
+  ],
+  rules: [
+    {
+      id: 'maths',
+      priority: 1,
+      logic: 'AND',
+      conditions: [{ fieldKey: 'subject', operator: 'equals', value: 'Mathematics' }],
+      teamId: 'maths-tutors',
+    },
+  ],
+  fallback: { teamId: 'all-tutors' },
+};
+
+// The answers decide which team of tutors the student sees
+const { teamId } = evaluateRoutingRules(subjectForm, {
+  subject: 'Mathematics',
+  level: 'Year 12',
 });
 
-// routingResult.eventTypeId is the matched tutor's event type.
-// routingResult.providerId may be null if multiple tutors match
-// (the student picks from available slots across all matched tutors).
+interface Tutor {
+  id: string;
+  name: string;
+  rules: AvailabilityRuleInput[]; // each rule carries the tutor's own timezone
+  bookings: BookingInput[];
+}
 
-// Fetch available slots for all matching tutors and convert to
-// the student's local timezone for display.
-const allSlots = await Promise.all(
-  routingResult.matchedProviders.map(tutor =>
-    getAvailableSlots({
-      date: requestedDate,
-      durationMinutes: 60,
-      availabilityRules: tutor.availabilityRules,
-      existingBookings: tutor.bookings,
-      bufferMinutes: 15,
-      timezone: tutor.timezone,            // tutor's own timezone
-    }).map(slot => ({
-      ...slot,
-      // Convert to student's local timezone for display.
-      displayStart: toZonedTime(slot.start, student.timezone),
-      displayEnd:   toZonedTime(slot.end,   student.timezone),
-      tutorId: tutor.id,
-      tutorName: tutor.name,
-    }))
-  )
-);
-
-// Flatten and sort by start time for the student's slot picker.
-const sortedSlots = allSlots.flat().sort(
-  (a, b) => a.start.getTime() - b.start.getTime()
-);
+// Fetch available slots for all tutors of that team, in the student's timezone
+function getTutorSlots(tutors: Tutor[], studentTimezone: string) {
+  return tutors
+    .flatMap((tutor) =>
+      getAvailableSlots(
+        tutor.rules,
+        [],
+        tutor.bookings,
+        {
+          start: new Date('2026-03-16T00:00:00.000Z'),
+          end: new Date('2026-03-16T23:59:59.999Z'),
+        },
+        studentTimezone, // localStart and localEnd come back in this timezone
+        { duration: 60, bufferAfter: 15 },
+      ).map((slot) => ({ ...slot, tutorId: tutor.id, tutorName: tutor.name })),
+    )
+    .sort((a, b) => a.startTime.localeCompare(b.startTime));
+}
 ```
 
 ---
 
 ## 5. Salon with Walk-Ins — Hybrid Appointment + Queue
 
-A hair salon accepts both pre-booked appointments and walk-in customers. Walk-ins are added to a queue; the system finds the next available gap in the stylist's schedule and slots them in. The public queue display updates in real time so walk-ins can see their estimated wait without asking staff.
+A hair salon accepts both pre-booked appointments and walk-in customers. Walk-ins are added to a queue; the system finds the next available gap in the stylist's schedule. A public queue display shows walk-ins their estimated wait without asking staff.
 
 ```typescript
 import {
-  addWalkIn,
-  estimateWaitTime,
+  computeWalkInAnalytics,
   findNextAvailableGap,
-  getQueueMetrics,
+  recomputeWaitTimes,
 } from '@thebookingkit/core';
+import type { BookingInput, WalkInQueueEntry } from '@thebookingkit/core';
 
-// Find the next gap in the stylist's schedule that fits a 45-minute service.
-// See the [Walk-In Queue](/features/walk-in) guide for details
-const nextGap = findNextAvailableGap({
-  existingBookings: stylist.todaysBookings,
-  walkinQueue: stylist.currentQueue,
-  durationMinutes: 45,           // Colour + Cut service
-  workingHoursEnd: new Date('2025-06-15T18:00:00+10:00'),
-  now: new Date(),
-});
+// Load both for one stylist and today
+const stylistQueue: WalkInQueueEntry[] = [];
+const stylistBookings: BookingInput[] = [];
 
-// Add the walk-in to the queue at that gap.
-const walkinEntry = addWalkIn({
-  queue: stylist.currentQueue,
-  barber: stylist,
-  service: { durationMinutes: 45 },
-  existingBookings: stylist.todaysBookings,
-  walkedInAt: new Date(),
-  preferredProviderId: stylist.id,  // customer asked for a specific stylist
-});
+// The next moment at which a 45-minute service fits in full.
+// Working hours are not considered: check them with isAcceptingWalkIns().
+const start = findNextAvailableGap(stylistQueue, stylistBookings, 45);
 
-// Compute wait time for the public-facing display.
-const waitInfo = estimateWaitTime({
-  queue: stylist.currentQueue,
-  position: walkinEntry.queuePosition,
-  averageServiceMinutes: 48,     // actual average from recent completions
-});
+// After adding the walk-in, or after any change, refresh everyone's wait time
+const updatedQueue = recomputeWaitTimes(stylistQueue, stylistBookings);
+// updatedQueue[0]?.estimatedWaitMinutes
 
-// Aggregate queue metrics for the salon's front desk summary.
-// See the [Walk-In Queue](/features/walk-in) guide for details
-const metrics = getQueueMetrics({
-  queue: stylist.currentQueue,
-  completedToday: stylist.completedWalkins,
-});
-// metrics.averageWaitMinutes, metrics.currentQueueLength, metrics.noShowRate
+// Summary for the salon's front desk
+const metrics = computeWalkInAnalytics(stylistQueue, stylistBookings.length);
+// metrics.averageWaitMinutes, metrics.noShowRate, metrics.completedCount, ...
 ```
 
 <Aside type="note">
-  Walk-in queue management and kiosk mode are covered in detail in the [Walk-In Queue](/features/walk-in) and [Kiosk Mode](/features/kiosk) feature pages.
+  The components for this are [`WalkInEntryForm`](/components/walk-in-entry-form/), [`QueueManager`](/components/queue-manager/), [`QueueDisplay`](/components/queue-display/) and [`KioskShell`](/components/kiosk-shell/).
 </Aside>
 
 ---
 
 ## 6. Restaurant Reservations — Table Pool with Party Size
 
-A restaurant manages multiple dining tables with varying capacities. Customers book tables based on party size, and the system auto-assigns the best-fit table (smallest table that fits their party).
+A restaurant manages multiple dining tables with varying capacities. Customers book tables based on party size, and the system auto-assigns the best-fit table (smallest table that fits their party). The [Resource Booking](/features/resource-booking) guide has the database part.
 
 ```typescript
 import { getResourceAvailableSlots, assignResource } from '@thebookingkit/core';
+import type { AvailabilityRuleInput, ResourceInput } from '@thebookingkit/core';
 
-// Define the restaurant's table pool
-const tables = [
+const openingHours: AvailabilityRuleInput[] = [
   {
-    id: 'table-1',
-    name: 'Table 1',
-    type: 'standard',
-    capacity: 2,
-    isActive: true,
-    rules: [{
-      rrule: 'FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR,SA,SU',
-      startTime: '11:00',
-      endTime: '22:00',
-      timezone: 'America/Los_Angeles',
-    }],
-    overrides: [],
-    bookings: existingReservations,
+    rrule: 'RRULE:FREQ=DAILY',
+    startTime: '11:00',
+    endTime: '22:00',
+    timezone: 'America/Los_Angeles',
   },
-  {
-    id: 'table-2',
-    name: 'Table 2',
-    type: 'standard',
-    capacity: 4,
-    isActive: true,
-    rules: [{
-      rrule: 'FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR,SA,SU',
-      startTime: '11:00',
-      endTime: '22:00',
-      timezone: 'America/Los_Angeles',
-    }],
-    overrides: [],
-    bookings: existingReservations,
-  },
-  {
-    id: 'table-6',
-    name: 'Table 6 (Patio)',
-    type: 'patio',
-    capacity: 6,
-    isActive: true,
-    rules: [{
-      rrule: 'FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR,SA,SU',
-      startTime: '11:00',
-      endTime: '22:00',
-      timezone: 'America/Los_Angeles',
-    }],
-    overrides: [],
-    bookings: existingReservations,
-  },
+];
+const shared = { isActive: true, rules: openingHours, overrides: [] };
+
+// Define the restaurant's table pool. bookings: the reservations of that table
+const tables: ResourceInput[] = [
+  { id: 'table-1', name: 'Table 1', type: 'standard', capacity: 2, bookings: [], ...shared },
+  { id: 'table-2', name: 'Table 2', type: 'standard', capacity: 4, bookings: [], ...shared },
+  { id: 'table-6', name: 'Table 6 (Patio)', type: 'patio', capacity: 6, bookings: [], ...shared },
 ];
 
 // Find all available time slots across the table pool
-const availableSlots = getResourceAvailableSlots(
+const tableSlots = getResourceAvailableSlots(
   tables,
   {
-    start: new Date('2026-03-15'),
-    end: new Date('2026-03-16'),
+    start: new Date('2026-03-15T00:00:00.000Z'),
+    end: new Date('2026-03-15T23:59:59.999Z'),
   },
   'America/Los_Angeles',
   {
     duration: 90,          // 90-minute seating
+    slotInterval: 30,
     minCapacity: 4,        // Party of 4
     bufferAfter: 15,       // 15-min turnaround between seatings
+    sharedCapacity: false, // one reservation takes the whole table
   }
 );
 
 // Automatically assign the best-fit table for a 4-person party
-const assignment = assignResource(
+const table = assignResource(
   tables,
-  new Date('2026-03-15T18:00:00.000Z'),
-  new Date('2026-03-15T19:30:00.000Z'),
+  new Date('2026-03-16T01:00:00.000Z'), // 6 PM in Los Angeles
+  new Date('2026-03-16T02:30:00.000Z'),
   {
     strategy: 'best_fit',  // Pick the smallest table that fits
-    minCapacity: 4,
     requestedCapacity: 4,
+    bufferAfter: 15,
   }
 );
 
-console.log(`Assigned ${assignment.resourceName} (${assignment.reason})`);
+console.log(`Assigned ${table.resourceName} (${table.reason})`);
 // Output: Assigned Table 2 (best_fit)
 ```
 
@@ -363,188 +328,101 @@ console.log(`Assigned ${assignment.resourceName} (${assignment.reason})`);
 
 A hotel manages multiple room types (standard, deluxe, suite) with varying capacities. A booking spans check-in to check-out, and the system ensures each room is assigned to only one guest at a time.
 
-```typescript
-import { getResourceAvailableSlots, assignResource } from '@thebookingkit/core';
+Availability rules describe opening hours within a day, so they cannot describe a stay of several nights: `getResourceAvailableSlots` returns nothing for one. Leave `rules` and `overrides` empty instead. `assignResource` then treats a room as always open and only checks for overlapping stays.
 
-const hotelRooms = [
-  {
-    id: 'room-101',
-    name: 'Standard Room 101',
-    type: 'standard',
-    capacity: 2,
-    isActive: true,
-    rules: [{
-      rrule: 'FREQ=DAILY',
-      startTime: '15:00',  // 3 PM check-in
-      endTime: '11:00',    // 11 AM check-out (next day)
-      timezone: 'America/New_York',
-    }],
-    overrides: [],
-    bookings: existingCheckIns,
-  },
+```typescript
+import { assignResource, ResourceUnavailableError } from '@thebookingkit/core';
+import type { ResourceInput } from '@thebookingkit/core';
+
+const alwaysOpen = { isActive: true, rules: [], overrides: [] };
+
+const hotelRooms: ResourceInput[] = [
+  { id: 'room-101', name: 'Standard Room 101', type: 'standard', capacity: 2, bookings: [], ...alwaysOpen },
   {
     id: 'room-305',
     name: 'Deluxe Room 305',
     type: 'deluxe',
     capacity: 3,
-    isActive: true,
-    rules: [{
-      rrule: 'FREQ=DAILY',
-      startTime: '15:00',
-      endTime: '11:00',
-      timezone: 'America/New_York',
-    }],
-    overrides: [],
-    bookings: existingCheckIns,
+    bookings: [
+      {
+        startsAt: new Date('2026-04-02T19:00:00.000Z'),
+        endsAt: new Date('2026-04-05T15:00:00.000Z'),
+        status: 'confirmed',
+      },
+    ],
+    ...alwaysOpen,
   },
-  {
-    id: 'room-510',
-    name: 'Penthouse Suite',
-    type: 'suite',
-    capacity: 4,
-    isActive: true,
-    rules: [{
-      rrule: 'FREQ=DAILY',
-      startTime: '15:00',
-      endTime: '11:00',
-      timezone: 'America/New_York',
-    }],
-    overrides: [],
-    bookings: existingCheckIns,
-  },
+  { id: 'room-306', name: 'Deluxe Room 306', type: 'deluxe', capacity: 3, bookings: [], ...alwaysOpen },
+  { id: 'room-510', name: 'Penthouse Suite', type: 'suite', capacity: 4, bookings: [], ...alwaysOpen },
 ];
 
-// Guest checking in for 2 nights, requesting at least 2-bed capacity
-const availableRooms = getResourceAvailableSlots(
-  hotelRooms,
-  {
-    start: new Date('2026-04-01'),  // Check-in date
-    end: new Date('2026-04-03'),    // Check-out date
-  },
-  'America/New_York',
-  {
-    duration: 2880,        // 48 hours (2 nights)
-    minCapacity: 2,        // Party of 2
-    resourceType: 'deluxe', // Filter to deluxe rooms only
+// Two nights: check-in April 1 at 3 PM, check-out April 3 at 11 AM (New York)
+try {
+  const room = assignResource(
+    hotelRooms,
+    new Date('2026-04-01T19:00:00.000Z'),
+    new Date('2026-04-03T15:00:00.000Z'),
+    {
+      strategy: 'best_fit',
+      resourceType: 'deluxe',
+      requestedCapacity: 2,
+    }
+  );
+  console.log(room.resourceName); // Deluxe Room 306: room 305 is taken from April 2
+} catch (error) {
+  if (error instanceof ResourceUnavailableError) {
+    console.log(error.reason); // "all_booked" when no deluxe room is free
   }
-);
-
-// Auto-assign a room for the reservation
-const roomAssignment = assignResource(
-  hotelRooms,
-  new Date('2026-04-01T15:00:00.000Z'),
-  new Date('2026-04-03T11:00:00.000Z'),
-  {
-    strategy: 'largest_first',   // Prefer larger rooms when available
-    resourceType: 'deluxe',
-    requestedCapacity: 2,
-  }
-);
+}
 ```
 
 ---
 
 ## 8. Coworking Space — Multi-Resource Types
 
-A coworking space manages desks, meeting rooms, and phone booths. Members book by resource type; the system handles per-resource capacity and availability.
+A coworking space manages desks, meeting rooms, and phone booths. Members book by resource type, and each resource has its own schedule and bookings.
 
 ```typescript
-import { getResourceAvailableSlots, assignResource, getResourcePoolSummary } from '@thebookingkit/core';
+import { getResourceAvailableSlots, getResourcePoolSummary } from '@thebookingkit/core';
+import type { AvailabilityRuleInput, ResourceInput } from '@thebookingkit/core';
 
-const coworkingResources = [
-  {
-    id: 'desk-1',
-    name: 'Desk 1 (Window)',
-    type: 'hot_desk',
-    capacity: 1,
-    isActive: true,
-    rules: [{
-      rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR',
-      startTime: '08:00',
-      endTime: '18:00',
-      timezone: 'Europe/London',
-    }],
-    overrides: [],
-    bookings: deskBookings,
-  },
-  {
-    id: 'desk-2',
-    name: 'Desk 2',
-    type: 'hot_desk',
-    capacity: 1,
-    isActive: true,
-    rules: [{
-      rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR',
-      startTime: '08:00',
-      endTime: '18:00',
-      timezone: 'Europe/London',
-    }],
-    overrides: [],
-    bookings: deskBookings,
-  },
-  {
-    id: 'meeting-boardroom',
-    name: 'Boardroom',
-    type: 'meeting_room',
-    capacity: 12,
-    isActive: true,
-    rules: [{
-      rrule: 'FREQ=DAILY',
-      startTime: '08:00',
-      endTime: '18:00',
-      timezone: 'Europe/London',
-    }],
-    overrides: [],
-    bookings: meetingBookings,
-  },
-  {
-    id: 'phone-booth-1',
-    name: 'Phone Booth A',
-    type: 'phone_booth',
-    capacity: 1,
-    isActive: true,
-    rules: [{
-      rrule: 'FREQ=DAILY',
-      startTime: '08:00',
-      endTime: '18:00',
-      timezone: 'Europe/London',
-    }],
-    overrides: [],
-    bookings: phoneBoothBookings,
-  },
+const hours = (rrule: string): AvailabilityRuleInput[] => [
+  { rrule, startTime: '08:00', endTime: '18:00', timezone: 'Europe/London' },
+];
+const weekdays = hours('RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR');
+const everyDay = hours('RRULE:FREQ=DAILY');
+const base = { isActive: true, overrides: [], bookings: [] };
+
+const coworkingResources: ResourceInput[] = [
+  { id: 'desk-1', name: 'Desk 1 (Window)', type: 'hot_desk', capacity: 1, rules: weekdays, ...base },
+  { id: 'desk-2', name: 'Desk 2', type: 'hot_desk', capacity: 1, rules: weekdays, ...base },
+  { id: 'boardroom', name: 'Boardroom', type: 'meeting_room', capacity: 12, rules: everyDay, ...base },
+  { id: 'phone-booth-1', name: 'Phone Booth A', type: 'phone_booth', capacity: 1, rules: everyDay, ...base },
 ];
 
+const today = {
+  start: new Date('2026-03-17T00:00:00.000Z'),
+  end: new Date('2026-03-17T23:59:59.999Z'),
+};
+
 // Member wants to book a meeting room for a 4-person sync
-const availableRooms = getResourceAvailableSlots(
-  coworkingResources,
-  {
-    start: new Date('2026-03-17'),
-    end: new Date('2026-03-17'),
-  },
-  'Europe/London',
-  {
-    duration: 60,
-    resourceType: 'meeting_room',
-    minCapacity: 4,
-  }
-);
+const roomSlots = getResourceAvailableSlots(coworkingResources, today, 'Europe/London', {
+  duration: 60,
+  resourceType: 'meeting_room',
+  minCapacity: 4,
+  sharedCapacity: false,
+});
 
-// Admin dashboard: show current utilization across all hot desks
-const deskUtilization = getResourcePoolSummary(
-  coworkingResources,
-  {
-    start: new Date('2026-03-17'),
-    end: new Date('2026-03-17'),
-  },
-  'Europe/London',
-  {
-    duration: 480,         // 8-hour work day
-    resourceType: 'hot_desk',
-    now: new Date(),
-  }
-);
+// Admin dashboard: free desks per hour
+const deskUtilization = getResourcePoolSummary(coworkingResources, today, 'Europe/London', {
+  duration: 60,
+  resourceType: 'hot_desk',
+  sharedCapacity: false,
+});
 
-console.log(`Desks available right now: ${deskUtilization[0]?.availableResources}/${deskUtilization[0]?.totalResources}`);
+for (const slot of deskUtilization) {
+  console.log(slot.localStart.slice(11, 16), `${slot.availableResources}/${slot.totalResources} desks free`);
+}
 ```
 
 ---

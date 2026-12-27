@@ -18,8 +18,8 @@ Three pieces collaborate:
    per-event-type configuration. If both are set, the percentage wins.
 2. **`StripePaymentAdapter`** — concrete `PaymentAdapter` implementation. Routes
    the charge to the provider's connected Stripe account.
-3. **`handleStripeWebhook`** — verifies signed Stripe events, updates the
-   `payments` row, and emits the `deposit_collected` workflow trigger.
+3. **`handleStripeWebhook`** — verifies signed Stripe events and passes them to
+   your `PaymentEventStore`, which updates the `payments` row.
 
 Existing event types automatically opt out: both columns default to `0`, so
 `requiresDeposit()` returns `false` and the booking flow skips Stripe entirely.
@@ -27,34 +27,48 @@ Existing event types automatically opt out: both columns default to `0`, so
 ## 1. Configure the deposit on an event type
 
 ```ts
+import { eq } from "drizzle-orm";
+import { eventTypes } from "@thebookingkit/db";
+
 await db.update(eventTypes)
   .set({ depositPercentage: 25 }) // or { depositCents: 5000 }
-  .where(eq(eventTypes.id, eventTypeId));
+  .where(eq(eventTypes.id, eventType.id));
 ```
 
 In the UI:
 
 ```tsx
-import { EventTypeDepositFields } from "@thebookingkit/registry";
+import { useState } from "react";
+import { EventTypeDepositFields } from "@/components/thebookingkit/event-type-deposit-fields";
 
-<EventTypeDepositFields
-  depositCents={form.depositCents}
-  depositPercentage={form.depositPercentage}
-  priceCents={form.priceCents}
-  currency={form.currency}
-  onDepositCentsChange={form.setDepositCents}
-  onDepositPercentageChange={form.setDepositPercentage}
-/>
+export function DepositSettings({ priceCents }: { priceCents: number }) {
+  const [depositCents, setDepositCents] = useState<number | null>(null);
+  const [depositPercentage, setDepositPercentage] = useState<number | null>(25);
+
+  return (
+    <EventTypeDepositFields
+      depositCents={depositCents}
+      depositPercentage={depositPercentage}
+      priceCents={priceCents}
+      currency="USD"
+      onDepositCentsChange={setDepositCents}
+      onDepositPercentageChange={setDepositPercentage}
+    />
+  );
+}
 ```
 
 ## 2. Wire up the Stripe adapter
 
 ```ts
+// lib/payments.ts
 import Stripe from "stripe";
 import { StripePaymentAdapter } from "@thebookingkit/server";
 
+export const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
+
 export const paymentAdapter = new StripePaymentAdapter({
-  stripe: new Stripe(process.env.STRIPE_SECRET_KEY!),
+  stripe,
   webhookSecret: process.env.STRIPE_WEBHOOK_SECRET!,
 });
 ```
@@ -72,64 +86,77 @@ After persisting the `bookings` row, call `initiateDeposit`:
 
 ```ts
 import { initiateDeposit } from "@thebookingkit/server";
-import { computeDepositAmount } from "@thebookingkit/core";
+import { payments } from "@thebookingkit/db";
+import { paymentAdapter } from "@/lib/payments";
 
-const result = await initiateDeposit(paymentAdapter, {
-  bookingId: booking.id,
-  deposit: {
-    depositCents: eventType.depositCents,
-    depositPercentage: eventType.depositPercentage,
-  },
-  priceCents: eventType.priceCents,
-  currency: eventType.currency,
-  connectedAccountId: provider.stripeAccountId,
-  customerEmail: booking.customerEmail,
-});
+async function startDeposit() {
+  const currency = eventType.currency ?? "USD";
 
-if (result.required) {
+  const result = await initiateDeposit(paymentAdapter, {
+    bookingId: booking.id,
+    deposit: {
+      depositCents: eventType.depositCents,
+      depositPercentage: eventType.depositPercentage,
+    },
+    priceCents: eventType.priceCents ?? 0,
+    currency,
+    connectedAccountId: provider.stripeAccountId,
+    customerEmail: booking.customerEmail,
+    idempotencyKey: `deposit:${booking.id}`, // a retry returns the same intent
+  });
+
+  if (!result.intent) return { clientSecret: null }; // no deposit configured
+
   await db.insert(payments).values({
     bookingId: booking.id,
-    stripePaymentIntentId: result.intent!.paymentIntentId,
+    stripePaymentIntentId: result.intent.paymentIntentId,
     amountCents: result.amountCents,
-    currency: eventType.currency,
+    currency,
     status: "pending",
     paymentType: "deposit",
   });
 
   // Return clientSecret to the frontend so PaymentGate can confirm payment.
-  return { booking, clientSecret: result.intent!.clientSecret };
+  return { clientSecret: result.intent.clientSecret };
 }
 ```
 
 In the booking flow:
 
 ```tsx
+import { PaymentElement } from "@stripe/react-stripe-js";
+import { PaymentGate } from "@/components/thebookingkit/payment-gate";
+
 <PaymentGate
   mode="deposit"
-  amountCents={depositCents}
-  totalPriceCents={eventType.priceCents}
-  currency={eventType.currency}
+  amountCents={2500}
+  totalPriceCents={10000}
+  currency="USD"
   clientSecret={clientSecret}
+  onConfirmPayment={confirmPayment}
   onPaymentSuccess={() => router.push(`/bookings/${booking.id}`)}
   renderPaymentElement={() => <PaymentElement />}
 />
 ```
+
+`confirmPayment` calls `stripe.confirmPayment()` and returns the PaymentIntent ID: see [`PaymentGate`](/components/payment-gate/). With Connect, load Stripe.js with the same connected account (`loadStripe(key, { stripeAccount })`), or the client secret is not found.
 
 ## 4. Mount the webhook handler
 
 ```ts
 // app/api/webhooks/stripe/route.ts
 import { handleStripeWebhook } from "@thebookingkit/server";
-import { paymentAdapter, paymentEventStore } from "@/lib/payments";
+import { stripe } from "@/lib/payments";
+import { paymentEventStore } from "@/lib/payment-event-store";
 
 export async function POST(req: Request) {
   const result = await handleStripeWebhook(
     {
-      rawBody: await req.text(),
+      rawBody: await req.text(), // the unparsed body: the signature covers it
       signature: req.headers.get("stripe-signature") ?? "",
     },
     {
-      stripe: paymentAdapter["stripe"], // or your Stripe instance
+      stripe,
       webhookSecret: process.env.STRIPE_WEBHOOK_SECRET!,
       store: paymentEventStore,
     },
@@ -139,54 +166,126 @@ export async function POST(req: Request) {
 ```
 
 `PaymentEventStore` is a small interface your app implements against its
-database. On `payment_intent.succeeded`, transition the `payments` row to
-`succeeded`, set `bookings.payment_status = 'paid'`, and (if the deposit
-was required to confirm) move the booking to `confirmed`.
+database. On `payment_intent.succeeded`, set the `payments` row and
+`bookings.payment_status` to `succeeded` and, if the deposit was required to
+confirm, move the booking to `confirmed`:
+
+```ts
+// lib/payment-event-store.ts
+import { and, eq } from "drizzle-orm";
+import { payments } from "@thebookingkit/db";
+import type { PaymentEventStore } from "@thebookingkit/server";
+
+const processed = new Set<string>(); // use a table with a unique event_id instead
+
+export const paymentEventStore: PaymentEventStore = {
+  hasProcessedEvent: async (eventId) => processed.has(eventId),
+  markEventProcessed: async (eventId) => void processed.add(eventId),
+
+  onPaymentIntentSucceeded: async (event) => {
+    await db
+      .update(payments)
+      .set({ status: "succeeded" })
+      .where(eq(payments.stripePaymentIntentId, event.paymentIntentId));
+    // Update bookings.payment_status and confirm the booking here
+  },
+
+  onPaymentIntentFailed: async (event) => {
+    // Stripe does not deliver events in order: never overwrite a success
+    await db
+      .update(payments)
+      .set({ status: "failed" })
+      .where(
+        and(
+          eq(payments.stripePaymentIntentId, event.paymentIntentId),
+          eq(payments.status, "pending"),
+        ),
+      );
+  },
+};
+```
+
+After a partial capture, `event.amountReceivedCents` holds the amount received, while
+`event.amountCents` is still the authorized amount. Store the received amount on the
+`payments` row in that case.
+
+If you use workflows, fire the `deposit_collected` trigger from
+`onPaymentIntentSucceeded`; the handler does not do it for you. For connected
+accounts, create the Stripe webhook endpoint for events on connected accounts.
 
 ## 5. Handle cancellations
 
 `refundDeposit` evaluates the event type's cancellation policy via
-`evaluateCancellationFee` and issues a partial refund:
+`evaluateCancellationFee` and refunds what the policy leaves:
 
 ```ts
 import { refundDeposit } from "@thebookingkit/server";
+import type { CancellationPolicy } from "@thebookingkit/core";
+import type { Payment } from "@thebookingkit/db";
 
-const result = await refundDeposit(paymentAdapter, {
-  paymentIntentId: depositPayment.stripePaymentIntentId,
-  originalAmountCents: depositPayment.amountCents,
-  policy: eventType.cancellationPolicy,
-  bookingStartsAt: booking.startsAt,
-  connectedAccountId: provider.stripeAccountId,
-});
-
-if (result.feeCents > 0) {
-  await db.insert(payments).values({
+async function refundOnCancel(depositPayment: Payment) {
+  const result = await refundDeposit(paymentAdapter, {
     bookingId: booking.id,
-    amountCents: result.feeCents,
-    currency: eventType.currency,
-    paymentType: "cancellation_fee",
-    status: "succeeded",
+    paymentIntentId: depositPayment.stripePaymentIntentId!,
+    originalAmountCents: depositPayment.amountCents,
+    policy: eventType.cancellationPolicy as CancellationPolicy, // must not be empty
+    bookingStartsAt: booking.startsAt,
+    connectedAccountId: provider.stripeAccountId,
   });
+
+  if (result.refund?.status === "failed") {
+    throw new Error("The refund failed"); // retry with a new idempotencyKey
+  }
+
+  if (result.feeCents > 0) {
+    await db.insert(payments).values({
+      bookingId: booking.id,
+      // Same intent as the deposit, so the fee is not counted as a second charge
+      stripePaymentIntentId: depositPayment.stripePaymentIntentId,
+      amountCents: result.feeCents,
+      currency: depositPayment.currency,
+      paymentType: "cancellation_fee",
+      status: "succeeded",
+    });
+  }
 }
 ```
+
+Also set `refundAmountCents` and the status (`refunded` or `partially_refunded`)
+on the deposit's own row. Calling `refundDeposit` twice for the same booking
+refunds once.
+
+If you created the deposit with `captureMethod: "manual"` and never captured it,
+pass `captured: false`. A hold cannot be refunded, so the fee is captured and the
+rest released.
 
 ## Stripe Connect
 
 Deposits are routed through the provider's connected Stripe account via the
 `connectedAccountId` parameter. The provider's account ID lives on
-`providers.stripe_account_id` — onboard them once via:
+`providers.stripe_account_id`. Create the account and store its ID first, then
+send the provider to onboarding:
 
 ```ts
+import { providers } from "@thebookingkit/db";
+
+const accountId = provider.stripeAccountId ?? (await paymentAdapter.createConnectAccount());
+
+await db
+  .update(providers)
+  .set({ stripeAccountId: accountId })
+  .where(eq(providers.id, provider.id));
+
 const url = await paymentAdapter.createConnectOnboardingUrl({
   returnUrl: "https://app.example.com/connect/return",
   refreshUrl: "https://app.example.com/connect/refresh",
+  connectedAccountId: accountId,
 });
 // Redirect the provider to `url` to complete Stripe onboarding.
 ```
 
-After onboarding, save the resulting account ID to `providers.stripe_account_id`.
-All subsequent deposits, refunds, and captures for that provider will route
-through their account automatically.
+Always pass `connectedAccountId`: without it a new account is created on every
+call, and Stripe does not include its ID in the return URL.
 
 ## Related
 

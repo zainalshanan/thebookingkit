@@ -9,7 +9,7 @@ For a step-by-step deposit walkthrough, see the [Deposits guide](/features/depos
 
 ## Payment adapter
 
-The `PaymentAdapter` interface abstracts payment processing. `connectedAccountId` is honored on every method for Stripe Connect routing:
+The `PaymentAdapter` interface abstracts payment processing. Pass `connectedAccountId` to route a call to a Stripe Connect account:
 
 ```typescript
 interface PaymentAdapter {
@@ -17,7 +17,7 @@ interface PaymentAdapter {
   createSetupIntent(options: CreateSetupIntentOptions): Promise<CreateSetupIntentResult>;
   capturePaymentIntent(paymentIntentId: string, amountCents?: number, connectedAccountId?: string): Promise<CaptureResult>;
   cancelPaymentIntent(paymentIntentId: string, connectedAccountId?: string): Promise<void>;
-  refund(paymentIntentId: string, amountCents?: number, connectedAccountId?: string): Promise<RefundResult>;
+  refund(paymentIntentId: string, amountCents?: number, connectedAccountId?: string, idempotencyKey?: string): Promise<RefundResult>;
   createConnectOnboardingUrl(options: { returnUrl: string; refreshUrl: string; connectedAccountId?: string }): Promise<string>;
   disconnectAccount(connectedAccountId: string): Promise<void>;
 }
@@ -30,11 +30,14 @@ npm install stripe
 ```
 
 ```typescript
+// lib/payments.ts
 import Stripe from "stripe";
 import { StripePaymentAdapter } from "@thebookingkit/server";
 
+export const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
+
 export const paymentAdapter = new StripePaymentAdapter({
-  stripe: new Stripe(process.env.STRIPE_SECRET_KEY!),
+  stripe,
   webhookSecret: process.env.STRIPE_WEBHOOK_SECRET!,
 });
 ```
@@ -57,19 +60,20 @@ computeDepositAmount({ depositCents: 5000 }, 10000);          // 5000
 computeDepositAmount({ depositCents: 99999 }, 10000);         // 10000 (capped at price)
 ```
 
-The booking flow uses `initiateDeposit` to create the PaymentIntent and `refundDeposit` to release it on cancellation per the policy below:
+Use `initiateDeposit` to create the PaymentIntent, and [`refundDeposit`](/features/deposits/#5-handle-cancellations) to refund it on cancellation per the policy below:
 
 ```typescript
-import { initiateDeposit, refundDeposit } from "@thebookingkit/server";
+import { initiateDeposit } from "@thebookingkit/server";
 
 const result = await initiateDeposit(paymentAdapter, {
   bookingId: booking.id,
   deposit: { depositPercentage: eventType.depositPercentage },
-  priceCents: eventType.priceCents,
-  currency: eventType.currency,
+  priceCents: eventType.priceCents ?? 0,
+  currency: eventType.currency ?? "USD",
   connectedAccountId: provider.stripeAccountId,
+  idempotencyKey: `deposit:${booking.id}`, // a retry returns the same intent
 });
-// result.intent.clientSecret is what PaymentGate confirms in the browser.
+// result.intent?.clientSecret is what PaymentGate confirms in the browser.
 ```
 
 ## Cancellation policies
@@ -92,15 +96,16 @@ try {
   validateCancellationPolicy(policy);
   console.log("Policy is valid");
 } catch (error) {
-  console.error("Invalid policy:", error.message);
+  // PaymentValidationError: empty policy, tiers not sorted by longest notice, ...
+  console.error("Invalid policy:", error);
 }
 
 // Compute the fee for a specific cancellation
 const fee: CancellationFeeResult = evaluateCancellationFee(
   policy,
-  5000,                                  // booking price in cents ($50.00)
   new Date("2026-03-10T14:00:00.000Z"),  // appointment start time (UTC)
-  new Date("2026-03-09T10:00:00.000Z")   // cancellation time (28 hours before)
+  new Date("2026-03-09T10:00:00.000Z"),  // cancellation time (28 hours before)
+  5000,                                  // amount paid, in cents ($50.00)
 );
 
 console.log(fee);
@@ -130,30 +135,32 @@ const priceCents = 10000;  // $100
 // Scenario 1: Cancel 72 hours before (free)
 const fee1 = evaluateCancellationFee(
   policy,
-  priceCents,
   appointmentStart,
-  new Date("2026-03-07T14:00:00.000Z")  // 72 hours before
+  new Date("2026-03-07T14:00:00.000Z"), // 72 hours before
+  priceCents,
 );
 console.log(`Fee: $${fee1.feeCents / 100} (${fee1.feePercentage}%)`);  // Fee: $0 (0%)
 
 // Scenario 2: Cancel 36 hours before (25% fee)
 const fee2 = evaluateCancellationFee(
   policy,
-  priceCents,
   appointmentStart,
-  new Date("2026-03-09T02:00:00.000Z")  // 36 hours before
+  new Date("2026-03-09T02:00:00.000Z"), // 36 hours before
+  priceCents,
 );
 console.log(`Fee: $${fee2.feeCents / 100} (${fee2.feePercentage}%)`);  // Fee: $25 (25%)
 
 // Scenario 3: Cancel 6 hours before (50% fee)
 const fee3 = evaluateCancellationFee(
   policy,
-  priceCents,
   appointmentStart,
-  new Date("2026-03-10T08:00:00.000Z")  // 6 hours before
+  new Date("2026-03-10T08:00:00.000Z"), // 6 hours before
+  priceCents,
 );
 console.log(`Fee: $${fee3.feeCents / 100} (${fee3.feePercentage}%)`);  // Fee: $50 (50%)
 ```
+
+An empty policy, or a cancellation after the appointment has started, throws `PaymentValidationError`. `event_types.cancellation_policy` defaults to an empty array, so check for that before you call it.
 
 ## Payment utilities
 
@@ -166,43 +173,35 @@ import {
   formatPaymentAmount,
   computePaymentSummary,
 } from "@thebookingkit/core";
-import type { PaymentRecord, CancellationPolicy } from "@thebookingkit/core";
+import type { PaymentRecord } from "@thebookingkit/core";
 
-// Check if an event type requires payment
-requiresPayment({ priceCents: 5000 });           // true
-requiresPayment({ priceCents: 0 });              // false
-requiresPayment({ priceCents: null });           // false
+// Does the event type require payment? Pass price_cents
+requiresPayment(5000);           // true
+requiresPayment(0);              // false
+requiresPayment(null);           // false
 
-// Check if policy has no-show fees
-const policy: CancellationPolicy = [
-  { hoursBefore: 24, feePercentage: 25 },
-  { hoursBefore: 0,  feePercentage: 100 },  // Full fee for no-shows
-];
-hasNoShowFee(policy);                        // true
+// Does it have a no-show fee? Pass no_show_fee_cents
+hasNoShowFee(2500);              // true
 
-// Validate payment amounts
-validatePaymentAmount(5000);                 // true
-validatePaymentAmount(0);                    // true
-validatePaymentAmount(-100);                 // throws PaymentValidationError
-
-// Validate currency codes
-validateCurrency("usd");                     // true
-validateCurrency("gbp");                     // true
-validateCurrency("xyz");                     // throws PaymentValidationError
+// Validators return nothing and throw PaymentValidationError
+validatePaymentAmount(5000);     // ok
+validatePaymentAmount(0);        // throws: must be a positive integer
+validateCurrency("USD");         // ok
+validateCurrency("usd");         // throws: must be 3 uppercase letters
 
 // Format amounts for display
-formatPaymentAmount(5000, "usd");            // "$50.00"
-formatPaymentAmount(1250, "gbp");            // "£12.50"
-formatPaymentAmount(100, "jpy");             // "¥100" (no decimal places)
+formatPaymentAmount(5000, "USD");            // "$50.00"
+formatPaymentAmount(1250, "GBP");            // "£12.50"
+formatPaymentAmount(100, "JPY");             // "¥100" (no decimal places)
 
-// Compute payment summary for a provider's dashboard
+// Compute payment summary for a provider's dashboard (one currency at a time)
 const paymentRecords: PaymentRecord[] = [
   {
     id: "pay-1",
     bookingId: "booking-1",
     stripePaymentIntentId: "pi_123abc",
     amountCents: 5000,
-    currency: "usd",
+    currency: "USD",
     status: "succeeded",
     paymentType: "prepayment",
     refundAmountCents: 0,
@@ -213,10 +212,10 @@ const paymentRecords: PaymentRecord[] = [
     bookingId: "booking-2",
     stripePaymentIntentId: "pi_456def",
     amountCents: 8000,
-    currency: "usd",
-    status: "refunded",
+    currency: "USD",
+    status: "partially_refunded",
     paymentType: "prepayment",
-    refundAmountCents: 8000,
+    refundAmountCents: 2000,
     createdAt: new Date("2026-03-05"),
   },
 ];
@@ -224,11 +223,11 @@ const paymentRecords: PaymentRecord[] = [
 const summary = computePaymentSummary(paymentRecords);
 console.log(summary);
 // {
-//   totalRevenueCents: 5000,
-//   totalRefundedCents: 8000,
-//   netRevenueCents: -3000,
+//   totalRevenueCents: 13000,
+//   totalRefundedCents: 2000,
+//   netRevenueCents: 11000,
 //   depositRevenueCents: 0,
-//   countByStatus: { succeeded: 1, refunded: 1 },
+//   countByStatus: { succeeded: 1, partially_refunded: 1 },
 //   countByType: { prepayment: 2, deposit: 0, no_show_hold: 0, cancellation_fee: 0 },
 //   totalPayments: 2
 // }
@@ -236,11 +235,14 @@ console.log(summary);
 
 ## Webhooks
 
-`handleStripeWebhook` is a framework-agnostic handler — verify the signature, dispatch `payment_intent.*` events, and persist `event.id` for idempotency. Mount it from a Next.js route handler:
+`handleStripeWebhook` is a framework-agnostic handler — it verifies the signature, passes `payment_intent.*` and `charge.refunded` events to your store, and records `event.id` so a repeated event is processed once. Mount it from a Next.js route handler:
 
 ```typescript
 // app/api/webhooks/stripe/route.ts
-import { handleStripeWebhook } from "@thebookingkit/server";
+import { handleStripeWebhook, type PaymentEventStore } from "@thebookingkit/server";
+import { stripe } from "@/lib/payments";
+
+declare const store: PaymentEventStore; // you implement this against your database
 
 export async function POST(req: Request) {
   const result = await handleStripeWebhook(
@@ -248,41 +250,35 @@ export async function POST(req: Request) {
       rawBody: await req.text(),
       signature: req.headers.get("stripe-signature") ?? "",
     },
-    { stripe, webhookSecret, store },
+    { stripe, webhookSecret: process.env.STRIPE_WEBHOOK_SECRET!, store },
   );
   return new Response(null, { status: result.status });
 }
 ```
 
+See the [Deposits guide](/features/deposits/#4-mount-the-webhook-handler) for an example store.
+
 ## UI components
 
-```tsx
-import { PaymentGate } from "./components/payment-gate";
-import { PaymentHistory } from "./components/payment-history";
-import { EventTypeDepositFields } from "./components/event-type-deposit-fields";
+- [`PaymentGate`](/components/payment-gate/) collects a prepayment, deposit or no-show hold during checkout
+- [`EventTypeDepositFields`](/components/event-type-deposit-fields/) configures the deposit on an event type
+- [`PaymentHistory`](/components/payment-history/) lists payments with filters
 
-// Collect a deposit during checkout — shows "Pay deposit of $X" copy and
-// "Balance of $Y due at the appointment".
+```tsx
+import { PaymentGate } from "@/components/thebookingkit/payment-gate";
+import { PaymentElement } from "@stripe/react-stripe-js";
+
+// Shows "Pay deposit" and "Balance of $75.00 due at the appointment."
 <PaymentGate
   mode="deposit"
   amountCents={2500}
   totalPriceCents={10000}
-  currency="usd"
+  currency="USD"
   clientSecret={clientSecret}
-  onPaymentSuccess={handlePaymentComplete}
+  onConfirmPayment={confirmPayment}
+  onPaymentSuccess={handlePaymentSuccess}
   renderPaymentElement={() => <PaymentElement />}
 />
-
-// Configure the deposit on an event type
-<EventTypeDepositFields
-  depositCents={form.depositCents}
-  depositPercentage={form.depositPercentage}
-  priceCents={form.priceCents}
-  currency={form.currency}
-  onDepositCentsChange={form.setDepositCents}
-  onDepositPercentageChange={form.setDepositPercentage}
-/>
-
-// Show payment history with type filtering
-<PaymentHistory payments={bookingPayments} />
 ```
+
+`onConfirmPayment` calls Stripe and returns the confirmed PaymentIntent ID; the [PaymentGate page](/components/payment-gate/) has the full version.

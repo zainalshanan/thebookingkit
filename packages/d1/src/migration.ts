@@ -31,7 +31,8 @@ export interface MigrationColumn {
   /** Column name as it appears in the SQL table */
   name: string;
   /**
-   * How to interpret the legacy local-ISO strings during migration.
+   * How to interpret legacy strings that carry no timezone during migration.
+   * Values with a "Z" or a UTC offset are already unambiguous and ignore this.
    * - "utc" (default): Append "Z" — treats stored values as already-UTC.
    *   Use this for Cloudflare Workers, which always execute in UTC.
    * - "tz": Convert from the named timezone to UTC.
@@ -57,9 +58,36 @@ export interface TableMigrationPlan {
   columns: MigrationColumn[];
 }
 
+/** The one stored form that compares correctly as TEXT. */
+const CANONICAL_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+/**
+ * Any ISO-like datetime: "T" or space separator, optional seconds and
+ * fraction, optional "Z" or numeric offset. Date-only strings do not match;
+ * they name a day rather than an instant and cannot be migrated without intent.
+ */
+const DATETIME_RE =
+  /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(:\d{2}(?:\.\d+)?)? ?(Z|[+-]\d{2}(?::?\d{2})?)?$/i;
+
+/** True for a datetime string that is not stored in the canonical form. */
+function needsMigration(value: unknown): value is string {
+  return (
+    typeof value === "string" && !CANONICAL_RE.test(value) && DATETIME_RE.test(value)
+  );
+}
+
 /**
  * Analyse a batch of D1 rows and return those that contain legacy-format
  * date values in the specified columns.
+ *
+ * Every datetime that is not exactly "YYYY-MM-DDTHH:mm:ss.sssZ" counts, because
+ * each of these breaks the TEXT comparisons range queries and
+ * `insertBookingIfFree()` rely on: no timezone ("2026-06-15T09:00:00"), SQLite's
+ * own `CURRENT_TIMESTAMP` form ("2026-06-15 09:00:00"), a UTC offset
+ * ("2026-06-15T19:00:00+10:00"), and missing milliseconds
+ * ("2026-06-15T09:00:00Z"). These are the rows `migrateRowDates()` rewrites, so
+ * an empty result after migrating means the columns are clean. Strings that are
+ * not datetimes at all are not reported.
  *
  * Use this for dry-run analysis before applying the migration.
  *
@@ -72,10 +100,7 @@ export function findLegacyRows(
   columns: MigrationColumn[],
 ): Record<string, unknown>[] {
   return rows.filter((row) =>
-    columns.some((col) => {
-      const val = row[col.name];
-      return typeof val === "string" && D1DateCodec.isLegacyFormat(val);
-    }),
+    columns.some((col) => needsMigration(row[col.name])),
   );
 }
 
@@ -89,6 +114,8 @@ export function findLegacyRows(
  * @param row - A raw D1 row object.
  * @param columns - Column definitions to migrate.
  * @returns Partial row with migrated values (only changed columns).
+ * @throws RangeError when a column uses `legacyInterpretation: "tz"` without a
+ *   `timezone`, or when a value is not a real date (e.g. "2026-02-30T09:00:00").
  */
 export function migrateRowDates(
   row: Record<string, unknown>,
@@ -97,20 +124,46 @@ export function migrateRowDates(
   const updates: Record<string, string> = {};
 
   for (const col of columns) {
-    const val = row[col.name];
-    if (typeof val !== "string") continue;
-    if (!D1DateCodec.isLegacyFormat(val)) continue;
+    // Falling back to UTC here would shift every value by the zone's offset
+    // and leave nothing in the data to show it happened.
+    if (col.legacyInterpretation === "tz" && !col.timezone) {
+      throw new RangeError(
+        `migrateRowDates: column "${col.name}" uses legacyInterpretation "tz" but has no timezone.`,
+      );
+    }
 
-    if (col.legacyInterpretation === "tz" && col.timezone) {
+    const val = row[col.name];
+    if (!needsMigration(val)) continue;
+
+    const [, date, time, seconds = ":00", offset] = DATETIME_RE.exec(val)!;
+    const local = `${date}T${time}${seconds}`;
+
+    if (offset && offset.toUpperCase() !== "Z") {
+      // Validate the wall-clock part, then apply the offset it was written with.
+      const wallClock = Date.parse(D1DateCodec.encode(`${local}Z`));
+      const digits = offset.slice(1).replace(":", "").padEnd(4, "0");
+      const minutes = Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2));
+      const shift = (offset[0] === "-" ? minutes : -minutes) * 60_000;
+      updates[col.name] = D1DateCodec.encode(new Date(wallClock + shift));
+    } else if (!offset && col.legacyInterpretation === "tz") {
       // Interpret as a local time in the given timezone
-      updates[col.name] = D1DateCodec.encode(val, { timezone: col.timezone });
+      updates[col.name] = D1DateCodec.encode(local, { timezone: col.timezone });
     } else {
       // Default: interpret as UTC (Cloudflare Workers always run in UTC)
-      updates[col.name] = D1DateCodec.encode(val + "Z");
+      updates[col.name] = D1DateCodec.encode(`${local}Z`);
     }
   }
 
   return updates;
+}
+
+/** Reject anything that is not a plain SQL identifier. */
+function validateIdentifier(name: string, label: string): void {
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) {
+    throw new RangeError(
+      `buildMigrationSql: invalid ${label} "${name}". Must match /^[a-zA-Z_][a-zA-Z0-9_]*$/.`,
+    );
+  }
 }
 
 /**
@@ -122,14 +175,6 @@ export function migrateRowDates(
  * @param updates - The column/value pairs to update (from `migrateRowDates`).
  * @returns SQL string and params array ready for `db.run(sql, params)`.
  */
-function validateIdentifier(name: string, label: string): void {
-  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) {
-    throw new RangeError(
-      `buildMigrationSql: invalid ${label} "${name}". Must match /^[a-zA-Z_][a-zA-Z0-9_]*$/.`,
-    );
-  }
-}
-
 export function buildMigrationSql(
   tableName: string,
   primaryKey: string,
@@ -494,11 +539,14 @@ CREATE TABLE IF NOT EXISTS bookings (
  * itself. This catches any code path that bypasses `insertBookingIfFree()`
  * entirely, including manual SQL and future application code.
  *
- * This constant holds **two** statements, so it needs `exec`, not `run` — a
- * single-statement `run()` will reject it:
+ * This constant holds **two** statements separated by `";\n\n"`. Prepare each
+ * one; do not pass it to D1's `exec()`, which treats every *line* as a complete
+ * statement and rejects multi-line SQL:
  *
  * ```ts
- * await db.exec(BOOKINGS_UNIQUE_SLOT_DDL);
+ * await env.DB.batch(
+ *   BOOKINGS_UNIQUE_SLOT_DDL.split(";\n\n").map((s) => env.DB.prepare(s)),
+ * );
  * ```
  *
  * Scope and limits:
@@ -723,16 +771,8 @@ CREATE TABLE IF NOT EXISTS walk_in_queue (
  * Tables are ordered by foreign-key dependency so the statements can be
  * executed sequentially without violating FK constraints.
  *
- * Usage — run each statement individually:
- *
- * ```ts
- * for (const stmt of ALL_DDL.split(";\n\n")) {
- *   const trimmed = stmt.trim();
- *   if (trimmed) await db.exec(trimmed + ";");
- * }
- * ```
- *
- * Usage — batch API:
+ * Prepare the statements individually. D1's `exec()` treats every *line* as a
+ * complete statement, so it rejects this multi-line SQL:
  *
  * ```ts
  * const stmts = ALL_DDL

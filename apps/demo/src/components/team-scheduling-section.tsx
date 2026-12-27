@@ -1,19 +1,14 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { fetchTeamSchedulingDemo, type TeamDemoResult } from "@/lib/actions";
+import { useState } from "react";
+import { fetchTeamSchedulingDemo } from "@/lib/actions";
+import { FULL_TEAM_DAYS, nextDateOn } from "@/lib/demo-utils";
+import { useClientValue, useDemoAction } from "@/lib/use-demo-action";
+import { DemoError } from "./demo-error";
 import type { AssignmentStrategy } from "@thebookingkit/core";
 
-function getNextWeekday(): string {
-  const d = new Date();
-  d.setDate(d.getDate() + 1);
-  // Skip to Wed/Thu/Fri — the only days all 3 team members overlap
-  // Marcus: MO-FR, Darius: TU-SA, Elena: MO,WE,FR,SA → intersection: WE,FR
-  while (![3, 4, 5].includes(d.getDay())) {
-    d.setDate(d.getDate() + 1);
-  }
-  return d.toISOString().split("T")[0] as string;
-}
+/** A day on which all three barbers work, so the collective strategy has slots to show. */
+const getDemoDate = () => nextDateOn(FULL_TEAM_DAYS);
 
 function formatTime(localStart: string): string {
   const timePart = localStart.split("T")[1];
@@ -53,19 +48,19 @@ const BARBERS = [
 
 export function TeamSchedulingSection() {
   const [strategy, setStrategy] = useState<AssignmentStrategy>("round_robin");
-  const [data, setData] = useState<TeamDemoResult | null>(null);
-  const [loading, setLoading] = useState(true);
-  const demoDate = getNextWeekday();
+  const demoDate = useClientValue(getDemoDate);
+  const {
+    data: latest,
+    failed,
+    reload,
+  } = useDemoAction(
+    demoDate ? () => fetchTeamSchedulingDemo(demoDate, strategy) : null,
+    [demoDate, strategy],
+  );
+  const data = latest?.strategy === strategy ? latest : null;
+  const loading = !data;
 
-  useEffect(() => {
-    setLoading(true);
-    fetchTeamSchedulingDemo(demoDate, strategy).then((r) => {
-      setData(r);
-      setLoading(false);
-    });
-  }, [demoDate, strategy]);
-
-  const maxCount = Math.max(...(data?.memberCounts.map((m) => m.confirmedCount) ?? [1]));
+  const maxCount = Math.max(1, ...(latest?.memberCounts.map((m) => m.confirmedCount) ?? []));
 
   return (
     <section className="section-shell dark" id="team">
@@ -83,7 +78,7 @@ export function TeamSchedulingSection() {
         <div className="team-section-layout">
           <div className="team-barbers">
             {BARBERS.map((barber) => {
-              const memberCount = data?.memberCounts.find((m) => m.userId === barber.userId);
+              const memberCount = latest?.memberCounts.find((m) => m.userId === barber.userId);
               const loadPct = maxCount > 0 ? ((memberCount?.confirmedCount ?? 0) / maxCount) * 100 : 0;
               const isAssigned = data?.assignedHost === barber.userId;
 
@@ -155,12 +150,14 @@ export function TeamSchedulingSection() {
               <div className="team-strategy-toggle">
                 <button
                   className={`strategy-btn ${strategy === "round_robin" ? "active" : ""}`}
+                  aria-pressed={strategy === "round_robin"}
                   onClick={() => setStrategy("round_robin")}
                 >
                   Round Robin
                 </button>
                 <button
                   className={`strategy-btn ${strategy === "collective" ? "active" : ""}`}
+                  aria-pressed={strategy === "collective"}
                   onClick={() => setStrategy("collective")}
                 >
                   Collective
@@ -182,16 +179,18 @@ export function TeamSchedulingSection() {
 
             <div className="team-result">
               <div className="team-result-header">
-                Available Slots for {demoDate}
-                {!loading && data && (
+                Available Slots{demoDate && ` for ${demoDate}`}
+                {data && (
                   <span style={{ marginLeft: "0.5rem", color: "var(--accent)" }}>
-                    {data.slots.length} found
+                    {data.slotCount} found
                   </span>
                 )}
               </div>
-              {loading ? (
+              {failed ? (
+                <DemoError onRetry={reload} />
+              ) : loading ? (
                 <div className="team-loading">Computing availability...</div>
-              ) : data && data.slots.length > 0 ? (
+              ) : data.slots.length > 0 ? (
                 <div className="team-slots-grid">
                   {data.slots.slice(0, 16).map((slot, i) => (
                     <div
@@ -201,9 +200,9 @@ export function TeamSchedulingSection() {
                       {formatTime(slot.localStart)}
                     </div>
                   ))}
-                  {data.slots.length > 16 && (
+                  {data.slotCount > 16 && (
                     <div className="team-slot-pill" style={{ color: "rgba(255,255,255,0.3)", borderStyle: "dashed" }}>
-                      +{data.slots.length - 16}
+                      +{data.slotCount - 16}
                     </div>
                   )}
                 </div>
@@ -246,25 +245,27 @@ export function TeamSchedulingSection() {
               {" = "}
               <span style={{ color: "#50fa7b" }}>{"getTeamSlots"}</span>
               {"(\n"}
-              {"  members, range, tz,\n"}
+              {"  members, "}
+              <span style={{ color: "#f1fa8c" }}>{`"${strategy}"`}</span>
+              {", range, tz,\n"}
               {"  "}
               {"{ duration: "}
               <span style={{ color: "#bd93f9" }}>{"30"}</span>
-              {" },\n"}
-              {"  "}
-              <span style={{ color: "#f1fa8c" }}>{`"${strategy}"`}</span>
-              {"\n)\n\n"}
+              {" }\n)\n\n"}
               {strategy === "round_robin" && (
                 <>
                   <span style={{ color: "#6272a4" }}>{"// Assign next host\n"}</span>
                   <span style={{ color: "#ff79c6" }}>{"const"}</span>
                   {" "}
-                  <span style={{ color: "#8be9fd" }}>{"host"}</span>
+                  {"{ "}
+                  <span style={{ color: "#8be9fd" }}>{"hostId"}</span>
+                  {" }"}
                   {" = "}
                   <span style={{ color: "#50fa7b" }}>{"assignHost"}</span>
                   {"(\n"}
+                  {"  members,\n"}
                   {"  slots[0].availableMembers,\n"}
-                  {"  bookingCounts\n"}
+                  {"  pastBookingCounts\n"}
                   {")\n"}
                 </>
               )}

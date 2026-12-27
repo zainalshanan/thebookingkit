@@ -57,6 +57,9 @@ export function AvailabilityEditorPreview() {
           >
             <button
               onClick={() => toggle(day.key)}
+              role="switch"
+              aria-checked={isAvailable}
+              aria-label={`${day.label} available`}
               style={{
                 width: 36,
                 height: 20,

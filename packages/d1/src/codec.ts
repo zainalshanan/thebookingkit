@@ -35,6 +35,19 @@ const UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 const LOCAL_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?$/;
 
 /**
+ * True when the leading "YYYY-MM-DD" of `value` is a real calendar date.
+ *
+ * V8 rolls impossible days over instead of rejecting them, so
+ * `new Date("2026-02-30T10:00:00Z")` is silently 2 March.
+ */
+function hasRealCalendarDate(value: string): boolean {
+  const [year, month, day] = value.slice(0, 10).split("-").map(Number);
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  return date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+/**
  * Thrown when a date string cannot be decoded into a valid UTC Date.
  */
 export class D1DateDecodeError extends Error {
@@ -125,7 +138,7 @@ export const D1DateCodec = {
     if (UTC_ISO_RE.test(value)) {
       // UTC-Z input — validate and normalize to canonical form with .000 millis
       const d = new Date(value);
-      if (isNaN(d.getTime())) {
+      if (isNaN(d.getTime()) || !hasRealCalendarDate(value)) {
         throw new RangeError(`Cannot encode malformed UTC string: "${value}"`);
       }
       return d.toISOString();
@@ -160,7 +173,7 @@ export const D1DateCodec = {
    *   compatibility with rows written before this codec was adopted.
    *   A `D1DateDecodeError` is NOT thrown for these; instead the value is
    *   parsed with `new Date(value + "Z")` and a warning reason is attached to
-   *   the returned object via the `_legacyFormat` symbol property so callers
+   *   the returned object via the `_d1LegacyFormat` property so callers
    *   can detect and migrate legacy rows.
    *
    * @param raw - The raw string value from a D1 text column.
@@ -175,14 +188,14 @@ export const D1DateCodec = {
     // Fast path: canonical format
     if (UTC_ISO_RE.test(raw)) {
       const d = new Date(raw);
-      if (isNaN(d.getTime())) throw new D1DateDecodeError(raw);
+      if (isNaN(d.getTime()) || !hasRealCalendarDate(raw)) throw new D1DateDecodeError(raw);
       return d;
     }
 
     // Compatibility path: local ISO without Z (legacy rows written without this codec)
     if (LOCAL_ISO_RE.test(raw)) {
       const d = new Date(raw + "Z");
-      if (isNaN(d.getTime())) throw new D1DateDecodeError(raw);
+      if (isNaN(d.getTime()) || !hasRealCalendarDate(raw)) throw new D1DateDecodeError(raw);
       // Tag this date so callers can detect legacy format rows if needed
       (d as Date & { _d1LegacyFormat?: true })._d1LegacyFormat = true;
       return d;
@@ -224,6 +237,9 @@ export const D1DateCodec = {
       throw new RangeError(
         `dayBounds expects "YYYY-MM-DD", received: "${dateStr}"`,
       );
+    }
+    if (!hasRealCalendarDate(dateStr)) {
+      throw new RangeError(`dayBounds: "${dateStr}" is not a real calendar date.`);
     }
     return {
       gte: `${dateStr}T00:00:00.000Z`,

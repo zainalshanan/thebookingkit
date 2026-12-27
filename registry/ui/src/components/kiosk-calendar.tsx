@@ -1,6 +1,12 @@
+"use client";
+
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Calendar, dateFnsLocalizer, type View } from "react-big-calendar";
 import withDragAndDrop from "react-big-calendar/lib/addons/dragAndDrop";
+// The grid behind the built-in day and week views; not in the published types.
+// @ts-ignore
+import TimeGrid from "react-big-calendar/lib/TimeGrid";
+import "react-big-calendar/lib/css/react-big-calendar.css";
 import "react-big-calendar/lib/addons/dragAndDrop/styles.css";
 import "./kiosk-calendar.css";
 import {
@@ -11,26 +17,59 @@ import {
   getDay,
   addDays,
   subDays,
+  startOfDay,
   startOfToday,
   addMilliseconds,
 } from "date-fns";
 import { cn } from "../utils/cn.js";
+import { formatAmount } from "../utils/currency.js";
 import { BookingStatusBadge, type BookingStatus } from "./booking-status-badge.js";
 
 const locales = { "en-US": {} };
 
-const localizer = dateFnsLocalizer({
-  format,
-  parse,
-  startOfWeek,
-  getDay,
-  locales,
-});
-
 const DnDCalendar = withDragAndDrop(Calendar);
 
 /** Statuses that cannot be rescheduled or dragged */
-const NON_DRAGGABLE_STATUSES = ["completed", "cancelled", "no_show", "rejected"];
+const NON_DRAGGABLE_STATUSES = [
+  "completed",
+  "cancelled",
+  "no_show",
+  "rejected",
+  "rescheduled",
+];
+
+/** Calendar view: one day, three days from the shown date, or a week */
+export type KioskCalendarView = "day" | "3day" | "week";
+
+const VIEWS: Array<{ value: KioskCalendarView; label: string; days: number }> = [
+  { value: "day", label: "Day", days: 1 },
+  { value: "3day", label: "3-Day", days: 3 },
+  { value: "week", label: "Week", days: 7 },
+];
+
+const threeDays = (date: Date) => [0, 1, 2].map((n) => addDays(startOfDay(date), n));
+
+/** Three-day view, built the way react-big-calendar builds its week view */
+function ThreeDayView(props: { date: Date; [prop: string]: unknown }) {
+  return (
+    <TimeGrid
+      {...props}
+      range={threeDays(props.date)}
+      eventOffset={15}
+      scrollToTime={startOfDay(props.date)}
+      enableAutoScroll
+    />
+  );
+}
+ThreeDayView.range = threeDays;
+ThreeDayView.navigate = (date: Date, action: string) =>
+  action === "PREV" ? subDays(date, 3) : action === "NEXT" ? addDays(date, 3) : date;
+ThreeDayView.title = (date: Date) => dateRangeHeading(date, addDays(date, 2));
+
+const CALENDAR_VIEWS = { day: true, week: true, "3day": ThreeDayView };
+
+/** Fields on event blocks unless `showFields` says otherwise */
+const DEFAULT_SHOW_FIELDS = { customerName: true, serviceName: true };
 
 /** A resource (provider/room/equipment) shown as a column in day view */
 export interface KioskResource {
@@ -55,7 +94,10 @@ export interface KioskEvent {
   serviceName: string;
   source: "online" | "walk_in" | "phone" | "admin";
   notes?: string;
+  /** Price in the currency's smallest unit (cents for USD, whole yen for JPY) */
   priceCents?: number;
+  /** ISO 4217 currency of `priceCents`. @default "USD" */
+  currency?: string;
   location?: string;
   /** Resource ID — determines column placement in day view and filtering in week view */
   resourceId?: string | number;
@@ -107,30 +149,45 @@ export interface KioskCalendarProps {
    *
    * - **Day view**: all resources render as side-by-side columns for one day.
    *   Drag-and-drop between columns reassigns the resource.
-   * - **Week view**: a resource picker appears in the toolbar so the user
-   *   can view one resource's schedule across 7 days.
+   * - **3-day and week view**: a resource picker appears in the toolbar so the
+   *   user can view one resource's schedule across those days.
    * - **Solo mode**: omit this prop (or pass a single resource) and the
    *   calendar renders a standard single-column timeline — no picker,
    *   no resource headers.
    */
   resources?: KioskResource[];
-  /** Default view */
-  defaultView?: "day" | "week";
+  /** Default view: `defaultView` of the kiosk settings */
+  defaultView?: KioskCalendarView;
   /** Color coding mode */
   colorMode?: KioskColorMode;
-  /** Fields to show on compact event blocks */
+  /**
+   * Fields to show on compact event blocks. Customer and service name are shown
+   * unless set to `false`, the others only when set to `true`. Takes `fields`
+   * from KioskSettingsPanel and `compactFields` from the kiosk settings in core.
+   */
   showFields?: {
     customerName?: boolean;
+    customerEmail?: boolean;
+    customerPhone?: boolean;
     serviceName?: boolean;
     status?: boolean;
+    /** Same as `status`, as the kiosk settings call it */
+    bookingStatus?: boolean;
     price?: boolean;
+    location?: boolean;
     notes?: boolean;
   };
+  /**
+   * How much of `showFields` fits on a block: `"compact"` at most customer and
+   * service name, `"standard"` also the status, `"detailed"` everything.
+   * @default "detailed"
+   */
+  blockDensity?: "compact" | "standard" | "detailed";
   /** Start hour for the time grid (0–23). @default 6 */
   dayStartHour?: number;
-  /** End hour for the time grid (0–23). @default 22 */
+  /** End hour for the time grid (1–24, 24 = midnight). @default 22 */
   dayEndHour?: number;
-  /** Slot height in pixels (controls vertical zoom). @default 48 */
+  /** Height of one hour in pixels (controls vertical zoom). @default 48 */
   slotHeight?: number;
   /**
    * First day of the week for the week view grid.
@@ -185,7 +242,7 @@ export interface KioskCalendarProps {
   onRescheduleStage?: (staged: StagedReschedule) => void;
   /**
    * Called when user confirms the staged reschedule from the banner.
-   * Throw to trigger optimistic snap-back.
+   * Throw to snap the booking back; the error's message is shown.
    */
   onRescheduleConfirm?: (staged: StagedReschedule, force?: boolean) => Promise<void>;
   /** Called when user cancels the staged reschedule */
@@ -242,21 +299,24 @@ interface CalendarEvent {
 }
 
 const STATUS_COLORS: Record<BookingStatus, string> = {
-  confirmed: "#16a34a",
-  pending: "#ca8a04",
+  confirmed: "#15803d",
+  pending: "#a16207",
   cancelled: "#6b7280",
   no_show: "#dc2626",
   completed: "#2563eb",
-  rejected: "#9ca3af",
+  rejected: "#78716c",
   rescheduled: "#7c3aed",
 };
 
 const SOURCE_COLORS: Record<string, string> = {
   online: "#2563eb",
-  walk_in: "#f59e0b",
-  phone: "#8b5cf6",
+  walk_in: "#b45309",
+  phone: "#7c3aed",
   admin: "#64748b",
 };
+
+/** Colors for `colorMode="event_type"`, picked per service name */
+const SERVICE_COLORS = ["#2563eb", "#15803d", "#b45309", "#7c3aed", "#be185d", "#0f766e", "#4d7c0f"];
 
 /**
  * Full-screen interactive calendar for admin/reception use.
@@ -272,6 +332,8 @@ const SOURCE_COLORS: Record<string, string> = {
  *   start day). A resource picker appears in the toolbar so staff can
  *   switch between providers. This answers "is Dr. Chen free Thursday
  *   afternoon?" without the unreadable N×7 column grid.
+ *
+ * - **3-day view** — the week view for three days from the shown date.
  *
  * - **Solo mode** — omit the `resources` prop and the calendar renders
  *   a clean single-column timeline for both views. Ideal for solo
@@ -306,7 +368,8 @@ export function KioskCalendar({
   resources,
   defaultView = "day",
   colorMode = "status",
-  showFields = { customerName: true, serviceName: true, status: true },
+  showFields = DEFAULT_SHOW_FIELDS,
+  blockDensity = "detailed",
   dayStartHour = 6,
   dayEndHour = 22,
   slotHeight = 48,
@@ -333,7 +396,8 @@ export function KioskCalendar({
   className,
   style,
 }: KioskCalendarProps) {
-  const [view, setView] = useState<View>(defaultView);
+  const [view, setView] = useState<KioskCalendarView>(defaultView);
+  const viewDays = VIEWS.find((v) => v.value === view)?.days ?? 1;
   const [internalDate, setInternalDate] = useState<Date>(startOfToday());
 
   // When a controlled date is provided use it; otherwise fall back to internal state.
@@ -344,24 +408,38 @@ export function KioskCalendar({
   useEffect(() => { onDateChangeRef.current = onDateChange; }, [onDateChange]);
 
   // Helper: update date via internal state and notify parent if a callback was given.
-  // Uses functional setInternalDate to avoid depending on `date` (prevents stale closures).
+  // Reads the current date from a ref to avoid depending on `date` (prevents stale
+  // closures). The parent is not notified from inside a state updater: React may
+  // run those twice, and during rendering.
+  const dateRef = useRef(date);
+  useEffect(() => { dateRef.current = date; }, [date]);
+  const isControlled = controlledDate !== undefined;
   const setDate = useCallback((updater: Date | ((prev: Date) => Date)) => {
-    if (controlledDate) {
-      const next = typeof updater === "function" ? updater(controlledDate) : updater;
-      onDateChangeRef.current?.(next);
-    } else {
-      setInternalDate((prev) => {
-        const next = typeof updater === "function" ? updater(prev) : updater;
-        onDateChangeRef.current?.(next);
-        return next;
-      });
+    const next = typeof updater === "function" ? updater(dateRef.current) : updater;
+    if (!isControlled) {
+      dateRef.current = next;
+      setInternalDate(next);
     }
-  }, [controlledDate]);
-  const [selectedEvent, setSelectedEvent] = useState<KioskEvent | null>(null);
+    onDateChangeRef.current?.(next);
+  }, [isControlled]);
+
+  // Looked up by ID, so the popover shows live data and closes with its event
+  const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
+  const selectedEvent =
+    selectedEventId === null ? undefined : events.find((e) => e.id === selectedEventId);
 
   // ── Two-Phase Reschedule State (WP3) ──
   const [stagedReschedule, setStagedReschedule] = useState<StagedReschedule | null>(null);
   const [isConfirming, setIsConfirming] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  // Refs besides the state, because a conflict dialog may hold on to its
+  // callbacks long after the move was cancelled or replaced.
+  const stagedRef = useRef<StagedReschedule | null>(null);
+  const confirmingRef = useRef(false);
+  const stage = useCallback((staged: StagedReschedule | null) => {
+    stagedRef.current = staged;
+    setStagedReschedule(staged);
+  }, []);
 
   // ── Stale-Response Guard (WP5) ──
   const refreshSeqRef = useRef(0);
@@ -386,18 +464,31 @@ export function KioskCalendar({
     return ids;
   }, [resources, scheduleMap]);
 
-  // Week-view resource selection: default to first resource.
-  const [selectedResourceId, setSelectedResourceId] = useState<string | number>(
-    resources?.[0]?.id ?? "",
-  );
+  // Week-view resource selection: the first resource until one is picked, and
+  // again when the picked one disappears.
+  const [pickedResourceId, setSelectedResourceId] = useState<string | number>();
+  const selectedResourceId = resources?.some((r) => r.id === pickedResourceId)
+    ? pickedResourceId
+    : resources?.[0]?.id;
   const calendarRef = useRef<HTMLDivElement>(null);
 
-  // When resources arrive async and we have no selection, pick the first.
-  useEffect(() => {
-    if (resources && resources.length > 0 && !selectedResourceId) {
-      setSelectedResourceId(resources[0].id);
-    }
-  }, [resources, selectedResourceId]);
+  const localizer = useMemo(
+    () =>
+      dateFnsLocalizer({
+        format,
+        parse,
+        startOfWeek: (d: Date) => startOfWeek(d, { weekStartsOn }),
+        getDay,
+        locales,
+      }),
+    [weekStartsOn],
+  );
+
+  // Unusable hours (NaN from an empty setting, end before start) would crash the
+  // grid, and an end at midnight would count as 00:00 of the same day.
+  const startHour = dayStartHour >= 0 && dayStartHour <= 23 ? Math.floor(dayStartHour) : 6;
+  const endHour =
+    Math.floor(dayEndHour) > startHour ? Math.min(24, Math.floor(dayEndHour)) : 24;
 
   // Auto-scroll to current time indicator on mount.
   useEffect(() => {
@@ -445,16 +536,18 @@ export function KioskCalendar({
 
   // ── Reschedule Cancel Handler (defined early for keyboard/event click refs) ──
   const handleRescheduleCancel = useCallback(() => {
-    setStagedReschedule(null);
+    // Too late once the move is on its way to the server
+    if (confirmingRef.current) return;
+    stage(null);
     onRescheduleCancel?.();
-  }, [onRescheduleCancel]);
+  }, [onRescheduleCancel, stage]);
 
   // Clear staged reschedule if the source event disappears (e.g., from auto-refresh).
   useEffect(() => {
     if (stagedReschedule && !events.find((e) => e.id === stagedReschedule.eventId)) {
-      setStagedReschedule(null);
+      stage(null);
     }
-  }, [events, stagedReschedule]);
+  }, [events, stagedReschedule, stage]);
 
   // Keyboard navigation.
   useEffect(() => {
@@ -464,28 +557,30 @@ export function KioskCalendar({
           handleRescheduleCancel();
           return;
         }
-        setSelectedEvent(null);
+        setSelectedEventId(null);
         return;
       }
+      // Arrow keys belong to the field being edited, or to the browser (Alt+Left)
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || isEditable(e.target)) return;
       if (e.key === "ArrowLeft") {
-        setDate((d) => subDays(d, view === "week" ? 7 : 1));
+        setDate((d) => subDays(d, viewDays));
         return;
       }
       if (e.key === "ArrowRight") {
-        setDate((d) => addDays(d, view === "week" ? 7 : 1));
+        setDate((d) => addDays(d, viewDays));
         return;
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [view, stagedReschedule, handleRescheduleCancel, setDate]);
+  }, [viewDays, stagedReschedule, handleRescheduleCancel, setDate]);
 
-  // In week view with multiple resources, filter to the selected resource.
+  // In 3-day and week view with multiple resources, filter to the selected resource.
   // In day view, show all events (resource columns handle placement).
   // In solo mode (0–1 resources), show all events unfiltered.
   const calendarEvents: CalendarEvent[] = useMemo(() => {
     const sourceEvents =
-      view === "week" && hasMultipleResources && selectedResourceId
+      view !== "day" && hasMultipleResources
         ? events.filter((evt) => evt.resourceId === selectedResourceId)
         : events;
 
@@ -494,14 +589,14 @@ export function KioskCalendar({
       const isStaged = stagedReschedule?.eventId === evt.id;
       return {
         id: evt.id,
-        title: buildTitle(evt, showFields),
+        title: buildTitle(evt, showFields, blockDensity),
         start: isStaged ? stagedReschedule!.newStart : evt.startsAt,
         end: isStaged ? stagedReschedule!.newEnd : evt.endsAt,
         resource: evt,
         resourceId: isStaged ? (stagedReschedule!.resourceId ?? evt.resourceId) : evt.resourceId,
       };
     });
-  }, [events, showFields, view, selectedResourceId, hasMultipleResources, stagedReschedule]);
+  }, [events, showFields, blockDensity, view, selectedResourceId, hasMultipleResources, stagedReschedule]);
 
   // Resources are only passed to react-big-calendar in day view when there
   // are multiple. In week view (or solo mode) we pass nothing, so RBC
@@ -532,7 +627,7 @@ export function KioskCalendar({
         handleRescheduleCancel();
         return;
       }
-      setSelectedEvent(event.resource);
+      setSelectedEventId(event.id);
       onEventClick?.(event.resource);
     },
     [onEventClick, stagedReschedule, handleRescheduleCancel],
@@ -543,26 +638,33 @@ export function KioskCalendar({
       // In day view, resourceId comes from the clicked column.
       // In week view, resources aren't passed to RBC so resourceId is undefined —
       // fall back to the currently selected resource from the picker.
-      const resolvedResourceId = resourceId ?? (view === "week" ? selectedResourceId : undefined);
-      onSlotDoubleClick?.(start, end, resolvedResourceId || undefined);
+      const resolvedResourceId = resourceId ?? (view !== "day" ? selectedResourceId : undefined);
+      onSlotDoubleClick?.(start, end, resolvedResourceId);
     },
     [onSlotDoubleClick, view, selectedResourceId],
   );
 
   // ── Reschedule Confirm Handler (WP3 + WP4) ──
   const handleRescheduleConfirm = useCallback(
-    async (force = false) => {
-      if (!stagedReschedule || !onRescheduleConfirm || isConfirming) return;
+    async (force = false, staged = stagedReschedule) => {
+      if (!staged || staged !== stagedRef.current) return;
+      if (!onRescheduleConfirm || confirmingRef.current) return;
 
       // WP4: Client-side conflict detection before confirming
       if (!force && existingBookings && existingBookings.length > 0 && onConflictDetected) {
-        const ns = stagedReschedule.newStart.getTime();
-        const ne = stagedReschedule.newEnd.getTime();
-        const targetResource = stagedReschedule.resourceId;
+        const ns = staged.newStart.getTime();
+        const ne = staged.newEnd.getTime();
+        const targetResource = staged.resourceId;
         const conflicts = existingBookings.filter((b) => {
-          if (b.bookingId === stagedReschedule.eventId) return false;
+          if (b.bookingId === staged.eventId) return false;
           // In multi-resource mode, only check bookings on the same resource
-          if (targetResource && b.resourceId && b.resourceId !== targetResource) return false;
+          if (
+            targetResource !== undefined &&
+            b.resourceId !== undefined &&
+            b.resourceId !== targetResource
+          ) {
+            return false;
+          }
           const bs = b.startsAt.getTime();
           const be = b.endsAt.getTime();
           return ns < be && ne > bs;
@@ -570,25 +672,29 @@ export function KioskCalendar({
         if (conflicts.length > 0) {
           onConflictDetected(
             conflicts,
-            () => handleRescheduleConfirm(true),
-            handleRescheduleCancel,
+            () => handleRescheduleConfirm(true, staged),
+            () => {
+              if (stagedRef.current === staged) handleRescheduleCancel();
+            },
           );
           return;
         }
       }
 
+      confirmingRef.current = true;
       setIsConfirming(true);
       try {
-        await onRescheduleConfirm(stagedReschedule, force);
-        setStagedReschedule(null);
-      } catch {
-        // Optimistic snap-back: revert to original position on error
-        setStagedReschedule(null);
+        await onRescheduleConfirm(staged, force);
+      } catch (err) {
+        setActionError(errorMessage(err));
       } finally {
+        // On error this snaps the booking back to its original position
+        stage(null);
+        confirmingRef.current = false;
         setIsConfirming(false);
       }
     },
-    [stagedReschedule, onRescheduleConfirm, isConfirming, existingBookings, onConflictDetected, handleRescheduleCancel],
+    [stagedReschedule, onRescheduleConfirm, existingBookings, onConflictDetected, handleRescheduleCancel, stage],
   );
 
   const handleEventDrop = useCallback(
@@ -604,37 +710,41 @@ export function KioskCalendar({
       resourceId?: string | number;
       isAllDay?: boolean;
     }) => {
+      if (confirmingRef.current) return;
       const s = typeof start === "string" ? new Date(start) : start;
       const originalEvent: KioskEvent = event.resource;
+      setActionError(null);
 
       // WP8: Prevent drops on off-resource columns
-      if (resourceId && offResourceIds.has(resourceId)) return;
+      if (resourceId !== undefined && offResourceIds.has(resourceId)) return;
 
       // WP3: Duration-preserving logic — preserve original booking duration
       const originalDuration = originalEvent.endsAt.getTime() - originalEvent.startsAt.getTime();
       const newEnd = addMilliseconds(s, originalDuration);
 
       if (rescheduleMode) {
-        // Two-phase: stage for confirmation instead of immediate commit
+        // Two-phase: stage for confirmation instead of immediate commit.
+        // Week view has no columns, so the booking stays with its resource.
+        const targetResourceId = resourceId ?? originalEvent.resourceId;
         const staged: StagedReschedule = {
           eventId: event.id,
           originalStart: originalEvent.startsAt,
           originalEnd: originalEvent.endsAt,
           newStart: s,
           newEnd,
-          resourceId,
+          resourceId: targetResourceId,
         };
 
         // No-op check: skip if same time and same resource
         if (
           s.getTime() === originalEvent.startsAt.getTime() &&
-          resourceId === originalEvent.resourceId
+          targetResourceId === originalEvent.resourceId
         ) {
           return;
         }
 
-        setStagedReschedule(staged);
-        setSelectedEvent(null);
+        stage(staged);
+        setSelectedEventId(null);
         onRescheduleStage?.(staged);
         return;
       }
@@ -642,9 +752,13 @@ export function KioskCalendar({
       // Legacy mode: immediate commit via onEventDrop
       if (!onEventDrop) return;
       const e = typeof end === "string" ? new Date(end) : end;
-      await onEventDrop(event.id, s, e, resourceId);
+      try {
+        await onEventDrop(event.id, s, e, resourceId);
+      } catch (err) {
+        setActionError(errorMessage(err));
+      }
     },
-    [onEventDrop, rescheduleMode, onRescheduleStage, offResourceIds],
+    [onEventDrop, rescheduleMode, onRescheduleStage, offResourceIds, stage],
   );
 
   const handleEventResize = useCallback(
@@ -660,7 +774,12 @@ export function KioskCalendar({
       if (!onEventResize) return;
       const s = typeof start === "string" ? new Date(start) : start;
       const e = typeof end === "string" ? new Date(end) : end;
-      await onEventResize(event.id, s, e);
+      setActionError(null);
+      try {
+        await onEventResize(event.id, s, e);
+      } catch (err) {
+        setActionError(errorMessage(err));
+      }
     },
     [onEventResize],
   );
@@ -675,7 +794,7 @@ export function KioskCalendar({
         "data-time": timeStr,
       };
 
-      if (!scheduleMap || !resourceId) return props;
+      if (!scheduleMap || resourceId === undefined) return props;
 
       const schedule = scheduleMap.get(resourceId);
       if (!schedule) return props;
@@ -725,7 +844,6 @@ export function KioskCalendar({
             opacity: 0.85,
           },
           className: "tbk-block-event",
-          "data-block": "true",
         };
       }
 
@@ -771,31 +889,19 @@ export function KioskCalendar({
     if (direction === "today") {
       setDate(startOfToday());
     } else if (direction === "prev") {
-      setDate((d) => subDays(d, view === "week" ? 7 : 1));
+      setDate((d) => subDays(d, viewDays));
     } else {
-      setDate((d) => addDays(d, view === "week" ? 7 : 1));
+      setDate((d) => addDays(d, viewDays));
     }
   };
 
-  const handleViewSwitch = (newView: "day" | "week") => {
-    setView(newView);
-    if (
-      newView === "week" &&
-      hasMultipleResources &&
-      !selectedResourceId
-    ) {
-      setSelectedResourceId(resources![0].id);
-    }
-  };
-
-  // Heading text: single date for day view, week range for week view.
+  // Heading text: single date for day view, the range for the others.
   const dateHeading =
     view === "week"
-      ? `${format(startOfWeek(date, { weekStartsOn }), "MMM d")} – ${format(
-          endOfWeek(date, { weekStartsOn }),
-          "MMM d, yyyy",
-        )}`
-      : format(date, "EEEE, MMM d, yyyy");
+      ? dateRangeHeading(startOfWeek(date, { weekStartsOn }), endOfWeek(date, { weekStartsOn }))
+      : view === "3day"
+        ? dateRangeHeading(date, addDays(date, 2))
+        : format(date, "EEEE, MMM d, yyyy");
 
   // Staged reschedule banner text
   const bannerEvent = stagedReschedule
@@ -806,8 +912,21 @@ export function KioskCalendar({
     <div
       ref={calendarRef}
       className={cn("tbk-kiosk-calendar", `tbk-view-${view}`, className)}
-      style={style}
+      style={{ "--tbk-slot-height": `${slotHeight}px`, ...style } as React.CSSProperties}
     >
+      {actionError && (
+        <div className="tbk-alert tbk-alert-error" role="alert">
+          <span>{actionError}</span>{" "}
+          <button
+            type="button"
+            className="tbk-button-secondary"
+            onClick={() => setActionError(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* ── Reschedule Confirmation Banner (WP3) ── */}
       {stagedReschedule && bannerEvent && (
         <div className="tbk-reschedule-banner" role="alert">
@@ -815,7 +934,7 @@ export function KioskCalendar({
             Move <strong>{bannerEvent.customerName}</strong> from{" "}
             {formatTime(stagedReschedule.originalStart)} to{" "}
             {formatTime(stagedReschedule.newStart)}
-            {stagedReschedule.resourceId &&
+            {stagedReschedule.resourceId !== undefined &&
               stagedReschedule.resourceId !== bannerEvent.resourceId &&
               ` (${resources?.find((r) => r.id === stagedReschedule.resourceId)?.title ?? "new resource"})`}
             ?
@@ -875,12 +994,12 @@ export function KioskCalendar({
           <h2 className="tbk-kiosk-date">{dateHeading}</h2>
 
           {/*
-           * Resource picker: only rendered in week view when multiple
+           * Resource picker: only rendered outside day view when multiple
            * resources exist. In day view the resource columns are already
            * visible, so a picker would be redundant. In solo mode there
            * is nothing to pick.
            */}
-          {view === "week" && hasMultipleResources && (
+          {view !== "day" && hasMultipleResources && (
             <div className="tbk-resource-picker" role="tablist">
               {resources!.map((r) => (
                 <button
@@ -903,17 +1022,18 @@ export function KioskCalendar({
 
         {/* Right: view switcher */}
         <div className="tbk-kiosk-view-switcher">
-          {(["day", "week"] as const).map((v) => (
+          {VIEWS.map(({ value, label }) => (
             <button
-              key={v}
+              key={value}
               type="button"
+              aria-pressed={view === value}
               className={cn(
                 "tbk-button-secondary",
-                view === v && "tbk-button-active",
+                view === value && "tbk-button-active",
               )}
-              onClick={() => handleViewSwitch(v)}
+              onClick={() => setView(value)}
             >
-              {v === "day" ? "Day" : "Week"}
+              {label}
             </button>
           ))}
         </div>
@@ -923,9 +1043,10 @@ export function KioskCalendar({
       <DnDCalendar
         localizer={localizer}
         events={calendarEvents}
-        view={view}
+        views={CALENDAR_VIEWS as any}
+        view={view as View}
         date={date}
-        onView={setView}
+        onView={setView as any}
         onNavigate={setDate}
         onSelectEvent={handleSelectEvent as any}
         onSelectSlot={handleSelectSlot as any}
@@ -935,8 +1056,12 @@ export function KioskCalendar({
         selectable
         step={15}
         timeslots={4}
-        min={new Date(1970, 0, 1, dayStartHour, 0, 0)}
-        max={new Date(1970, 0, 1, dayEndHour, 0, 0)}
+        min={new Date(1970, 0, 1, startHour, 0, 0)}
+        max={
+          endHour === 24
+            ? new Date(1970, 0, 1, 23, 59, 59)
+            : new Date(1970, 0, 1, endHour, 0, 0)
+        }
         style={{ height: "calc(100vh - 156px)" }}
         onEventDrop={handleEventDrop as any}
         onEventResize={handleEventResize as any}
@@ -946,7 +1071,7 @@ export function KioskCalendar({
           // Non-draggable statuses
           if (NON_DRAGGABLE_STATUSES.includes(evt.status)) return false;
           // WP8: Prevent dragging events on off-resource columns
-          if (evt.resourceId && offResourceIds.has(evt.resourceId)) return false;
+          if (evt.resourceId !== undefined && offResourceIds.has(evt.resourceId)) return false;
           return true;
         }}
         // Resources are injected only in day view with multiple resources.
@@ -975,7 +1100,7 @@ export function KioskCalendar({
           <button
             type="button"
             className="tbk-popover-close"
-            onClick={() => setSelectedEvent(null)}
+            onClick={() => setSelectedEventId(null)}
             aria-label="Close"
           >
             &times;
@@ -1027,7 +1152,7 @@ export function KioskCalendar({
                   selectedEvent.priceCents > 0 && (
                     <>
                       <dt>Price</dt>
-                      <dd>${(selectedEvent.priceCents / 100).toFixed(2)}</dd>
+                      <dd>{formatAmount(selectedEvent.priceCents, selectedEvent.currency ?? "USD")}</dd>
                     </>
                   )}
                 {selectedEvent.location && (
@@ -1058,17 +1183,57 @@ export function KioskCalendar({
 function buildTitle(
   event: KioskEvent,
   fields: KioskCalendarProps["showFields"],
+  density: KioskCalendarProps["blockDensity"],
 ): string {
   if (event.isBlock) return event.title;
   const parts: string[] = [];
   if (fields?.customerName !== false) parts.push(event.customerName);
   if (fields?.serviceName !== false) parts.push(event.serviceName);
+  if (density !== "compact" && (fields?.status ?? fields?.bookingStatus)) {
+    parts.push(statusLabel(event.status));
+  }
+  if (density === "detailed") {
+    if (fields?.customerEmail && event.customerEmail) parts.push(event.customerEmail);
+    if (fields?.customerPhone && event.customerPhone) parts.push(event.customerPhone);
+    if (fields?.price && event.priceCents) {
+      parts.push(formatAmount(event.priceCents, event.currency ?? "USD"));
+    }
+    if (fields?.location && event.location) parts.push(event.location);
+    if (fields?.notes && event.notes) parts.push(event.notes);
+  }
   return parts.join(" — ") || event.title;
 }
 
 function getEventColor(event: KioskEvent, mode: KioskColorMode): string {
   if (mode === "source") return SOURCE_COLORS[event.source] ?? "#6b7280";
+  if (mode === "event_type") {
+    let hash = 0;
+    for (const char of event.serviceName) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+    return SERVICE_COLORS[hash % SERVICE_COLORS.length];
+  }
   return STATUS_COLORS[event.status] ?? "#6b7280";
+}
+
+/** "Mar 9 – Mar 11, 2026" */
+function dateRangeHeading(first: Date, last: Date): string {
+  return `${format(first, "MMM d")} – ${format(last, "MMM d, yyyy")}`;
+}
+
+/** "no_show" -> "No Show" */
+function statusLabel(status: string): string {
+  return status.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+/** Whether a key press on this element edits it instead of navigating the calendar */
+function isEditable(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    target.closest("input, textarea, select, [contenteditable]") !== null
+  );
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error && err.message ? err.message : "The booking could not be moved.";
 }
 
 function formatTime(date: Date): string {

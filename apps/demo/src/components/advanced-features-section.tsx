@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import {
   fetchRecurringDemo,
   fetchSeatsDemo,
@@ -9,6 +9,8 @@ import {
   fetchCancellationDemo,
   fetchKioskDemo,
 } from "@/lib/actions";
+import { useDemoAction } from "@/lib/use-demo-action";
+import { DemoError } from "./demo-error";
 
 // ---------------------------------------------------------------------------
 // Icon helpers (inline SVG, no emoji)
@@ -81,11 +83,11 @@ function IconKiosk() {
 function RecurringCard() {
   const [frequency, setFrequency] = useState<"weekly" | "biweekly" | "monthly">("weekly");
   const [count, setCount] = useState(6);
-  const [data, setData] = useState<{ occurrences: { index: number; startsAt: string; endsAt: string }[] } | null>(null);
 
-  useEffect(() => {
-    fetchRecurringDemo(frequency, count).then(setData);
-  }, [frequency, count]);
+  const { data, failed, reload } = useDemoAction(
+    () => fetchRecurringDemo(frequency, count),
+    [frequency, count],
+  );
 
   return (
     <div className="feature-mini-card">
@@ -101,7 +103,7 @@ function RecurringCard() {
         {(["weekly", "biweekly", "monthly"] as const).map((f) => (
           <button
             key={f}
-            onClick={() => setFrequency(f)}
+            onClick={() => setFrequency(f)} aria-pressed={frequency === f}
             style={{
               padding: "0.25rem 0.65rem",
               border: "1px solid",
@@ -127,6 +129,7 @@ function RecurringCard() {
           type="range"
           min={2}
           max={12}
+          aria-label="Occurrences"
           value={count}
           onChange={(e) => setCount(Number(e.target.value))}
           style={{ flex: 1, accentColor: "var(--accent)" }}
@@ -135,6 +138,7 @@ function RecurringCard() {
       </div>
 
       <div className="feature-card-demo">
+        {failed && <DemoError onRetry={reload} />}
         {data?.occurrences.slice(0, 4).map((o) => {
           const d = new Date(o.startsAt);
           return (
@@ -160,12 +164,11 @@ function RecurringCard() {
 function SeatsCard() {
   const [maxSeats, setMaxSeats] = useState(10);
   const [bookedSeats, setBookedSeats] = useState(6);
-  const [data, setData] = useState<{ maxSeats: number; bookedSeats: number; availableSeats: number; isFull: boolean } | null>(null);
 
-  useEffect(() => {
-    const booked = Math.min(bookedSeats, maxSeats);
-    fetchSeatsDemo(maxSeats, booked).then(setData);
-  }, [maxSeats, bookedSeats]);
+  const { data, failed, reload } = useDemoAction(
+    () => fetchSeatsDemo(maxSeats, Math.min(bookedSeats, maxSeats)),
+    [maxSeats, bookedSeats],
+  );
 
   const pct = data ? (data.bookedSeats / data.maxSeats) * 100 : 0;
 
@@ -184,17 +187,18 @@ function SeatsCard() {
           <div style={{ fontSize: "0.72rem", color: "var(--text-muted)", marginBottom: "0.25rem" }}>
             Capacity: {maxSeats}
           </div>
-          <input type="range" min={2} max={20} value={maxSeats} onChange={(e) => setMaxSeats(Number(e.target.value))} style={{ width: "100%", accentColor: "var(--accent)" }} />
+          <input type="range" min={2} max={20} aria-label="Capacity" value={maxSeats} onChange={(e) => setMaxSeats(Number(e.target.value))} style={{ width: "100%", accentColor: "var(--accent)" }} />
         </div>
         <div style={{ flex: 1 }}>
           <div style={{ fontSize: "0.72rem", color: "var(--text-muted)", marginBottom: "0.25rem" }}>
             Booked: {Math.min(bookedSeats, maxSeats)}
           </div>
-          <input type="range" min={0} max={maxSeats} value={Math.min(bookedSeats, maxSeats)} onChange={(e) => setBookedSeats(Number(e.target.value))} style={{ width: "100%", accentColor: "var(--accent)" }} />
+          <input type="range" min={0} max={maxSeats} aria-label="Booked seats" value={Math.min(bookedSeats, maxSeats)} onChange={(e) => setBookedSeats(Number(e.target.value))} style={{ width: "100%", accentColor: "var(--accent)" }} />
         </div>
       </div>
 
       <div className="feature-card-demo">
+        {failed && <DemoError onRetry={reload} />}
         {data && (
           <>
             <div style={{ height: "6px", background: "var(--border)", borderRadius: "3px", overflow: "hidden", marginBottom: "0.5rem" }}>
@@ -220,11 +224,11 @@ function SeatsCard() {
 function WalkInCard() {
   const [queueLength, setQueueLength] = useState(3);
   const [avgMinutes, setAvgMinutes] = useState(30);
-  const [data, setData] = useState<{ estimatedWaitMinutes: number; queueLength: number; avgServiceMinutes: number } | null>(null);
 
-  useEffect(() => {
-    fetchWalkInDemo(queueLength, avgMinutes).then(setData);
-  }, [queueLength, avgMinutes]);
+  const { data, failed, reload } = useDemoAction(
+    () => fetchWalkInDemo(queueLength, avgMinutes),
+    [queueLength, avgMinutes],
+  );
 
   return (
     <div className="feature-mini-card">
@@ -241,17 +245,18 @@ function WalkInCard() {
           <div style={{ fontSize: "0.72rem", color: "var(--text-muted)", marginBottom: "0.25rem" }}>
             Queue: {queueLength} ahead
           </div>
-          <input type="range" min={0} max={10} value={queueLength} onChange={(e) => setQueueLength(Number(e.target.value))} style={{ width: "100%", accentColor: "var(--accent)" }} />
+          <input type="range" min={0} max={10} aria-label="Customers ahead" value={queueLength} onChange={(e) => setQueueLength(Number(e.target.value))} style={{ width: "100%", accentColor: "var(--accent)" }} />
         </div>
         <div style={{ flex: 1 }}>
           <div style={{ fontSize: "0.72rem", color: "var(--text-muted)", marginBottom: "0.25rem" }}>
             Avg: {avgMinutes} min
           </div>
-          <input type="range" min={10} max={60} step={5} value={avgMinutes} onChange={(e) => setAvgMinutes(Number(e.target.value))} style={{ width: "100%", accentColor: "var(--accent)" }} />
+          <input type="range" min={10} max={60} step={5} aria-label="Average service minutes" value={avgMinutes} onChange={(e) => setAvgMinutes(Number(e.target.value))} style={{ width: "100%", accentColor: "var(--accent)" }} />
         </div>
       </div>
 
       <div className="feature-card-demo">
+        {failed && <DemoError onRetry={reload} />}
         {data && (
           <>
             <div style={{ color: "var(--text)" }}>
@@ -267,7 +272,7 @@ function WalkInCard() {
         )}
       </div>
 
-      <div className="feature-card-fn">estimateWaitTime(queue, avgMinutes)</div>
+      <div className="feature-card-fn">estimateWaitTime(queue, bookings, serviceMinutes)</div>
     </div>
   );
 }
@@ -278,11 +283,11 @@ function WalkInCard() {
 
 function RoutingCard() {
   const [serviceType, setServiceType] = useState("Haircut");
-  const [data, setData] = useState<{ matched: boolean; destination: string | null; ruleLabel: string } | null>(null);
 
-  useEffect(() => {
-    fetchRoutingDemo(serviceType).then(setData);
-  }, [serviceType]);
+  const { data, failed, reload } = useDemoAction(
+    () => fetchRoutingDemo(serviceType),
+    [serviceType],
+  );
 
   const options = ["Haircut", "Beard Trim", "Deluxe Package"];
 
@@ -302,7 +307,7 @@ function RoutingCard() {
           {options.map((opt) => (
             <button
               key={opt}
-              onClick={() => setServiceType(opt)}
+              onClick={() => setServiceType(opt)} aria-pressed={serviceType === opt}
               style={{
                 padding: "0.25rem 0.6rem",
                 border: "1px solid",
@@ -323,6 +328,7 @@ function RoutingCard() {
       </div>
 
       <div className="feature-card-demo">
+        {failed && <DemoError onRetry={reload} />}
         {data && (
           <>
             <div style={{ color: data.matched ? "var(--success)" : "var(--text-muted)" }}>
@@ -346,11 +352,11 @@ function RoutingCard() {
 
 function PaymentCard() {
   const [hoursBeforeBooking, setHoursBeforeBooking] = useState(6);
-  const [data, setData] = useState<{ feeAmount: number; feePercentage: number; formatted: string; tierId: string } | null>(null);
 
-  useEffect(() => {
-    fetchCancellationDemo(hoursBeforeBooking).then(setData);
-  }, [hoursBeforeBooking]);
+  const { data, failed, reload } = useDemoAction(
+    () => fetchCancellationDemo(hoursBeforeBooking),
+    [hoursBeforeBooking],
+  );
 
   const feeColor = () => {
     if (!data) return "var(--text-muted)";
@@ -377,6 +383,7 @@ function PaymentCard() {
           type="range"
           min={1}
           max={48}
+          aria-label="Hours before booking"
           value={hoursBeforeBooking}
           onChange={(e) => setHoursBeforeBooking(Number(e.target.value))}
           style={{ accentColor: "var(--accent)" }}
@@ -384,6 +391,7 @@ function PaymentCard() {
       </div>
 
       <div className="feature-card-demo">
+        {failed && <DemoError onRetry={reload} />}
         {data && (
           <>
             <div style={{ fontSize: "1.25rem", fontWeight: 800, color: feeColor() }}>
@@ -399,7 +407,7 @@ function PaymentCard() {
         )}
       </div>
 
-      <div className="feature-card-fn">evaluateCancellationFee(policy, now, start, amount)</div>
+      <div className="feature-card-fn">evaluateCancellationFee(policy, bookingStartsAt, cancelledAt, amountCents)</div>
     </div>
   );
 }
@@ -410,15 +418,11 @@ function PaymentCard() {
 
 function KioskCard() {
   const [viewType, setViewType] = useState("day");
-  const [data, setData] = useState<{
-    resolved: { defaultView: string; blockDensity: string; showWalkInSidebar: boolean; autoLockMinutes: number; dayStartHour: number; dayEndHour: number };
-    viewLabel: string;
-    capabilities: { dragAndDrop: boolean; scheduleMap: boolean; resizable: boolean; offHoursDimming: boolean };
-  } | null>(null);
 
-  useEffect(() => {
-    fetchKioskDemo(viewType).then(setData);
-  }, [viewType]);
+  const { data, failed, reload } = useDemoAction(
+    () => fetchKioskDemo(viewType),
+    [viewType],
+  );
 
   const views = ["day", "3day", "week"];
 
@@ -436,7 +440,7 @@ function KioskCard() {
         {views.map((v) => (
           <button
             key={v}
-            onClick={() => setViewType(v)}
+            onClick={() => setViewType(v)} aria-pressed={viewType === v}
             style={{
               padding: "0.22rem 0.55rem",
               border: "1px solid",
@@ -456,6 +460,7 @@ function KioskCard() {
       </div>
 
       <div className="feature-card-demo">
+        {failed && <DemoError onRetry={reload} />}
         {data && (
           <>
             <div style={{ color: "var(--text)", fontWeight: 600 }}>{data.viewLabel}</div>
@@ -469,9 +474,14 @@ function KioskCard() {
                   Drag &amp; Drop
                 </span>
               )}
-              {data.capabilities.offHoursDimming && (
+              {data.capabilities.scheduleMap && (
                 <span style={{ fontSize: "0.65rem", padding: "0.15rem 0.4rem", background: "rgba(37,99,235,0.12)", color: "var(--info)", borderRadius: "4px", fontWeight: 600 }}>
                   Schedule Map
+                </span>
+              )}
+              {data.capabilities.offHoursDimming && (
+                <span style={{ fontSize: "0.65rem", padding: "0.15rem 0.4rem", background: "rgba(245,158,11,0.12)", color: "#b45309", borderRadius: "4px", fontWeight: 600 }}>
+                  Off-Hours Dimming
                 </span>
               )}
               {data.capabilities.resizable && (

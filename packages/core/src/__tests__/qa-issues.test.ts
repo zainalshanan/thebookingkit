@@ -757,7 +757,8 @@ describe("CORE-M14 — generateEmbedSnippet attribute injection via unsanitized 
     const snippet = generateEmbedSnippet(config);
 
     // BUG: no escaping, so </script> appears verbatim allowing XSS.
-    expect(snippet).not.toContain("</script>");
+    // The only one allowed is the snippet's own closing tag.
+    expect(snippet.indexOf("</script>")).toBe(snippet.length - "</script>".length);
   });
 });
 

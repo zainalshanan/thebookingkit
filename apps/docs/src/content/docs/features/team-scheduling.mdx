@@ -9,11 +9,11 @@ When your business has multiple providers — barbers, doctors, instructors, mas
 
 Team scheduling answers these questions:
 
-- **Single provider, one availability window?** Use [`getAvailableSlots`](/docs/core-concepts/slot-engine) — no team needed. Team scheduling adds overhead you don't need.
+- **Single provider, one availability window?** Use [`getAvailableSlots`](/core-concepts/slot-engine) — no team needed. Team scheduling adds overhead you don't need.
 - **Multiple providers, book any available provider?** Use team scheduling with **round-robin** (the most common scenario: salon with multiple barbers, clinic with multiple doctors).
 - **All team members must be free at the same time?** Use **collective** (panel interviews, group consultations, team meetings).
 - **Organization-created template with locked fields?** Use **managed** (franchise/chain operations with consistent offerings but member-level customization).
-- **Customer wants to book a specific provider?** Use **fixed** (patient's regular doctor, client's favorite barber) — just filter to that member.
+- **Customer wants to book a specific provider?** Filter the team to that member (patient's regular doctor, client's favorite barber).
 
 ## How team slots work
 
@@ -24,7 +24,7 @@ Team scheduling answers these questions:
 | **Round-Robin** | Union | Any member free = YES | Barber salon, dental practice |
 | **Collective** | Intersection | All members free = YES | Group interview, team meeting |
 | **Managed** | Union | Any member free = YES | Franchise with templates |
-| **Fixed** | Direct | Only chosen member | Customer's regular provider |
+| **Fixed** | Union | Any member free = YES | One set host, or a customer's regular provider (pass only that member) |
 
 Every returned slot includes `availableMembers` — an array of user IDs available at that time. This powers assignment algorithms.
 
@@ -38,10 +38,10 @@ interface TeamSlot extends Slot {
 
 // Example result:
 // {
-//   startTime: "2026-03-09T14:00:00.000Z",
-//   endTime: "2026-03-09T14:30:00.000Z",
-//   localStart: "2026-03-09T09:00:00",
-//   localEnd: "2026-03-09T09:30:00",
+//   startTime: "2026-03-10T15:00:00.000Z",
+//   endTime: "2026-03-10T15:30:00.000Z",
+//   localStart: "2026-03-10T11:00:00",
+//   localEnd: "2026-03-10T11:30:00",
 //   availableMembers: ["alice", "bob"]  // Both are free
 // }
 ```
@@ -55,11 +55,10 @@ interface TeamSlot extends Slot {
 1. Computes each member's individual slots
 2. Returns the **union** — any time slot where at least one member is free
 3. Each slot tracks which members are available
-4. When assigning, picks the best-balanced member based on:
+4. When assigning, `assignHost()` picks a member based on, in this order:
    - `isFixed` flag (fixed members get priority)
    - `priority` number (lower = higher priority)
-   - `weight` ratio (relative distribution — 100:50 = 2:1 booking ratio)
-   - Past booking count (load balancing across members)
+   - `weight` ratio and past booking count, among members with the same priority (100:50 = 2:1 booking ratio)
 
 ### Key fields explained
 
@@ -68,10 +67,11 @@ interface TeamMemberInput {
   userId: string;
   role: "admin" | "member";
 
-  // Lower = checked first when multiple members are equally available
-  priority: number;              // e.g., alice=1, bob=2
+  // Lower = picked first. Give members the same number to share bookings
+  priority: number;              // e.g., alice=1, bob=1
 
-  // Weight ratio determines target booking distribution
+  // Target share of bookings among members with the same priority. 0 = only
+  // picked when nobody else at that priority is free
   weight: number;                // e.g., alice=100, bob=50 → 2:1 ratio
 
   // Fixed members always get assigned if available (e.g., manager on shift)
@@ -84,7 +84,7 @@ interface TeamMemberInput {
 }
 ```
 
-**Weight vs Priority:** Priority is a tiebreaker when members have the same availability. Weight is the long-term target ratio. If Alice has `weight: 100` and Bob has `weight: 50`, Alice should get ~2x as many bookings as Bob over time.
+**Weight vs Priority:** Priority always decides first: a member with a higher number only gets a booking when everyone with a lower number is busy. Weight is the long-term target ratio among members with the **same** priority. If Alice has `weight: 100` and Bob has `weight: 50` at the same priority, Alice should get ~2x as many bookings as Bob over time.
 
 ### Example: Multi-Barber Salon
 
@@ -92,15 +92,19 @@ Three barbers with different schedules and load balancing:
 
 ```typescript
 import { getTeamSlots, assignHost } from "@thebookingkit/core";
-import type { TeamMemberInput, MemberBookingCount } from "@thebookingkit/core";
+import type { BookingInput, TeamMemberInput, MemberBookingCount } from "@thebookingkit/core";
 
-// Barber availability and workload
+// Load these from your database
+const aliceBookings: BookingInput[] = [];
+const bobBookings: BookingInput[] = [];
+const charlieBookings: BookingInput[] = [];
+
 const barbers: TeamMemberInput[] = [
   {
     userId: "alice",
     role: "member",
-    priority: 1,        // Alice is primary barber
-    weight: 100,        // Target 50% of bookings
+    priority: 1,        // Same priority: weight decides
+    weight: 100,        // Target 40% of bookings (100 of 250)
     rules: [
       {
         rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR,SA",
@@ -110,13 +114,13 @@ const barbers: TeamMemberInput[] = [
       },
     ],
     overrides: [],
-    bookings: aliceBookings, // Load from database
+    bookings: aliceBookings,
   },
   {
     userId: "bob",
     role: "member",
-    priority: 2,        // Bob is secondary
-    weight: 100,        // Target 50% of bookings
+    priority: 1,
+    weight: 100,        // Target 40% of bookings
     rules: [
       {
         rrule: "RRULE:FREQ=WEEKLY;BYDAY=TU,WE,TH,FR,SA,SU",
@@ -131,8 +135,8 @@ const barbers: TeamMemberInput[] = [
   {
     userId: "charlie",
     role: "member",
-    priority: 3,        // Charlie is part-time
-    weight: 50,         // Target 25% of bookings (half Alice's ratio)
+    priority: 1,
+    weight: 50,         // Part-time: target 20% of bookings
     rules: [
       {
         rrule: "RRULE:FREQ=WEEKLY;BYDAY=SA,SU",
@@ -147,28 +151,19 @@ const barbers: TeamMemberInput[] = [
 ];
 
 // Step 1: Get team slots (union of all barber availability)
-const slots = getTeamSlots(
-  barbers,
-  "round_robin",
-  {
-    start: new Date("2026-03-09T00:00:00.000Z"),
-    end: new Date("2026-03-15T23:59:59.999Z"),
-  },
-  "America/New_York",
-  { duration: 30 }  // 30-minute haircuts
-);
+const dateRange = {
+  start: new Date("2026-03-09T00:00:00.000Z"),
+  end: new Date("2026-03-15T23:59:59.999Z"),
+};
 
-console.log(slots[0]);
-// {
-//   startTime: "2026-03-09T14:00:00.000Z",
-//   endTime: "2026-03-09T14:30:00.000Z",
-//   localStart: "2026-03-09T09:00:00",
-//   localEnd: "2026-03-09T09:30:00",
-//   availableMembers: ["alice", "bob"]  // Only these barbers are free
-// }
+const slots = getTeamSlots(barbers, "round_robin", dateRange, "America/New_York", {
+  duration: 30, // 30-minute haircuts
+});
 
-// Step 2: Customer picks a time slot
-const selectedSlot = slots[5];
+// Step 2: Customer picks a time slot: Tuesday at 11:00
+const selectedSlot = slots.find((s) => s.startTime === "2026-03-10T15:00:00.000Z");
+if (!selectedSlot) throw new Error("That time is no longer available");
+// selectedSlot.availableMembers: ["alice", "bob"]
 
 // Step 3: Assign the best barber for that slot
 // Track confirmed bookings per barber (from database)
@@ -178,41 +173,30 @@ const bookingCounts: MemberBookingCount[] = [
   { userId: "charlie", confirmedCount: 8 },
 ];
 
-// assignHost picks based on:
-// - Who's available at this slot (availableMembers)
-// - Priority (if different)
-// - Weight ratio (who should get more bookings)
-// - Past booking count (load balance)
-const assignment = assignHost(
-  barbers,
-  selectedSlot.availableMembers,  // ["alice", "bob"] from the slot
-  bookingCounts
-);
+const assignment = assignHost(barbers, selectedSlot.availableMembers, bookingCounts);
 
 console.log(assignment);
 // {
 //   hostId: "bob",
 //   reason: "weight_balanced"
 // }
-// Bob gets this booking because:
-// - Both alice and bob are available
-// - Same priority tiebreaker
-// - Bob's booking count (18) is further below his target than Alice's (24)
+// Alice and Bob are free, with the same priority and weight,
+// and Bob (18) has fewer bookings than Alice (24)
 ```
 
 ### The assignment algorithm
 
 `assignHost()` selects in this order:
 
-1. **Fixed members first:** If any member has `isFixed: true` and is available, they get selected. Use this for a manager who must always work.
-2. **Highest priority:** Among available members, pick those with the lowest `priority` number.
-3. **Weight-balanced:** Among same priority, pick the member whose actual booking ratio is furthest below their target weight ratio.
+1. **Fixed members first** (`reason: "fixed_host"`): If any member has `isFixed: true` and is available, they get selected.
+2. **Highest priority** (`"highest_priority"`): Among available members, pick those with the lowest `priority` number.
+3. **Weight-balanced** (`"weight_balanced"`): Among same priority, pick the member whose actual booking ratio is furthest below their target weight ratio.
 
 The third step uses this formula:
 
 ```
-For each member:
-  targetRatio = member.weight / (sum of all weights)
+For each available member with the same priority:
+  targetRatio = member.weight / (sum of their weights)
   expectedBookings = totalBookings * targetRatio
   deficit = expectedBookings - actualBookings
   → Pick member with highest deficit (most "underbooked")
@@ -234,7 +218,7 @@ For each member:
 Returns only slots where **every** team member is available. Uses **intersection** logic:
 - Slot is included only if all members have no conflicts
 - If any member is booked, that slot vanishes
-- `availableMembers` always contains all members (or is empty)
+- `availableMembers` always contains all members
 
 ### Use cases
 
@@ -248,6 +232,11 @@ Returns only slots where **every** team member is available. Uses **intersection
 ```typescript
 import { getTeamSlots } from "@thebookingkit/core";
 import type { TeamMemberInput } from "@thebookingkit/core";
+
+// Load these from your database
+const hrBookings: BookingInput[] = [];
+const hmBookings: BookingInput[] = [];
+const tlBookings: BookingInput[] = [];
 
 const interviewPanel: TeamMemberInput[] = [
   {
@@ -289,7 +278,7 @@ const interviewPanel: TeamMemberInput[] = [
     weight: 100,
     rules: [
       {
-        rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,FR",  // Friday off
+        rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH",  // Friday off
         startTime: "09:00",
         endTime: "17:00",
         timezone: "America/New_York",
@@ -301,7 +290,7 @@ const interviewPanel: TeamMemberInput[] = [
 ];
 
 // Collective: only times when ALL three are free
-const slots = getTeamSlots(
+const panelSlots = getTeamSlots(
   interviewPanel,
   "collective",
   {
@@ -312,13 +301,14 @@ const slots = getTeamSlots(
   { duration: 60 }  // 1-hour interviews
 );
 
-// Result: Much fewer slots than round-robin
 // Friday slots EXCLUDED because team-lead is unavailable
-// Any time someone is booked 2-3pm → that slot is excluded entirely
-console.log(slots.length);  // Maybe 20 slots instead of 100
+// If anyone is booked 2-3pm, that slot is excluded entirely
+console.log(panelSlots.length); // 32 with no bookings: 4 days × 8 hours
 ```
 
-Notice: Collective produces far fewer slots because it requires perfect alignment. Use this only when everyone truly must be present.
+Use this only when everyone truly must be present: every extra member removes slots.
+
+A booking row has one `provider_id`, and the database constraint covers only that provider. To block the time for the whole panel, insert one booking per member in the same transaction.
 
 ## Managed Strategy
 
@@ -326,11 +316,13 @@ Notice: Collective produces far fewer slots because it requires perfect alignmen
 
 ### How it works
 
-1. Admin creates an `ManagedEventTypeTemplate` with field locks
-2. Members get auto-generated event types based on the template
-3. Locked fields can't be changed by members (title, duration, buffer)
-4. Unlocked fields are customizable (description, price, custom questions)
-5. When admin updates the template, locked fields propagate to all members automatically
+1. Admin creates a `ManagedEventTypeTemplate` with field locks
+2. `resolveManagedEventType()` merges the template with a member's overrides
+3. Overrides of locked fields are ignored (title, duration, buffer)
+4. Unlocked fields come from the member when set (description, price)
+5. After a template change, `propagateTemplateChanges()` resolves every member again
+
+These functions compute the result. Storing templates, overrides and the resolved event types is up to you.
 
 ### The template model
 
@@ -417,6 +409,7 @@ console.log(aliceEventType);
 //     title: "Swedish Massage",               // From template (locked)
 //     durationMinutes: 60,                    // From template (locked)
 //     bufferBefore: 15,                       // From template (locked)
+//     bufferAfter: 15,                        // From template (no override)
 //     customQuestions: [{ ... }],             // From template (locked)
 //     priceCents: 10000,                      // From alice's override (unlocked)
 //     description: "Therapeutic massage...",  // From alice's override (unlocked)
@@ -425,7 +418,13 @@ console.log(aliceEventType);
 
 // --- Later: Corporate updates the template ---
 
-// New duration for all therapists (better scheduling)
+const bobOverrides: MemberEventTypeOverride = { userId: "bob", overrides: {} };
+const charlieOverrides: MemberEventTypeOverride = {
+  userId: "charlie",
+  overrides: { priceCents: 8000 },
+};
+
+// New duration for all therapists
 const updatedTemplate: ManagedEventTypeTemplate = {
   ...corporateTemplate,
   durationMinutes: 90,  // Expanded from 60 to 90 minutes
@@ -453,196 +452,229 @@ propagated.forEach((result) => {
 
 - **Locked fields:** Enforced across entire organization. Use for service consistency.
 - **Unlocked fields:** Members customize. Use for differentiation (price, bio, questions).
-- **Propagation:** `propagateTemplateChanges()` updates all members' locked field values when the template changes. Unlocked field customizations are preserved.
+- **Propagation:** `propagateTemplateChanges()` returns the new config of every member when the template changes. Unlocked field customizations are preserved. Save the result yourself.
+- A field missing from `lockedFields` counts as unlocked.
 
 ## Fixed Strategy
 
-**For customer preference.** Book a specific team member directly. No automatic assignment.
+**For one set host or a customer's preference.** No load balancing.
 
 ### How it works
 
-1. `getTeamSlots` still returns union slots (any member free)
-2. `assignHost` is skipped — you manually specify `userId`
-3. Filter the team array to just one member before calling `getTeamSlots`
+1. `getTeamSlots` returns union slots, the same as round-robin
+2. For a customer's preferred provider, filter the team array to that member before calling `getTeamSlots`
+3. For one set host, mark the member with `isFixed: true`; `assignHost` then picks them whenever they are free
 
 ### Example: Patient Books Their Regular Doctor
 
 ```typescript
-import { getTeamSlots } from "@thebookingkit/core";
-import type { TeamMemberInput } from "@thebookingkit/core";
+import { getTeamSlots, type TeamMemberInput } from "@thebookingkit/core";
 
-// Patient wants Dr. Sarah (their regular doctor)
-const doctorId = "dr-sarah";
+function getDoctorSlots(allDoctors: TeamMemberInput[], doctorId: string) {
+  // Filter to just the patient's regular doctor
+  const regularDoctor = allDoctors.filter((d) => d.userId === doctorId);
 
-// Get all doctors
-const allDoctors: TeamMemberInput[] = [/* ... */];
-
-// Filter to just Dr. Sarah
-const regularDoctor = allDoctors.filter((d) => d.userId === doctorId);
-
-// Compute her available slots
-const slots = getTeamSlots(
-  regularDoctor,
-  "fixed",  // or any strategy — doesn't matter for one member
-  {
-    start: new Date("2026-03-09T00:00:00.000Z"),
-    end: new Date("2026-03-15T23:59:59.999Z"),
-  },
-  "America/New_York",
-  { duration: 30 }
-);
-
-// Result: Only times when Dr. Sarah is free
-console.log(slots);
-// [
-//   { ..., availableMembers: ["dr-sarah"] },
-//   { ..., availableMembers: ["dr-sarah"] },
-//   // ... more slots, all with just Dr. Sarah
-// ]
-
-// Create booking with fixed provider
-const booking = await db.insert(bookings).values({
-  id: uuidv4(),
-  providerId: doctorId,  // Explicit assignment
-  customerId: patientId,
-  startsAt: slots[3].startTime,
-  endsAt: slots[3].endTime,
-  status: "confirmed",
-});
-```
-
-## Complete example: Multi-Barber Salon
-
-A realistic flow: Setup → Display slots → Customer picks time → Auto-assign barber → Book.
-
-```typescript
-import { getTeamSlots, assignHost } from "@thebookingkit/core";
-import type { TeamMemberInput, MemberBookingCount } from "@thebookingkit/core";
-
-// --- Step 1: Define team ---
-const barbers: TeamMemberInput[] = [
-  {
-    userId: "alice",
-    role: "member",
-    priority: 1,
-    weight: 100,
-    rules: [
-      {
-        rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR,SA",
-        startTime: "09:00",
-        endTime: "18:00",
-        timezone: "America/New_York",
-      },
-    ],
-    overrides: [
-      {
-        date: new Date("2026-03-17"),
-        isUnavailable: true,  // Alice on vacation
-      },
-    ],
-    bookings: aliceBookings,
-  },
-  {
-    userId: "bob",
-    role: "member",
-    priority: 2,
-    weight: 100,
-    rules: [
-      {
-        rrule: "RRULE:FREQ=WEEKLY;BYDAY=TU,WE,TH,FR,SA,SU",
-        startTime: "11:00",
-        endTime: "20:00",
-        timezone: "America/New_York",
-      },
-    ],
-    overrides: [],
-    bookings: bobBookings,
-  },
-  {
-    userId: "charlie",
-    role: "member",
-    priority: 3,
-    weight: 50,  // Part-time: 25% of bookings
-    rules: [
-      {
-        rrule: "RRULE:FREQ=WEEKLY;BYDAY=SA,SU",
-        startTime: "10:00",
-        endTime: "17:00",
-        timezone: "America/New_York",
-      },
-    ],
-    overrides: [],
-    bookings: charlieBookings,
-  },
-];
-
-// --- Step 2: Load booking counts from database ---
-const bookingCounts: MemberBookingCount[] = [
-  { userId: "alice", confirmedCount: 32 },
-  { userId: "bob", confirmedCount: 28 },
-  { userId: "charlie", confirmedCount: 10 },
-];
-
-// --- Step 3: Get available slots ---
-const startDate = new Date("2026-03-09T00:00:00.000Z");
-const endDate = new Date("2026-03-15T23:59:59.999Z");
-
-const slots = getTeamSlots(
-  barbers,
-  "round_robin",
-  { start: startDate, end: endDate },
-  "America/New_York",
-  {
-    duration: 30,      // 30-minute haircuts
-    slotInterval: 15,  // Show a slot every 15 minutes
-  }
-);
-
-console.log(`${slots.length} available slots this week`);
-
-// --- Step 4: Display to customer (e.g., in Next.js route) ---
-// GET /api/availability
-export async function GET(request: Request) {
-  return Response.json(slots);
+  return getTeamSlots(
+    regularDoctor,
+    "fixed", // or any strategy: it doesn't matter for one member
+    {
+      start: new Date("2026-03-09T00:00:00.000Z"),
+      end: new Date("2026-03-15T23:59:59.999Z"),
+    },
+    "America/New_York",
+    { duration: 30 }
+  );
 }
 
-// --- Step 5: Customer selects a time ---
-// POST /api/bookings
-export async function POST(request: Request) {
-  const { slotIndex, customerEmail } = await request.json();
+// getDoctorSlots(allDoctors, "dr-sarah")
+// Every slot has availableMembers: ["dr-sarah"]
+```
 
-  const selectedSlot = slots[slotIndex];
+## Complete example: Next.js routes
 
-  // --- Step 6: Assign barber ---
-  const assignment = assignHost(
-    barbers,
-    selectedSlot.availableMembers,  // ["alice", "bob"] or ["bob"] etc.
-    bookingCounts
+A realistic flow: Load the team → Display slots → Customer picks time → Auto-assign barber → Book.
+
+### Load the team from the database
+
+Availability and bookings belong to `providers`; `team_members` holds priority and weight. The loader uses the provider's ID as `userId`, so that `assignHost()` returns the value for `bookings.provider_id`:
+
+```typescript
+// lib/team.ts
+import { and, count, eq, gt, inArray, lt } from "drizzle-orm";
+import type { MemberBookingCount, TeamMemberInput } from "@thebookingkit/core";
+import {
+  availabilityOverrides,
+  availabilityRules,
+  bookings,
+  providers,
+  teamMembers,
+  type Database,
+} from "@thebookingkit/db";
+
+type Tx = Parameters<Parameters<Database["transaction"]>[0]>[0];
+
+export async function loadTeam(
+  tx: Database | Tx,
+  teamId: string,
+  from: Date,
+  to: Date,
+): Promise<TeamMemberInput[]> {
+  const rows = await tx
+    .select({ member: teamMembers, provider: providers })
+    .from(teamMembers)
+    .innerJoin(providers, eq(providers.userId, teamMembers.userId))
+    .where(eq(teamMembers.teamId, teamId));
+  const ids = rows.map((r) => r.provider.id);
+  if (ids.length === 0) return [];
+
+  const rules = await tx
+    .select()
+    .from(availabilityRules)
+    .where(inArray(availabilityRules.providerId, ids));
+  const overrides = await tx
+    .select()
+    .from(availabilityOverrides)
+    .where(inArray(availabilityOverrides.providerId, ids));
+  const booked = await tx
+    .select({
+      providerId: bookings.providerId,
+      startsAt: bookings.startsAt,
+      endsAt: bookings.endsAt,
+      status: bookings.status,
+    })
+    .from(bookings)
+    .where(
+      and(inArray(bookings.providerId, ids), lt(bookings.startsAt, to), gt(bookings.endsAt, from)),
+    );
+
+  return rows.map(({ member, provider }) => ({
+    userId: provider.id,
+    role: member.role === "admin" ? "admin" : "member",
+    priority: member.priority,
+    weight: member.weight,
+    rules: rules.filter((r) => r.providerId === provider.id),
+    overrides: overrides.filter((o) => o.providerId === provider.id),
+    bookings: booked.filter((b) => b.providerId === provider.id),
+  }));
+}
+
+export async function loadBookingCounts(
+  tx: Database | Tx,
+  providerIds: string[],
+): Promise<MemberBookingCount[]> {
+  if (providerIds.length === 0) return [];
+  return tx
+    .select({ userId: bookings.providerId, confirmedCount: count() })
+    .from(bookings)
+    .where(and(inArray(bookings.providerId, providerIds), eq(bookings.status, "confirmed")))
+    .groupBy(bookings.providerId);
+}
+```
+
+### Show the slots
+
+```typescript
+// app/api/teams/[teamId]/slots/route.ts
+import { getTeamSlots } from "@thebookingkit/core";
+import { loadTeam } from "@/lib/team";
+
+const DAY = 24 * 60 * 60_000;
+
+export async function GET(request: Request, ctx: { params: Promise<{ teamId: string }> }) {
+  const { teamId } = await ctx.params;
+  const date = new URL(request.url).searchParams.get("date") ?? ""; // YYYY-MM-DD
+  const start = new Date(`${date}T00:00:00.000Z`);
+  const end = new Date(`${date}T23:59:59.999Z`);
+  if (Number.isNaN(start.getTime())) {
+    return Response.json({ error: "Invalid date" }, { status: 400 });
+  }
+
+  // A day of margin on both sides covers every timezone
+  const team = await loadTeam(
+    db,
+    teamId,
+    new Date(start.getTime() - DAY),
+    new Date(end.getTime() + DAY),
   );
-
-  console.log(`Assigning ${assignment.hostId} (reason: ${assignment.reason})`);
-
-  // --- Step 7: Create booking ---
-  const booking = await db.insert(bookings).values({
-    id: uuidv4(),
-    organizationId: org.id,
-    providerId: assignment.hostId,       // barber assigned by system
-    customerId: currentUser.id,
-    startsAt: new Date(selectedSlot.startTime),
-    endsAt: new Date(selectedSlot.endTime),
-    status: "confirmed",
-    createdAt: new Date(),
-    updatedAt: new Date(),
+  const slots = getTeamSlots(team, "round_robin", { start, end }, "America/New_York", {
+    duration: 30,
+    slotInterval: 15, // Show a slot every 15 minutes
   });
 
-  // Update confirmation email
-  await sendConfirmationEmail(customerEmail, {
-    barberName: assignment.hostId,
-    date: selectedSlot.localStart,
-    time: selectedSlot.localStart.split("T")[1],
-  });
+  return Response.json({ slots });
+}
+```
 
-  return Response.json({ bookingId: booking.id, barber: assignment.hostId });
+### Assign and book
+
+```typescript
+// app/api/teams/[teamId]/bookings/route.ts
+import { assignHost, BookingConflictError, isSlotAvailable } from "@thebookingkit/core";
+import { bookings } from "@thebookingkit/db";
+import { withSerializableRetry } from "@thebookingkit/server";
+import { loadBookingCounts, loadTeam } from "@/lib/team";
+
+const DAY = 24 * 60 * 60_000;
+
+export async function POST(request: Request, ctx: { params: Promise<{ teamId: string }> }) {
+  const { teamId } = await ctx.params;
+  // Validate the body with your schema library before using it
+  const body: {
+    eventTypeId: string;
+    startsAt: string;
+    customerName: string;
+    customerEmail: string;
+  } = await request.json();
+  const startsAt = new Date(body.startsAt);
+  const endsAt = new Date(startsAt.getTime() + 30 * 60_000); // from the event type, not the client
+
+  try {
+    const booking = await withSerializableRetry(() =>
+      db.transaction(
+        async (tx) => {
+          const team = await loadTeam(
+            tx,
+            teamId,
+            new Date(startsAt.getTime() - DAY),
+            new Date(endsAt.getTime() + DAY),
+          );
+
+          // Check again who is free: the slot list may be stale
+          const free = team
+            .filter(
+              (m) => isSlotAvailable(m.rules, m.overrides, m.bookings, startsAt, endsAt).available,
+            )
+            .map((m) => m.userId);
+          if (free.length === 0) throw new BookingConflictError();
+
+          const counts = await loadBookingCounts(tx, free);
+          const { hostId } = assignHost(team, free, counts);
+
+          const [created] = await tx
+            .insert(bookings)
+            .values({
+              eventTypeId: body.eventTypeId,
+              teamId,
+              providerId: hostId,
+              customerName: body.customerName,
+              customerEmail: body.customerEmail,
+              startsAt,
+              endsAt,
+              status: "confirmed",
+            })
+            .returning();
+          return created;
+        },
+        { isolationLevel: "serializable" },
+      ),
+    );
+    return Response.json({ bookingId: booking.id, providerId: booking.providerId });
+  } catch (error) {
+    if (error instanceof BookingConflictError) {
+      return Response.json({ error: "That time was just taken" }, { status: 409 });
+    }
+    throw error;
+  }
 }
 ```
 
@@ -650,129 +682,80 @@ export async function POST(request: Request) {
 
 ### Adding a new team member
 
-Existing bookings are unaffected. The system rebalances future assignments based on the new member's weight:
+Existing bookings are unaffected. Balancing looks at total counts, so a new member with 0 bookings gets nearly every booking until they catch up:
 
 ```typescript
-// Add Charlie to the team mid-year
-const newTeam = [
-  ...existingBarbers,
-  {
-    userId: "charlie",
-    role: "member",
-    priority: 3,
-    weight: 50,  // Start with low weight, increase over time
-    rules: charlieRules,
-    overrides: [],
-    bookings: [],  // No past bookings
-  },
-];
-
-// Refresh the assignment logic (Charlie's low weight means other barbers
-// get bookings until the load balances out)
+const dana: TeamMemberInput = {
+  userId: "dana",
+  role: "member",
+  priority: 1,
+  weight: 50,
+  rules: [],     // add their availability rules
+  overrides: [],
+  bookings: [],
+};
+const newTeam = [...barbers, dana];
 ```
+
+To avoid that, count only recent bookings (for example the last 30 days), or give the new member a starting count that matches their weight.
 
 ### Handling time off
 
 Members going on vacation don't require adding/removing them. Just add an availability override:
 
 ```typescript
+const [alice, ...others] = barbers;
+
 const aliceWithVacation: TeamMemberInput = {
   ...alice,
   overrides: [
     ...alice.overrides,
-    {
-      date: new Date("2026-06-15"),
-      isUnavailable: true,  // Alice unavailable June 15
-    },
-    {
-      date: new Date("2026-06-16"),
-      isUnavailable: true,  // June 16
-    },
-    // ... more days
+    { date: new Date("2026-06-15"), isUnavailable: true }, // the whole day
+    { date: new Date("2026-06-16"), isUnavailable: true },
   ],
 };
 
-// Re-run getTeamSlots with updated team
-const slots = getTeamSlots(newTeam, "round_robin", dateRange, tz, options);
-// Slots during Alice's vacation show only Bob and Charlie
+// Slots during Alice's vacation only show the other barbers
+const vacationSlots = getTeamSlots(
+  [aliceWithVacation, ...others],
+  "round_robin",
+  { start: new Date("2026-06-15T00:00:00.000Z"), end: new Date("2026-06-16T23:59:59.999Z") },
+  "America/New_York",
+  { duration: 30 }
+);
 ```
 
 ### Preferred vs available
 
-If a customer has a preferred provider but accepts anyone:
+If a customer has a preferred provider but accepts anyone, show the slots of that provider first:
 
 ```typescript
-// Show preferred barber first, then others
 const preferredBarber = "alice";
 
-const slots = getTeamSlots(barbers, "round_robin", dateRange, tz, options);
-
-// Sort: slots with preferred barber first
-const sorted = slots.sort((a, b) => {
-  const aHasPreferred = a.availableMembers.includes(preferredBarber);
-  const bHasPreferred = b.availableMembers.includes(preferredBarber);
-  if (aHasPreferred && !bHasPreferred) return -1;
-  if (!aHasPreferred && bHasPreferred) return 1;
-  return 0;
-});
-
-// Display sorted list to customer
+const withPreferred = slots.filter((s) => s.availableMembers.includes(preferredBarber));
+const withOthers = slots.filter((s) => !s.availableMembers.includes(preferredBarber));
 ```
+
+If the customer picks a slot from the first list, use `preferredBarber` as the host instead of calling `assignHost()`.
 
 ### Load balancing across different weights
 
-Example: Alice (2 chairs) vs Bob (1 chair):
-
-```typescript
-const barbers: TeamMemberInput[] = [
-  { userId: "alice", weight: 100, ... },  // 2 chairs
-  { userId: "bob", weight: 50, ... },     // 1 chair
-];
-
-// Over time, Alice gets 2x as many bookings because her weight is 2x higher.
-// The assignment algorithm keeps the ratio balanced automatically.
-```
-
-## Database integration
-
-Load team data from your database:
-
-```typescript
-// GET all team members with their availability
-const team = await db.query.users.findMany({
-  where: (user) => eq(user.organizationId, orgId),
-  with: {
-    availabilityRules: true,
-    availabilityOverrides: true,
-    bookings: true,
-  },
-});
-
-// Map to TeamMemberInput
-const teamInput: TeamMemberInput[] = team.map((member) => ({
-  userId: member.id,
-  role: member.role as "admin" | "member",
-  priority: member.priority ?? 999,
-  weight: member.weight ?? 100,
-  isFixed: member.isFixed ?? false,
-  rules: member.availabilityRules,
-  overrides: member.availabilityOverrides,
-  bookings: member.bookings,
-}));
-
-// Use in getTeamSlots
-const slots = getTeamSlots(teamInput, "round_robin", ...);
-```
+Example: Alice works full-time, Bob works half as much. Give them the same priority, Alice `weight: 100` and Bob `weight: 50`. Over time Alice gets twice as many bookings.
 
 ## UI component
 
-The `<TeamAssignmentEditor />` component lets admins configure team members and strategies:
+[`TeamAssignmentEditor`](/components/team-assignment-editor/) lets admins configure team members and strategies:
 
 ```tsx
-import { TeamAssignmentEditor } from "./components/team-assignment-editor";
+import { useState } from "react";
+import {
+  TeamAssignmentEditor,
+  type AssignmentStrategy,
+  type TeamMemberDisplay,
+} from "@/components/thebookingkit/team-assignment-editor";
 
-export function EventTypeSettings() {
-  const [members, setMembers] = useState<TeamMemberInput[]>([]);
+export function TeamSettings({ initial }: { initial: TeamMemberDisplay[] }) {
+  const [members, setMembers] = useState(initial);
   const [strategy, setStrategy] = useState<AssignmentStrategy>("round_robin");
 
   return (
@@ -780,12 +763,15 @@ export function EventTypeSettings() {
       members={members}
       strategy={strategy}
       onStrategyChange={setStrategy}
-      onMembersChange={setMembers}
-      onPriorityChange={(userId, newPriority) => {
-        // Update database
-      }}
-      onWeightChange={(userId, newWeight) => {
-        // Update database
+      onMemberUpdate={(userId, changes) =>
+        setMembers((all) => all.map((m) => (m.userId === userId ? { ...m, ...changes } : m)))
+      }
+      onSave={async () => {
+        const res = await fetch("/api/team/config", {
+          method: "PUT",
+          body: JSON.stringify({ strategy, members }),
+        });
+        if (!res.ok) throw new Error("Failed to save");
       }}
     />
   );
@@ -794,7 +780,6 @@ export function EventTypeSettings() {
 
 ## Related
 
-- [Slot Engine](/docs/core-concepts/slot-engine) — How individual availability is computed
-- [Availability Rules](/docs/guides/availability) — RRULE syntax and overrides
-- [Resource Booking](/docs/features/resource-booking) — Booking physical resources (tables, rooms)
-- [Fixed Bookings](/docs/features/fixed-bookings) — Book one specific provider
+- [Slot Engine](/core-concepts/slot-engine) — How individual availability is computed
+- [Availability Rules](/core-concepts/availability-rules) — RRULE syntax and overrides
+- [Resource Booking](/features/resource-booking) — Booking physical resources (tables, rooms)

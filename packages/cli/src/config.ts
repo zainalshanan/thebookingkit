@@ -91,11 +91,11 @@ export function generateThebookingkitConfig(config: Partial<BookingKitConfig>): 
   const componentsDir = sanitizePath(rawComponentsDir, "componentsDir");
   const typesOutput = sanitizePath(rawTypesOutput, "typesOutput");
 
-  // Generated config uses the flat BookingKitConfig interface shape.
-  return `import type { BookingKitConfig } from "@thebookingkit/cli";
-
-const config: BookingKitConfig = {
-  databaseUrl: process.env.DATABASE_URL!,
+  // Generated config uses the flat BookingKitConfig interface shape. It does not
+  // import that type: the CLI usually runs through npx, so @thebookingkit/cli is
+  // not installed and the import would fail the project's type check.
+  return `const config = {
+  databaseUrl: process.env.DATABASE_URL,
   componentsDir: "${componentsDir}",
   typesOutput: "${typesOutput}",
   authAdapter: "${authAdapter}",

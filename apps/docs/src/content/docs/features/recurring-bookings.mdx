@@ -12,36 +12,38 @@ import { generateOccurrences } from "@thebookingkit/core";
 import type { RecurringSeriesInput, RecurringOccurrence } from "@thebookingkit/core";
 
 const input: RecurringSeriesInput = {
-  startsAt: new Date("2026-03-10T14:00:00.000Z"),  // First appointment (UTC)
+  startsAt: new Date("2026-03-03T14:00:00.000Z"),  // First appointment: 9:00 AM in New York
   durationMinutes: 30,
   frequency: "weekly",
-  count: 8,  // Generate 8 occurrences
+  count: 8,  // Generate 8 occurrences (1 to 52)
+  timezone: "America/New_York",  // The provider's timezone
 };
 
 const occurrences: RecurringOccurrence[] = generateOccurrences(input);
 
 console.log(occurrences);
-// Output:
 // [
-//   { index: 0, startsAt: 2026-03-10T14:00:00Z, endsAt: 2026-03-10T14:30:00Z },
-//   { index: 1, startsAt: 2026-03-17T14:00:00Z, endsAt: 2026-03-17T14:30:00Z },
-//   { index: 2, startsAt: 2026-03-24T14:00:00Z, endsAt: 2026-03-24T14:30:00Z },
-//   { index: 3, startsAt: 2026-03-31T14:00:00Z, endsAt: 2026-03-31T14:30:00Z },
+//   { index: 0, startsAt: 2026-03-03T14:00:00Z, endsAt: 2026-03-03T14:30:00Z },
+//   { index: 1, startsAt: 2026-03-10T13:00:00Z, endsAt: 2026-03-10T13:30:00Z },
+//   { index: 2, startsAt: 2026-03-17T13:00:00Z, endsAt: 2026-03-17T13:30:00Z },
 //   ...8 total occurrences
 // ]
 ```
+
+Always pass `timezone`. The series keeps its wall-clock time there: in the example every session is at 9:00 AM in New York, and the UTC time moves when daylight saving starts on March 8. Without it, the server's own timezone is used.
 
 Different frequencies:
 
 ```typescript
 import { generateOccurrences } from "@thebookingkit/core";
 
-// Weekly: every Tuesday at 2pm UTC, 6 sessions
+// Weekly: every Tuesday at 10 AM in New York, 6 sessions
 const weekly = generateOccurrences({
   startsAt: new Date("2026-03-10T14:00:00.000Z"),
   durationMinutes: 60,
   frequency: "weekly",
   count: 6,
+  timezone: "America/New_York",
 });
 
 // Biweekly: every other week, 4 sessions
@@ -50,6 +52,7 @@ const biweekly = generateOccurrences({
   durationMinutes: 60,
   frequency: "biweekly",
   count: 4,
+  timezone: "America/New_York",
 });
 
 // Monthly: same day of month, 3 sessions
@@ -58,6 +61,7 @@ const monthly = generateOccurrences({
   durationMinutes: 60,
   frequency: "monthly",
   count: 3,
+  timezone: "America/New_York",
 });
 ```
 
@@ -67,23 +71,51 @@ const monthly = generateOccurrences({
 |---|---|---|
 | `weekly` | Same day and time every week | Every Tuesday at 2pm |
 | `biweekly` | Every two weeks | Every other Tuesday at 2pm |
-| `monthly` | Same day of month | 10th of every month at 2pm |
+| `monthly` | Same day of month, or the last day in shorter months | 10th of every month at 2pm. A series from January 31 continues on February 28 and March 31 |
 
 ## Availability checking
 
-```typescript
-import { checkRecurringAvailability } from "@thebookingkit/core";
-import type { AvailabilityRuleInput, BookingInput } from "@thebookingkit/core";
+`checkRecurringAvailability` compares the occurrences with existing bookings:
 
-// First, generate the series occurrences
+```typescript
+import { generateOccurrences, checkRecurringAvailability } from "@thebookingkit/core";
+import type { BookingInput } from "@thebookingkit/core";
+
 const occurrences = generateOccurrences({
   startsAt: new Date("2026-03-10T14:00:00.000Z"),
   durationMinutes: 30,
   frequency: "weekly",
   count: 8,
+  timezone: "America/New_York",
 });
 
-// Provider's availability rules (Monday-Friday 9am-5pm Eastern)
+// The provider's bookings over the whole series
+const existingBookings: BookingInput[] = [
+  {
+    startsAt: new Date("2026-03-17T14:00:00.000Z"),
+    endsAt: new Date("2026-03-17T15:00:00.000Z"),
+    status: "confirmed",
+  },
+];
+
+const result = checkRecurringAvailability(occurrences, existingBookings);
+
+if (result.allAvailable) {
+  console.log("All 8 sessions are available!");
+} else {
+  // conflicts holds the indices of the taken occurrences: [1]
+  result.conflicts.forEach((index) => {
+    console.log(`Session ${index + 1} is taken: ${occurrences[index].startsAt.toISOString()}`);
+  });
+}
+```
+
+It does not look at opening hours, overrides or buffers. Check those per occurrence with `isSlotAvailable`:
+
+```typescript
+import { isSlotAvailable } from "@thebookingkit/core";
+import type { AvailabilityRuleInput } from "@thebookingkit/core";
+
 const rules: AvailabilityRuleInput[] = [
   {
     rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
@@ -93,60 +125,13 @@ const rules: AvailabilityRuleInput[] = [
   },
 ];
 
-// Existing bookings that might conflict
-const existingBookings: BookingInput[] = [];
-
-// Check if all occurrences can be booked
-const result = checkRecurringAvailability(
-  occurrences,
-  rules,
-  [],  // overrides
-  existingBookings
+// Offer only the sessions that can be booked
+const bookable = occurrences.filter(
+  (o) => isSlotAvailable(rules, [], existingBookings, o.startsAt, o.endsAt).available,
 );
 
-if (result.allAvailable) {
-  console.log("All 8 sessions are available!");
-} else {
-  console.log(`${result.conflicts.length} sessions have conflicts:`);
-  result.conflicts.forEach(index => {
-    console.log(`  - Session ${index + 1}: ${occurrences[index].startsAt}`);
-  });
-}
-```
-
-Customer can choose to book only available occurrences:
-
-```typescript
-import { generateOccurrences, checkRecurringAvailability } from "@thebookingkit/core";
-
-const occurrences = generateOccurrences({
-  startsAt: new Date("2026-03-10T14:00:00.000Z"),
-  durationMinutes: 30,
-  frequency: "weekly",
-  count: 8,
-});
-
-const availability = checkRecurringAvailability(
-  occurrences,
-  rules,
-  overrides,
-  existingBookings
-);
-
-// Show customer what's available
-const availableOccurrences = occurrences.filter(
-  occ => !availability.conflicts.includes(occ.index)
-);
-
-console.log(`${availableOccurrences.length} of ${occurrences.length} sessions available`);
-// Output: "6 of 8 sessions available"
-
-// Customer decides to book only the available ones
-const bookingsToCreate = availableOccurrences.map(occ => ({
-  startsAt: occ.startsAt,
-  endsAt: occ.endsAt,
-  occurrenceIndex: occ.index,
-}));
+console.log(`${bookable.length} of ${occurrences.length} sessions available`);
+// "7 of 8 sessions available"
 ```
 
 ## Cancelling future occurrences
@@ -187,30 +172,62 @@ const seriesBookings: SeriesBooking[] = [
   },
 ];
 
-// Customer cancels all sessions from April 1 onward
+// Customer cancels on March 20: everything after that goes
 const result = cancelFutureOccurrences(
   seriesBookings,
-  new Date("2026-04-01T00:00:00.000Z")
+  new Date("2026-03-20T00:00:00.000Z"),
 );
 
 console.log(result);
 // {
-//   cancelledIds: ["booking-4"],  // index 3 is >= April 1
-//   skippedIds: [],
+//   cancelledIds: ["booking-3", "booking-4"],
+//   skippedIds: ["booking-1", "booking-2"], // already started, completed or cancelled
 // }
-// Sessions 0-2 (March) remain; session 3 (March 31) is on boundary
 ```
+
+The function only decides which bookings to cancel. Updating the rows, recording the events and refunding payments is up to you. The second argument defaults to the current time.
 
 ## UI component
 
-```tsx
-import { RecurringBookingPicker } from "./components/recurring-booking-picker";
+[`RecurringBookingPicker`](/components/recurring-booking-picker/) lets the customer pick a frequency and a number of sessions, and shows the resulting dates:
 
-<RecurringBookingPicker
-  frequencies={["weekly", "biweekly", "monthly"]}
-  maxOccurrences={12}
-  occurrences={generatedOccurrences}
-  onFrequencyChange={handleFrequencyChange}
-  onCountChange={handleCountChange}
-/>
+```tsx
+import { useState } from "react";
+import {
+  generateOccurrences,
+  isValidFrequency,
+  type RecurringOccurrence,
+} from "@thebookingkit/core";
+import { RecurringBookingPicker } from "@/components/thebookingkit/recurring-booking-picker";
+
+export function RecurringFlow({ firstSession }: { firstSession: Date }) {
+  const [occurrences, setOccurrences] = useState<RecurringOccurrence[]>();
+
+  return (
+    <RecurringBookingPicker
+      occurrences={occurrences}
+      maxOccurrences={12}
+      timezone="America/New_York"
+      onConfigChange={(frequency, count) => {
+        if (!isValidFrequency(frequency)) return;
+        setOccurrences(
+          generateOccurrences({
+            startsAt: firstSession,
+            durationMinutes: 30,
+            frequency,
+            count,
+            timezone: "America/New_York",
+          }),
+        );
+      }}
+      onConfirm={async (frequency, count) => {
+        const response = await fetch("/api/bookings/recurring", {
+          method: "POST",
+          body: JSON.stringify({ startsAt: firstSession, frequency, count }),
+        });
+        if (!response.ok) throw new Error("The sessions could not be booked");
+      }}
+    />
+  );
+}
 ```

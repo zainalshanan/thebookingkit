@@ -73,8 +73,17 @@ export interface PaymentIntentEvent {
   eventType: string;
   /** The PaymentIntent ID (`pi_...`) */
   paymentIntentId: string;
-  /** Final amount on the PaymentIntent in smallest currency unit */
+  /**
+   * The PaymentIntent's amount in smallest currency unit. After a partial
+   * capture this is still the authorized amount: see `amountReceivedCents`.
+   */
   amountCents: number;
+  /**
+   * What was actually received, in smallest currency unit. Record this one on
+   * `payment_intent.succeeded`: a partial capture receives less than
+   * `amountCents`. Undefined when the event does not carry it.
+   */
+  amountReceivedCents?: number;
   /** ISO currency code, lower-case as returned by Stripe */
   currency: string;
   /** Connected account ID, if the event arrived for a Connect account */
@@ -83,6 +92,12 @@ export interface PaymentIntentEvent {
   lastError?: string;
   /** Custom metadata Stripe carried through */
   metadata: Record<string, string>;
+  /**
+   * When Stripe created the event. Stripe does not deliver events in order,
+   * so don't let an older event (e.g. a retried `payment_failed`) overwrite
+   * the result of a newer one.
+   */
+  createdAt?: Date;
 }
 
 /**
@@ -113,6 +128,10 @@ export interface PaymentEventStore {
   onChargeRefunded?(event: {
     eventId: string;
     paymentIntentId: string;
+    /**
+     * Total refunded on the charge so far, not the size of this refund.
+     * Store it as-is; adding it up across events counts earlier refunds twice.
+     */
     amountRefundedCents: number;
     connectedAccountId?: string;
   }): Promise<void>;
@@ -160,8 +179,18 @@ function readMetadata(
   return out;
 }
 
+/** Fields read from a verified Stripe event. */
+interface StripeEvent {
+  id: string;
+  type: string;
+  data: { object: unknown };
+  account?: string;
+  /** Unix seconds */
+  created?: number;
+}
+
 function decodePaymentIntentEvent(
-  raw: { id: string; type: string; data: { object: unknown }; account?: string },
+  raw: StripeEvent,
 ): PaymentIntentEvent {
   const obj = (raw.data.object ?? {}) as Record<string, unknown>;
   const lastErrorObj = obj.last_payment_error as
@@ -176,6 +205,12 @@ function decodePaymentIntentEvent(
     connectedAccountId: raw.account,
     lastError: lastErrorObj?.message,
     metadata: readMetadata(obj),
+    ...(typeof obj.amount_received === "number"
+      ? { amountReceivedCents: obj.amount_received }
+      : {}),
+    ...(typeof raw.created === "number"
+      ? { createdAt: new Date(raw.created * 1000) }
+      : {}),
   };
 }
 
@@ -184,14 +219,24 @@ function decodePaymentIntentEvent(
  *
  * Returns:
  * - `200` on success, including for already-seen events (idempotency).
- * - `400` for signature verification failures or malformed payloads.
+ * - `400` for signature verification failures or malformed payloads, and when
+ *   `webhookSecret` is missing.
  * - `500` if a downstream handler throws (Stripe will retry).
+ *
+ * @throws If `store.hasProcessedEvent()` fails. Answer with a 5xx so that Stripe
+ *   retries.
  */
 export async function handleStripeWebhook(
   req: HandleStripeWebhookRequest,
   deps: HandleStripeWebhookDeps,
 ): Promise<HandleStripeWebhookResult> {
-  let event: { id: string; type: string; data: { object: unknown }; account?: string };
+  // stripe-node 17 verifies against an empty secret instead of rejecting it,
+  // so an unset env var would let anyone sign their own events.
+  if (!deps.webhookSecret?.trim()) {
+    return { status: 400, reason: "webhook secret is not configured" };
+  }
+
+  let event: StripeEvent;
   try {
     // Prefer the async variant — the only one that works on edge runtimes
     // (Workers), and equally correct on Node.

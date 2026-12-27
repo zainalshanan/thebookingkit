@@ -12,18 +12,17 @@ Every booking in The Booking Kit follows a defined state machine. All transition
                     │ pending  │
                     └────┬─────┘
                          │
-              ┌──────────┼──────────┐
-              ▼          ▼          ▼
-         ┌─────────┐ ┌────────┐ ┌──────────┐
-         │confirmed│ │rejected│ │(auto-     │
-         └────┬────┘ └────────┘ │ reject)   │
-              │                 └───────────┘
-     ┌────────┼────────┬─────────┐
-     ▼        ▼        ▼         ▼
-┌─────────┐ ┌──────┐ ┌──────────┐ ┌────────┐
-│completed│ │no_show│ │cancelled │ │resched-│
-└─────────┘ └──────┘ └──────────┘ │uled    │
-                                   └────────┘
+              ┌──────────┼───────────────┐
+              ▼          ▼               ▼
+         ┌─────────┐ ┌────────┐ ┌──────────────────┐
+         │confirmed│ │rejected│ │cancelled or      │
+         └────┬────┘ └────────┘ │rescheduled       │
+              │                 └──────────────────┘
+     ┌────────┼─────────┬───────────┐
+     ▼        ▼         ▼           ▼
+┌─────────┐ ┌───────┐ ┌─────────┐ ┌───────────┐
+│completed│ │no_show│ │cancelled│ │rescheduled│
+└─────────┘ └───────┘ └─────────┘ └───────────┘
 ```
 
 ### Statuses
@@ -36,16 +35,20 @@ Every booking in The Booking Kit follows a defined state machine. All transition
 | `cancelled` | Cancelled by customer or provider |
 | `rescheduled` | Original booking moved to a new time |
 | `no_show` | Customer did not attend |
-| `rejected` | Provider declined the booking (confirmation mode) |
+| `rejected` | Provider declined the booking, or it was auto-rejected (confirmation mode) |
+
+`pending`, `confirmed`, and `completed` bookings occupy their slot. The other four free it. The slot engine, the Postgres constraints, and the D1 guard all use the same list, exported from `@thebookingkit/core` as `INACTIVE_STATUSES`.
 
 ### Valid transitions
 
 | From | To |
 |---|---|
-| `pending` | `confirmed`, `rejected` |
+| `pending` | `confirmed`, `rejected`, `cancelled`, `rescheduled` |
 | `confirmed` | `completed`, `cancelled`, `rescheduled`, `no_show` |
 
 Auto-confirm event types skip `pending` and go directly to `confirmed`.
+
+The database does not enforce these transitions. Check the current status in your own handler before you change it.
 
 ## Confirmation mode
 
@@ -65,34 +68,49 @@ See [Confirmation Mode](/features/confirmation-mode) for full details.
 
 ## Audit trail
 
-Every status change is recorded in the `booking_events` table:
+Every insert and update of a booking is recorded in the `booking_events` table by a database trigger:
 
 | Column | Description |
 |---|---|
 | `booking_id` | FK to the booking |
-| `event_type` | The type of change (status_change, created, updated, etc.) |
-| `old_status` | Previous status |
-| `new_status` | New status |
-| `actor_id` | Who made the change (provider, customer, or system) |
-| `metadata` | JSONB with additional context |
+| `event_type` | `created`, `confirmed`, `cancelled`, `rescheduled`, `completed`, `no_show`, `rejected`, `updated`, `payment_received`, or `payment_failed` |
+| `actor` | Who made the change (see below) |
+| `metadata` | JSONB with details. Status changes carry `old_status` and `new_status`; time changes carry the old and new times |
 | `created_at` | When the change occurred |
 
-The `booking_events` table is append-only — rows can never be directly updated or deleted, and a `RESTRICT` foreign key prevents deleting a booking while its audit rows exist. For GDPR erasure, use `anonymize_customer()` which anonymizes PII in place rather than deleting records. This provides a complete, tamper-proof history of every booking for auditing, dispute resolution, and analytics.
+The trigger reads the actor from the `app.current_user_id` setting of the current transaction, and falls back to `system`. Set it with `set_config` before you write:
 
-A database trigger automatically creates audit entries on booking status changes.
+```typescript
+import { bookings } from "@thebookingkit/db";
+import { eq, sql } from "drizzle-orm";
+
+await db.transaction(async (tx) => {
+  await tx.execute(sql`SELECT set_config('app.current_user_id', ${req.user.id}, true)`);
+  await tx.update(bookings).set({ status: "cancelled" }).where(eq(bookings.id, bookingId));
+});
+```
+
+The `booking_events` table is append-only — rows cannot be updated or deleted directly, and a `RESTRICT` foreign key prevents deleting a booking while its audit rows exist. For GDPR erasure, use `anonymize_customer()`, which overwrites PII in place rather than deleting records.
+
+The trigger is part of the [custom migrations](/database/migrations/). `drizzle-kit push` alone does not install it.
 
 ## Booking tokens
 
 Customers can manage their bookings via signed tokens (no login required):
 
 ```typescript
-import { generateBookingToken, verifyBookingToken } from "@thebookingkit/core";
+import { generateBookingToken, verifyBookingToken } from "@thebookingkit/server";
 
-// Generate a token for a booking (e.g., in confirmation email)
-const token = generateBookingToken(bookingId, customerEmail, secret);
+// Generate a token for a booking (e.g., in a confirmation email)
+const expiresAt = new Date(booking.endsAt);
+const token = generateBookingToken(bookingId, expiresAt, secret);
 
-// Verify and extract the booking ID from a token
-const { bookingId, email } = verifyBookingToken(token, secret);
+// Returns null if the token is invalid or expired
+const verified = verifyBookingToken(token, secret);
+if (!verified) {
+  throw new Error("Invalid or expired link");
+}
+console.log(verified.bookingId);
 ```
 
-These tokens are used in cancel/reschedule links in emails.
+These tokens are used in cancel/reschedule links in emails. A token is a bearer credential for the whole booking: it is not tied to one action and works until it expires. Check the booking's current status before acting on it, and use a secret of 32 or more random characters.

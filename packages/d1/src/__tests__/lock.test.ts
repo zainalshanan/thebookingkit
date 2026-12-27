@@ -1077,3 +1077,34 @@ describe("isUniqueConstraintError() — wrapper shapes", () => {
     ).toBe(false);
   });
 });
+
+describe("isUniqueConstraintError() ignores result codes in message text", () => {
+  /** What Drizzle >= 0.44 throws: the bound params are part of the message. */
+  function drizzleError(lockKey: string, cause: unknown) {
+    return Object.assign(
+      new Error(`Failed query: INSERT INTO booking_locks ...\nparams: ${lockKey},2026-06-15`),
+      { cause },
+    );
+  }
+
+  it("does not mistake a lock key containing 2067 or 1555 for contention", async () => {
+    const run = vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.startsWith("DELETE")) return { changes: 0 };
+      throw drizzleError(
+        String(params?.[0]),
+        new Error("D1_ERROR: Network connection lost."),
+      );
+    });
+    const lock = new D1BookingLock({ run }, { baseDelayMs: 0, maxRetries: 3 });
+
+    for (const key of ["barber-2067:2026-06-15", "barber-1555:2026-06-15"]) {
+      await expect(lock.withLock(key, async () => "x")).rejects.toThrow(/Failed query/);
+    }
+  });
+
+  it("still reads the code from a wrapped or aggregated error", () => {
+    expect(isUniqueConstraintError(drizzleError("k", { errcode: 2067 }))).toBe(true);
+    expect(isUniqueConstraintError({ errors: [{ errcode: 1555 }] })).toBe(true);
+    expect(isUniqueConstraintError({ code: "1555" })).toBe(true);
+  });
+});

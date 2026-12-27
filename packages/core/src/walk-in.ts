@@ -8,14 +8,13 @@
  * @module walk-in
  */
 
-import { addMinutes, areIntervalsOverlapping } from "date-fns";
-import { getAvailableSlots, isSlotAvailable } from "./slot-engine.js";
-import { getActiveBookings } from "./slot-pipeline.js";
+import { addMinutes } from "date-fns";
+import { isSlotAvailable } from "./slot-engine.js";
+import { getActiveBookings, requiredGapMinutes } from "./slot-pipeline.js";
 import type {
   AvailabilityRuleInput,
   AvailabilityOverrideInput,
   BookingInput,
-  Slot,
 } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -190,14 +189,89 @@ export function isValidQueueTransition(
 // Wait Time Estimation
 // ---------------------------------------------------------------------------
 
+/** Queue entries that still occupy, or will occupy, the provider */
+function isActiveEntry(entry: WalkInQueueEntry): boolean {
+  return entry.status === "queued" || entry.status === "in_service";
+}
+
+/** Whole minutes from `now` until `start`, rounded up */
+function minutesUntil(start: Date, now: Date): number {
+  return Math.ceil((start.getTime() - now.getTime()) / 60000);
+}
+
+/**
+ * Lay the active queue out on the provider's timeline.
+ *
+ * Whoever is in service finishes first, then each queued entry takes the
+ * earliest start, in queue order, at which its whole duration fits around the
+ * scheduled bookings. Every wait-time function goes through here so that they
+ * cannot disagree with each other.
+ *
+ * Every walk-in also has a row in `bookings`; those rows are skipped when the
+ * booking carries an `id`, because the queue entry already accounts for them.
+ */
+function simulateQueue(
+  queue: WalkInQueueEntry[],
+  existingBookings: BookingInput[],
+  now: Date,
+  bufferBefore: number = 0,
+  bufferAfter: number = 0,
+): {
+  /** Queued entries in position order, with their estimated start */
+  queued: Array<{ entry: WalkInQueueEntry; start: Date }>;
+  /** Earliest start for one more service of the given length */
+  nextStart: (durationMinutes: number) => Date;
+} {
+  const gap = requiredGapMinutes(bufferBefore, bufferAfter);
+  const walkInBookingIds = new Set(queue.map((e) => e.bookingId));
+  const blocked = getActiveBookings(existingBookings)
+    .filter((b) => b.id === undefined || !walkInBookingIds.has(b.id))
+    .map((b) => ({
+      start: addMinutes(b.startsAt, -gap),
+      end: addMinutes(b.endsAt, gap),
+    }))
+    .sort((a, b) => a.start.getTime() - b.start.getTime());
+
+  // The provider is busy until everyone in service is done
+  let cursor = now;
+  for (const entry of queue) {
+    if (entry.status !== "in_service") continue;
+    const done = addMinutes(entry.serviceStartedAt ?? now, entry.durationMinutes);
+    if (done > cursor) cursor = done;
+  }
+
+  const nextStart = (durationMinutes: number): Date => {
+    let start = cursor;
+    for (const interval of blocked) {
+      if (interval.end <= start) continue;
+      if (interval.start >= addMinutes(start, durationMinutes)) break;
+      start = interval.end;
+    }
+    return start;
+  };
+
+  const queued = queue
+    .filter((e) => e.status === "queued")
+    .sort((a, b) => a.queuePosition - b.queuePosition)
+    .map((entry) => {
+      const start = nextStart(entry.durationMinutes);
+      cursor = addMinutes(start, entry.durationMinutes);
+      return { entry, start };
+    });
+
+  return { queued, nextStart };
+}
+
 /**
  * Estimate wait time for a new walk-in joining a provider's queue.
  *
- * Calculates based on: active queue entries ahead, their service durations,
- * and remaining time on any in-progress appointment.
+ * Accounts for the remaining time of whoever is being served, the queued
+ * entries ahead, and scheduled bookings: the estimate is the first moment at
+ * which the requested service fits in full.
  *
- * @param queue - Current queue entries (ordered by position)
- * @param existingBookings - Provider's scheduled bookings
+ * @param queue - Current queue entries
+ * @param existingBookings - Provider's scheduled bookings. Include each
+ *   booking's `id` so walk-ins' own booking rows are not counted twice.
  * @param serviceDuration - Duration of the requested service in minutes
  * @param now - Current time (default: new Date())
  * @returns Wait time estimate
@@ -208,74 +282,18 @@ export function estimateWaitTime(
   serviceDuration: number,
   now: Date = new Date(),
 ): WaitTimeEstimate {
-  const activeQueue = queue.filter(
-    (e) => e.status === "queued" || e.status === "in_service",
+  const nextAvailableAt = findNextAvailableGap(
+    queue,
+    existingBookings,
+    serviceDuration,
+    0,
+    0,
+    now,
   );
-
-  if (activeQueue.length === 0) {
-    // No queue — check if there's a current booking in progress
-    const currentBooking = findCurrentBooking(existingBookings, now);
-    if (currentBooking) {
-      const remainingMs = currentBooking.endsAt.getTime() - now.getTime();
-      const remainingMinutes = Math.max(0, Math.ceil(remainingMs / 60000));
-      return {
-        estimatedMinutes: remainingMinutes,
-        queueLength: 0,
-        nextAvailableAt: currentBooking.endsAt,
-      };
-    }
-    return {
-      estimatedMinutes: 0,
-      queueLength: 0,
-      nextAvailableAt: now,
-    };
-  }
-
-  // Calculate total time for all queued entries ahead
-  let totalWaitMinutes = 0;
-
-  // If someone is currently in service, account for remaining time
-  const inService = activeQueue.find((e) => e.status === "in_service");
-  if (inService && inService.serviceStartedAt) {
-    const elapsed = (now.getTime() - inService.serviceStartedAt.getTime()) / 60000;
-    const remaining = Math.max(0, inService.durationMinutes - elapsed);
-    totalWaitMinutes += remaining;
-  }
-
-  // Add durations of all queued entries
-  const queued = activeQueue.filter((e) => e.status === "queued");
-  for (const entry of queued) {
-    totalWaitMinutes += entry.durationMinutes;
-  }
-
-  // Also check scheduled bookings that fall during the wait window
-  const waitEndTime = addMinutes(now, totalWaitMinutes + serviceDuration);
-  const blockingBookings = getActiveBookings(existingBookings).filter((b) =>
-    areIntervalsOverlapping(
-      { start: now, end: waitEndTime },
-      { start: b.startsAt, end: b.endsAt },
-    ),
-  );
-
-  // Merge overlapping booking intervals before summing to avoid double-counting
-  const mergedIntervals = mergeIntervals(
-    blockingBookings
-      .filter((b) => b.startsAt > now)
-      .map((b) => ({ start: b.startsAt, end: b.endsAt })),
-  );
-
-  // Add merged blocked time
-  for (const interval of mergedIntervals) {
-    const duration = (interval.end.getTime() - interval.start.getTime()) / 60000;
-    totalWaitMinutes += duration;
-  }
-
-  const estimatedMinutes = Math.ceil(totalWaitMinutes);
-  const nextAvailableAt = addMinutes(now, estimatedMinutes);
 
   return {
-    estimatedMinutes,
-    queueLength: activeQueue.length,
+    estimatedMinutes: minutesUntil(nextAvailableAt, now),
+    queueLength: queue.filter(isActiveEntry).length,
     nextAvailableAt,
   };
 }
@@ -283,14 +301,17 @@ export function estimateWaitTime(
 /**
  * Find the next available gap for a walk-in in the provider's schedule.
  *
- * Considers existing bookings, queued walk-ins, and availability windows
- * to find when the provider can start this walk-in.
+ * Considers existing bookings and queued walk-ins to find when the provider
+ * can start this walk-in. Working hours are not considered; see
+ * {@link isAcceptingWalkIns}.
  *
  * @param queue - Current queue entries
- * @param existingBookings - Provider's bookings
+ * @param existingBookings - Provider's bookings. Include each booking's `id` so
+ *   walk-ins' own booking rows are not counted twice.
  * @param durationMinutes - Required service duration
  * @param bufferBefore - Buffer before in minutes
- * @param bufferAfter - Buffer after in minutes
+ * @param bufferAfter - Buffer after in minutes. As in the slot engine, the
+ *   larger of the two buffers is the gap kept on either side of a booking.
  * @param now - Current time
  * @returns The estimated start time for the walk-in
  */
@@ -302,68 +323,13 @@ export function findNextAvailableGap(
   bufferAfter: number = 0,
   now: Date = new Date(),
 ): Date {
-  const activeQueue = queue.filter(
-    (e) => e.status === "queued" || e.status === "in_service",
-  );
-
-  // Collect all occupied intervals (bookings + queued walk-ins)
-  const occupiedIntervals: Array<{ start: Date; end: Date }> = [];
-
-  // Add existing bookings
-  const activeBookings = getActiveBookings(existingBookings);
-  for (const booking of activeBookings) {
-    occupiedIntervals.push({
-      start: addMinutes(booking.startsAt, -bufferBefore),
-      end: addMinutes(booking.endsAt, bufferAfter),
-    });
-  }
-
-  // Estimate start times for queued walk-ins
-  let nextQueuedStart = now;
-  const inService = activeQueue.find((e) => e.status === "in_service");
-  if (inService && inService.serviceStartedAt) {
-    const elapsed =
-      (now.getTime() - inService.serviceStartedAt.getTime()) / 60000;
-    const remaining = Math.max(0, inService.durationMinutes - elapsed);
-    nextQueuedStart = addMinutes(now, remaining);
-  }
-
-  for (const entry of activeQueue.filter((e) => e.status === "queued")) {
-    occupiedIntervals.push({
-      start: nextQueuedStart,
-      end: addMinutes(nextQueuedStart, entry.durationMinutes),
-    });
-    nextQueuedStart = addMinutes(nextQueuedStart, entry.durationMinutes);
-  }
-
-  // Sort intervals by start time
-  occupiedIntervals.sort((a, b) => a.start.getTime() - b.start.getTime());
-
-  // Find the first gap that fits the duration
-  let candidateStart = nextQueuedStart > now ? nextQueuedStart : now;
-
-  for (const interval of occupiedIntervals) {
-    if (interval.start.getTime() <= candidateStart.getTime()) {
-      // Interval overlaps or is before candidate — push candidate past it
-      if (interval.end.getTime() > candidateStart.getTime()) {
-        candidateStart = interval.end;
-      }
-      continue;
-    }
-
-    // There's a gap before this interval — check if duration fits
-    const gapEnd = interval.start;
-    const candidateEnd = addMinutes(candidateStart, durationMinutes);
-
-    if (candidateEnd <= gapEnd) {
-      return candidateStart; // Found a gap
-    }
-
-    // Gap too small, move past this interval
-    candidateStart = interval.end;
-  }
-
-  return candidateStart;
+  return simulateQueue(
+    queue,
+    existingBookings,
+    now,
+    bufferBefore,
+    bufferAfter,
+  ).nextStart(durationMinutes);
 }
 
 // ---------------------------------------------------------------------------
@@ -427,7 +393,7 @@ export function reorderQueue(
 
   // Build reordered list
   const orderedIdSet = new Set(orderedIds);
-  const reordered = orderedIds
+  const reordered = [...orderedIdSet]
     .map((id) => entryMap.get(id)!)
     .filter((e) => e.status === "queued"); // Only reorder queued entries
 
@@ -459,8 +425,9 @@ export function reorderQueue(
 /**
  * Recompute estimated wait times for all queued entries.
  *
- * @param queue - Active queue entries ordered by position
- * @param existingBookings - Scheduled bookings for the provider
+ * @param queue - Queue entries; completed, cancelled and no-show ones are dropped
+ * @param existingBookings - Scheduled bookings for the provider. Include each
+ *   booking's `id` so walk-ins' own booking rows are not counted twice.
  * @param now - Current time
  * @returns Queue entries with updated estimatedWaitMinutes
  */
@@ -469,55 +436,18 @@ export function recomputeWaitTimes(
   existingBookings: BookingInput[],
   now: Date = new Date(),
 ): WalkInQueueEntry[] {
-  const result: WalkInQueueEntry[] = [];
-  let cumulativeMinutes = 0;
+  const inService = queue
+    .filter((e) => e.status === "in_service")
+    .map((entry) => ({ ...entry, estimatedWaitMinutes: 0 }));
 
-  // Account for in-service entry's remaining time
-  const inService = queue.find((e) => e.status === "in_service");
-  if (inService && inService.serviceStartedAt) {
-    const elapsed =
-      (now.getTime() - inService.serviceStartedAt.getTime()) / 60000;
-    const remaining = Math.max(0, inService.durationMinutes - elapsed);
-    cumulativeMinutes += remaining;
-    result.push({ ...inService, estimatedWaitMinutes: 0 });
-  }
-
-  // Process queued entries
-  const queued = queue
-    .filter((e) => e.status === "queued")
-    .sort((a, b) => a.queuePosition - b.queuePosition);
-
-  const activeBookings = getActiveBookings(existingBookings);
-
-  for (const entry of queued) {
-    // Check if any scheduled booking falls in the way
-    const entryStart = addMinutes(now, cumulativeMinutes);
-    const entryEnd = addMinutes(entryStart, entry.durationMinutes);
-
-    for (const booking of activeBookings) {
-      if (
-        booking.startsAt > now &&
-        areIntervalsOverlapping(
-          { start: entryStart, end: entryEnd },
-          { start: booking.startsAt, end: booking.endsAt },
-        )
-      ) {
-        // Push past the booking
-        const bookingDuration =
-          (booking.endsAt.getTime() - booking.startsAt.getTime()) / 60000;
-        cumulativeMinutes += bookingDuration;
-      }
-    }
-
-    result.push({
+  const queued = simulateQueue(queue, existingBookings, now).queued.map(
+    ({ entry, start }) => ({
       ...entry,
-      estimatedWaitMinutes: Math.ceil(cumulativeMinutes),
-    });
+      estimatedWaitMinutes: minutesUntil(start, now),
+    }),
+  );
 
-    cumulativeMinutes += entry.durationMinutes;
-  }
-
-  return result;
+  return [...inService, ...queued];
 }
 
 // ---------------------------------------------------------------------------
@@ -660,45 +590,4 @@ export function computeWalkInAnalytics(
     walkInRatio: totalBookings > 0 ? total / totalBookings : 0,
     averageServiceDuration: Math.round(averageServiceDuration),
   };
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Merge an array of potentially overlapping date intervals into a minimal set
- * of non-overlapping intervals sorted by start time.
- */
-function mergeIntervals(
-  intervals: Array<{ start: Date; end: Date }>,
-): Array<{ start: Date; end: Date }> {
-  if (intervals.length === 0) return [];
-  const sorted = [...intervals].sort(
-    (a, b) => a.start.getTime() - b.start.getTime(),
-  );
-  const merged: Array<{ start: Date; end: Date }> = [sorted[0]];
-  for (let i = 1; i < sorted.length; i++) {
-    const last = merged[merged.length - 1];
-    if (sorted[i].start <= last.end) {
-      last.end = sorted[i].end > last.end ? sorted[i].end : last.end;
-    } else {
-      merged.push(sorted[i]);
-    }
-  }
-  return merged;
-}
-
-/** Find the booking currently in progress */
-function findCurrentBooking(
-  bookings: BookingInput[],
-  now: Date,
-): BookingInput | null {
-  const active = getActiveBookings(bookings);
-  for (const booking of active) {
-    if (booking.startsAt <= now && booking.endsAt > now) {
-      return booking;
-    }
-  }
-  return null;
 }

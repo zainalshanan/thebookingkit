@@ -1,3 +1,5 @@
+"use client";
+
 import React, { useState, useCallback } from "react";
 import { cn } from "../utils/cn.js";
 
@@ -83,6 +85,9 @@ export function TeamAssignmentEditor({
   style,
 }: TeamAssignmentEditorProps) {
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  // Both strategies route around a fixed host, so both need a way to pick one
+  const showFixedHost = strategy === "round_robin" || strategy === "fixed";
 
   const totalWeight = members.reduce((sum, m) => sum + m.weight, 0);
   const totalBookings = members.reduce(
@@ -93,8 +98,13 @@ export function TeamAssignmentEditor({
   const handleSave = useCallback(async () => {
     if (!onSave) return;
     setSaving(true);
+    setSaveError(null);
     try {
       await onSave();
+    } catch (err) {
+      setSaveError(
+        err instanceof Error && err.message ? err.message : "The configuration could not be saved.",
+      );
     } finally {
       setSaving(false);
     }
@@ -109,8 +119,8 @@ export function TeamAssignmentEditor({
 
       {/* Strategy selector */}
       <div className="tbk-strategy-selector">
-        <label className="tbk-label">Assignment Strategy</label>
-        <div className="tbk-strategy-options">
+        <span className="tbk-label">Assignment Strategy</span>
+        <div className="tbk-strategy-options" role="group" aria-label="Assignment Strategy">
           {(Object.keys(STRATEGY_LABELS) as AssignmentStrategy[]).map((s) => (
             <button
               key={s}
@@ -119,6 +129,7 @@ export function TeamAssignmentEditor({
                 "tbk-strategy-option",
                 strategy === s && "tbk-strategy-active",
               )}
+              aria-pressed={strategy === s}
               onClick={() => onStrategyChange(s)}
             >
               <strong>{STRATEGY_LABELS[s]}</strong>
@@ -140,7 +151,7 @@ export function TeamAssignmentEditor({
               {strategy === "round_robin" && <th>Weight</th>}
               {strategy === "round_robin" && <th>Target %</th>}
               <th>Recent Bookings</th>
-              {strategy === "round_robin" && <th>Fixed Host</th>}
+              {showFixedHost && <th>Fixed Host</th>}
             </tr>
           </thead>
           <tbody>
@@ -154,6 +165,7 @@ export function TeamAssignmentEditor({
                   <input
                     type="number"
                     className="tbk-input tbk-input-sm"
+                    aria-label={`Priority: ${member.displayName}`}
                     value={member.priority}
                     min={0}
                     max={10}
@@ -169,6 +181,7 @@ export function TeamAssignmentEditor({
                     <input
                       type="range"
                       className="tbk-slider"
+                      aria-label={`Weight: ${member.displayName}`}
                       value={member.weight}
                       min={1}
                       max={500}
@@ -204,10 +217,11 @@ export function TeamAssignmentEditor({
                     </span>
                   )}
                 </td>
-                {strategy === "round_robin" && (
+                {showFixedHost && (
                   <td>
                     <input
                       type="checkbox"
+                      aria-label={`Fixed host: ${member.displayName}`}
                       checked={member.isFixed ?? false}
                       onChange={(e) =>
                         onMemberUpdate(member.userId, {
@@ -247,6 +261,12 @@ export function TeamAssignmentEditor({
               );
             })}
           </div>
+        </div>
+      )}
+
+      {saveError && (
+        <div className="tbk-alert tbk-alert-error" role="alert">
+          {saveError}
         </div>
       )}
 

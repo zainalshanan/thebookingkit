@@ -1,3 +1,5 @@
+"use client";
+
 import React, { useMemo } from "react";
 import type { Slot } from "@thebookingkit/core";
 import { cn } from "../utils/cn.js";
@@ -8,6 +10,13 @@ export interface TimeSlotPickerProps {
   slots: Slot[];
   /** Whether slots are being loaded */
   isLoading?: boolean;
+  /**
+   * Error from loading the slots (e.g. `error` from `useAvailability`). Shown
+   * instead of "No times available", which would send the customer away.
+   */
+  error?: Error | string | null;
+  /** Called by the "Try Again" button of the error state (e.g. `refetch`) */
+  onRetry?: () => void;
   /** Currently selected slot */
   selectedSlot?: Slot | null;
   /** Callback when a slot is selected */
@@ -38,6 +47,8 @@ interface SlotGroup {
  * <TimeSlotPicker
  *   slots={availableSlots}
  *   isLoading={isLoading}
+ *   error={error}
+ *   onRetry={refetch}
  *   selectedSlot={selected}
  *   onSelect={setSelected}
  *   groupByPeriod
@@ -47,6 +58,8 @@ interface SlotGroup {
 export function TimeSlotPicker({
   slots,
   isLoading = false,
+  error,
+  onRetry,
   selectedSlot,
   onSelect,
   timeFormat = "12h",
@@ -91,10 +104,25 @@ export function TimeSlotPicker({
     );
   }
 
+  if (error) {
+    return (
+      <div className={cn("tbk-timeslot-picker tbk-empty", className)} style={style}>
+        <div className="tbk-alert tbk-alert-error" role="alert">
+          <p>Available times could not be loaded.</p>
+          {onRetry && (
+            <button type="button" className="tbk-button-secondary" onClick={onRetry}>
+              Try Again
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   if (slots.length === 0) {
     return (
       <div className={cn("tbk-timeslot-picker tbk-empty", className)} style={style}>
-        <p>No times available for this date. Please select another date.</p>
+        <p role="status">No times available for this date. Please select another date.</p>
       </div>
     );
   }

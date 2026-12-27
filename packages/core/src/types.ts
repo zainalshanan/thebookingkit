@@ -60,11 +60,21 @@ export interface SlotComputeOptions {
 /**
  * Date range for slot queries.
  *
- * Both `start` and `end` **must be UTC Date objects**. The RRULE expansion
- * uses `start` as `dtstart`, which determines the time-of-day reference for
- * generated occurrences. Passing local-time dates (e.g. constructed without
- * a `Z` suffix on a non-UTC server) will shift the RRULE boundary and can
- * cause occurrences to be silently excluded.
+ * Both `start` and `end` **must be UTC Date objects**. Each bound is read in one
+ * of two ways:
+ *
+ * - **A calendar date** when it falls on UTC midnight (or, for `end`, in the last
+ *   minute of the UTC day): the provider's whole local day of that date. Slots
+ *   are not trimmed to the UTC day, so a provider in Los Angeles keeps their
+ *   evening slots.
+ * - **An instant** otherwise, e.g. `new Date()` or midnight in the customer's
+ *   timezone: slots that end by `start` or begin after `end` are left out.
+ *
+ * When `start` and `end` are the same instant, the range is the provider's whole
+ * local day around it.
+ *
+ * Passing local-time dates (e.g. constructed without a `Z` suffix on a non-UTC
+ * server) turns an intended calendar date into an instant and shifts the range.
  *
  * @example
  * ```ts
@@ -101,16 +111,35 @@ export interface AvailabilityRuleInput {
   startTime: string;
   endTime: string;
   timezone: string;
+  /**
+   * First local date the rule applies to (inclusive). UTC midnight means that
+   * calendar date; any other value means the local date of that instant. Also
+   * anchors the phase of an `INTERVAL` over `BYDAY` when the RRULE has no DTSTART.
+   */
   validFrom?: Date | null;
+  /** Last local date the rule applies to (inclusive). Read like `validFrom` */
   validUntil?: Date | null;
 }
 
 /** Availability override as stored in the database */
 export interface AvailabilityOverrideInput {
+  /** The local calendar date, stored as UTC midnight of that date */
   date: Date;
+  /** Local start time (HH:mm). Omit both times to block the whole date */
   startTime?: string | null;
+  /** Local end time (HH:mm). At or before `startTime` means the next day */
   endTime?: string | null;
+  /**
+   * `true` blocks the given hours, or the whole date when no hours are given.
+   * `false` replaces the date's regular hours with the given ones.
+   */
   isUnavailable: boolean;
+  /**
+   * IANA timezone of the override's local times. Only needed for a schedule that
+   * has overrides but no availability rules, which otherwise defaults to UTC;
+   * with rules present, the rules' timezone applies.
+   */
+  timezone?: string;
 }
 
 /**
@@ -303,6 +332,20 @@ export interface ResourceSlotOptions extends SlotComputeOptions {
   pastCounts?: Array<{ resourceId: string; bookingCount: number }>;
   /** Requested party size for `assignResource()` (default: 1) */
   requestedCapacity?: number;
+  /**
+   * Whether several bookings may hold the same resource at the same time.
+   *
+   * - `true` — a class or shared desk area: overlapping bookings are accepted
+   *   while their combined `guestCount` leaves room.
+   * - `false` — a table or room: any overlapping booking takes the whole
+   *   resource. This is what the database's per-resource exclusion constraint
+   *   enforces.
+   *
+   * Pass the same value to every resource function. When omitted they differ:
+   * `getResourceAvailableSlots()` and `getResourcePoolSummary()` share capacity,
+   * while `assignResource()` and `isResourceSlotAvailable()` do not.
+   */
+  sharedCapacity?: boolean;
 }
 
 // ---------------------------------------------------------------------------

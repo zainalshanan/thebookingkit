@@ -8,16 +8,28 @@
  * functions file), but the payload shapes and builder functions are framework-agnostic.
  */
 
-import type { EmailAdapter, CalendarAdapter, JobAdapter } from "./adapters/index.js";
+import type {
+  EmailAdapter,
+  SendEmailOptions,
+  CalendarAdapter,
+  CalendarEventOptions,
+  JobAdapter,
+} from "./adapters/index.js";
 import { generateICSAttachment } from "./adapters/index.js";
 import { formatDate, formatTime } from "./date-formatters.js";
 import {
   interpolateTemplate,
+  sanitizeHeaderValue,
   CONFIRMATION_EMAIL_HTML,
   CONFIRMATION_EMAIL_TEXT,
   REMINDER_EMAIL_HTML,
+  REMINDER_EMAIL_TEXT,
   CANCELLATION_EMAIL_HTML,
+  CANCELLATION_EMAIL_TEXT,
   RESCHEDULE_EMAIL_HTML,
+  RESCHEDULE_EMAIL_TEXT,
+  PROVIDER_EMAIL_HTML,
+  PROVIDER_EMAIL_TEXT,
   type EmailTemplateVars,
 } from "./email-templates.js";
 import { JOB_NAMES } from "./adapters/job-adapter.js";
@@ -102,6 +114,20 @@ export interface AutoRejectPendingPayload {
   actor?: string;
 }
 
+/** Who a notification can be sent to. */
+export type NotificationRecipient = "customer" | "provider";
+
+/** Options for the functions that email both the customer and the provider. */
+export interface SendNotificationOptions {
+  /**
+   * Limit the send to these recipients. Job runners retry the whole step when
+   * one send fails, so send to each recipient in its own step to avoid
+   * emailing the other one again (or honour `idempotencyKey` in the adapter).
+   * Defaults to everyone.
+   */
+  recipients?: NotificationRecipient[];
+}
+
 // ---------------------------------------------------------------------------
 // Helper functions for building notification payloads
 // ---------------------------------------------------------------------------
@@ -151,15 +177,22 @@ export function formatDurationForEmail(startsAt: string, endsAt: string): string
  * export const sendConfirmation = inngest.createFunction(
  *   { id: "send-confirmation-email" },
  *   { event: JOB_NAMES.SEND_CONFIRMATION_EMAIL },
- *   async ({ event }) => {
- *     await sendConfirmationEmail(event.data, emailAdapter);
+ *   async ({ event, step }) => {
+ *     // One step per recipient: a retry never re-sends the one that worked.
+ *     await step.run("customer", () =>
+ *       sendConfirmationEmail(event.data, emailAdapter, { recipients: ["customer"] }));
+ *     await step.run("provider", () =>
+ *       sendConfirmationEmail(event.data, emailAdapter, { recipients: ["provider"] }));
  *   },
  * );
  * ```
+ *
+ * @throws If any email could not be sent, so the job runner retries.
  */
 export async function sendConfirmationEmail(
   payload: ConfirmationEmailPayload,
   emailAdapter: EmailAdapter,
+  options?: SendNotificationOptions,
 ): Promise<void> {
   const { date, time } = formatDateTimeForEmail(payload.startsAt, payload.timezone);
   const duration = formatDurationForEmail(payload.startsAt, payload.endsAt);
@@ -181,36 +214,43 @@ export async function sendConfirmationEmail(
 
   const icsAttachment = generateBookingICS(payload);
 
-  await emailAdapter.send({
-    to: payload.customerEmail,
-    subject: `Booking Confirmed: ${payload.eventTitle} on ${date}`,
-    html: interpolateTemplate(CONFIRMATION_EMAIL_HTML, vars),
-    text: interpolateTemplate(CONFIRMATION_EMAIL_TEXT, vars),
-    attachments: icsAttachment ? [icsAttachment] : undefined,
-    headers: buildEmailHeaders(payload.unsubscribeUrl),
-  });
-
+  const emails: OutgoingEmails = {
+    customer: {
+      to: payload.customerEmail,
+      subject: `Booking Confirmed: ${payload.eventTitle} on ${date}`,
+      html: interpolateTemplate(CONFIRMATION_EMAIL_HTML, vars),
+      text: interpolateTemplate(CONFIRMATION_EMAIL_TEXT, vars, { format: "text" }),
+      attachments: icsAttachment ? [icsAttachment] : undefined,
+      headers: buildEmailHeaders(payload.unsubscribeUrl),
+    },
+  };
   if (payload.notifyProvider) {
-    await emailAdapter.send({
-      to: payload.providerEmail,
-      subject: `New Booking: ${payload.customerName} — ${payload.eventTitle}`,
-      html: interpolateTemplate(CONFIRMATION_EMAIL_HTML, {
-        ...vars,
-        customerName: payload.customerName,
-      }),
-      text: interpolateTemplate(CONFIRMATION_EMAIL_TEXT, vars),
-      headers: buildEmailHeaders(),
-    });
+    emails.provider = providerEmail(
+      payload,
+      `New Booking: ${payload.customerName} — ${payload.eventTitle}`,
+      { ...vars, heading: "New Booking" },
+    );
   }
+
+  await sendEmails(emailAdapter, `confirmation:${payload.bookingId}:${payload.startsAt}`, emails, options);
 }
 
 /**
  * Send a reminder email to the customer before their appointment.
+ *
+ * Does nothing if the appointment has already started (e.g. the job ran late).
+ * The payload is a snapshot taken when the reminder was scheduled: before
+ * calling this, load the booking and skip the reminder if it was cancelled or
+ * its start time no longer matches `payload.startsAt`.
+ *
+ * @throws If the email could not be sent, so the job runner retries.
  */
 export async function sendReminderEmail(
   payload: ReminderEmailPayload,
   emailAdapter: EmailAdapter,
 ): Promise<void> {
+  if (new Date(payload.startsAt).getTime() <= Date.now()) return;
+
   const { date, time } = formatDateTimeForEmail(payload.startsAt, payload.timezone);
 
   const vars: EmailTemplateVars = {
@@ -228,25 +268,28 @@ export async function sendReminderEmail(
     unsubscribeUrl: payload.unsubscribeUrl,
   };
 
-  const label =
-    payload.reminderHours >= 24
-      ? `${payload.reminderHours / 24} day`
-      : `${payload.reminderHours} hour`;
-
-  await emailAdapter.send({
-    to: payload.customerEmail,
-    subject: `Reminder: ${payload.eventTitle} in ${label}${Number(label.split(" ")[0]) !== 1 ? "s" : ""}`,
-    html: interpolateTemplate(REMINDER_EMAIL_HTML, vars),
-    headers: buildEmailHeaders(payload.unsubscribeUrl),
+  const key = `reminder-${payload.reminderHours}h:${payload.bookingId}:${payload.startsAt}`;
+  await sendEmails(emailAdapter, key, {
+    customer: {
+      to: payload.customerEmail,
+      subject: `Reminder: ${payload.eventTitle} in ${formatReminderLead(payload.reminderHours)}`,
+      html: interpolateTemplate(REMINDER_EMAIL_HTML, vars),
+      text: interpolateTemplate(REMINDER_EMAIL_TEXT, vars, { format: "text" }),
+      headers: buildEmailHeaders(payload.unsubscribeUrl),
+    },
   });
 }
 
 /**
  * Send cancellation notification emails to customer and provider.
+ *
+ * @param options - Limit which recipients are emailed, e.g. one per job step.
+ * @throws If any email could not be sent, so the job runner retries.
  */
 export async function sendCancellationEmail(
   payload: CancellationEmailPayload,
   emailAdapter: EmailAdapter,
+  options?: SendNotificationOptions,
 ): Promise<void> {
   const { date, time } = formatDateTimeForEmail(payload.startsAt, payload.timezone);
 
@@ -265,27 +308,37 @@ export async function sendCancellationEmail(
     cancelReason: payload.reason,
   };
 
-  await emailAdapter.send({
-    to: payload.customerEmail,
-    subject: `Booking Cancelled: ${payload.eventTitle}`,
-    html: interpolateTemplate(CANCELLATION_EMAIL_HTML, vars),
-    headers: buildEmailHeaders(payload.unsubscribeUrl),
-  });
-
-  await emailAdapter.send({
-    to: payload.providerEmail,
-    subject: `Booking Cancelled by ${payload.cancelledBy}: ${payload.customerName}`,
-    html: interpolateTemplate(CANCELLATION_EMAIL_HTML, vars),
-    headers: buildEmailHeaders(),
-  });
+  await sendEmails(
+    emailAdapter,
+    `cancellation:${payload.bookingId}`,
+    {
+      customer: {
+        to: payload.customerEmail,
+        subject: `Booking Cancelled: ${payload.eventTitle}`,
+        html: interpolateTemplate(CANCELLATION_EMAIL_HTML, vars),
+        text: interpolateTemplate(CANCELLATION_EMAIL_TEXT, vars, { format: "text" }),
+        headers: buildEmailHeaders(payload.unsubscribeUrl),
+      },
+      provider: providerEmail(
+        payload,
+        `Booking Cancelled by ${payload.cancelledBy}: ${payload.customerName}`,
+        { ...vars, heading: "Booking Cancelled" },
+      ),
+    },
+    options,
+  );
 }
 
 /**
  * Send reschedule notification emails to customer and provider.
+ *
+ * @param options - Limit which recipients are emailed, e.g. one per job step.
+ * @throws If any email could not be sent, so the job runner retries.
  */
 export async function sendRescheduleEmail(
   payload: RescheduleEmailPayload,
   emailAdapter: EmailAdapter,
+  options?: SendNotificationOptions,
 ): Promise<void> {
   const { date: newDate, time: newTime } = formatDateTimeForEmail(
     payload.startsAt,
@@ -315,19 +368,25 @@ export async function sendRescheduleEmail(
     newTime,
   };
 
-  await emailAdapter.send({
-    to: payload.customerEmail,
-    subject: `Booking Rescheduled: ${payload.eventTitle}`,
-    html: interpolateTemplate(RESCHEDULE_EMAIL_HTML, vars),
-    headers: buildEmailHeaders(payload.unsubscribeUrl),
-  });
-
-  await emailAdapter.send({
-    to: payload.providerEmail,
-    subject: `Booking Rescheduled: ${payload.customerName} — ${payload.eventTitle}`,
-    html: interpolateTemplate(RESCHEDULE_EMAIL_HTML, vars),
-    headers: buildEmailHeaders(),
-  });
+  await sendEmails(
+    emailAdapter,
+    `reschedule:${payload.bookingId}:${payload.oldStartsAt}:${payload.startsAt}`,
+    {
+      customer: {
+        to: payload.customerEmail,
+        subject: `Booking Rescheduled: ${payload.eventTitle}`,
+        html: interpolateTemplate(RESCHEDULE_EMAIL_HTML, vars),
+        text: interpolateTemplate(RESCHEDULE_EMAIL_TEXT, vars, { format: "text" }),
+        headers: buildEmailHeaders(payload.unsubscribeUrl),
+      },
+      provider: providerEmail(
+        payload,
+        `Booking Rescheduled: ${payload.customerName} — ${payload.eventTitle}`,
+        { ...vars, heading: "Booking Rescheduled" },
+      ),
+    },
+    options,
+  );
 }
 
 /**
@@ -351,36 +410,116 @@ export async function scheduleAutoReject(
 
 /**
  * Sync a confirmed booking to the provider's connected calendar.
+ *
+ * Updates the event when `payload.externalEventId` is set (reschedules),
+ * otherwise creates one.
+ *
+ * @returns The external event ID. Store it and pass it to later calls.
  */
 export async function syncBookingToCalendar(
   payload: CalendarSyncPayload,
   calendarAdapter: CalendarAdapter,
 ): Promise<string | undefined> {
-  const result = await calendarAdapter.createEvent({
+  const event: CalendarEventOptions = {
     title: `${payload.eventTitle} — ${payload.customerName}`,
-    description: `Customer: ${payload.customerName} (${payload.customerEmail})`,
+    description:
+      payload.description ??
+      `Customer: ${payload.customerName} (${payload.customerEmail})`,
     startsAt: new Date(payload.startsAt),
     endsAt: new Date(payload.endsAt),
     timezone: payload.timezone,
     location: payload.location,
     attendees: [payload.customerEmail],
-  });
+    bookingId: payload.bookingId,
+  };
+  const result = payload.externalEventId
+    ? await calendarAdapter.updateEvent(payload.externalEventId, event)
+    : await calendarAdapter.createEvent(event);
   return result.eventId;
 }
 
 /**
  * Delete a calendar event when a booking is cancelled.
+ *
+ * Does nothing without an event ID, i.e. when the booking was never synced.
  */
 export async function deleteBookingFromCalendar(
-  externalEventId: string,
+  externalEventId: string | null | undefined,
   calendarAdapter: CalendarAdapter,
 ): Promise<void> {
+  if (!externalEventId) return;
   await calendarAdapter.deleteEvent(externalEventId);
 }
 
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/** Emails by recipient, before their idempotency keys are added */
+type OutgoingEmails = Partial<Record<NotificationRecipient, SendEmailOptions>>;
+
+/**
+ * Send each email, attempting all of them before reporting a failure so one
+ * bad address does not keep the other party from being told.
+ *
+ * @param key - Identifies the notification, the same on every retry
+ */
+async function sendEmails(
+  emailAdapter: EmailAdapter,
+  key: string,
+  emails: OutgoingEmails,
+  options?: SendNotificationOptions,
+): Promise<void> {
+  const errors: unknown[] = [];
+  for (const recipient of ["customer", "provider"] as const) {
+    const email = emails[recipient];
+    if (!email || (options?.recipients && !options.recipients.includes(recipient))) {
+      continue;
+    }
+    try {
+      const result = await emailAdapter.send({
+        ...email,
+        subject: sanitizeHeaderValue(email.subject),
+        idempotencyKey: `${key}:${recipient}`,
+      });
+      // Adapters may report failure instead of throwing. Surface it, or the
+      // job counts as done and the email is lost.
+      if (result?.success === false) {
+        throw new Error(
+          `Failed to send ${recipient} email: ${result.error ?? "unknown error"}`,
+        );
+      }
+    } catch (err) {
+      errors.push(err);
+    }
+  }
+  if (errors.length > 0) throw errors[0];
+}
+
+/** Build the provider's copy of a notification. */
+function providerEmail(
+  payload: NotificationBookingData,
+  subject: string,
+  vars: EmailTemplateVars,
+): SendEmailOptions {
+  return {
+    to: payload.providerEmail,
+    subject,
+    html: interpolateTemplate(PROVIDER_EMAIL_HTML, vars),
+    text: interpolateTemplate(PROVIDER_EMAIL_TEXT, vars, { format: "text" }),
+  };
+}
+
+/** Format a reminder's lead time, e.g. "1 day", "36 hours" or "30 minutes". */
+function formatReminderLead(hours: number): string {
+  const [count, unit] =
+    hours < 1
+      ? [Math.round(hours * 60), "minute"]
+      : hours % 24 === 0
+        ? [hours / 24, "day"]
+        : [hours, "hour"];
+  return `${count} ${unit}${count === 1 ? "" : "s"}`;
+}
 
 function buildEmailHeaders(
   unsubscribeUrl?: string,

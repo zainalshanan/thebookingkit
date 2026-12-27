@@ -65,7 +65,12 @@ export interface GlobalDefaults {
 export interface ResolvedSettings {
   timezone: string;
   currency: string;
+  /** Same as `bufferBefore`; kept for callers that use one buffer for both sides */
   bufferMinutes: number;
+  /** Buffer before the booking, in minutes */
+  bufferBefore: number;
+  /** Buffer after the booking, in minutes */
+  bufferAfter: number;
   branding: OrgBranding;
   bookingLimits: Record<string, unknown>;
 }
@@ -108,9 +113,20 @@ export const GLOBAL_DEFAULTS: GlobalDefaults = {
 // Settings Resolution
 // ---------------------------------------------------------------------------
 
+/** Copy without the keys that are present but `undefined`, which would erase inherited values when spread. */
+function withoutUndefined<T extends object>(value: T): Partial<T> {
+  return Object.fromEntries(
+    Object.entries(value).filter(([, v]) => v !== undefined),
+  ) as Partial<T>;
+}
+
 /**
  * Resolve effective settings via the cascade:
  * `event_type > provider > organization > global defaults`
+ *
+ * Unset values (`undefined`, or `null` from a database column) fall through to
+ * the next level. Organization and provider buffers apply to both sides of a
+ * booking.
  *
  * @param orgSettings - Organization-level settings
  * @param providerSettings - Provider-level settings (overrides org)
@@ -133,7 +149,7 @@ export function resolveEffectiveSettings(
   if (orgSettings) {
     if (orgSettings.defaultTimezone) timezone = orgSettings.defaultTimezone;
     if (orgSettings.defaultCurrency) currency = orgSettings.defaultCurrency;
-    if (orgSettings.defaultBufferMinutes !== undefined)
+    if (orgSettings.defaultBufferMinutes != null)
       bufferMinutes = orgSettings.defaultBufferMinutes;
     if (orgSettings.branding) branding = { ...branding, ...orgSettings.branding };
     if (orgSettings.defaultBookingLimits)
@@ -144,25 +160,43 @@ export function resolveEffectiveSettings(
   if (providerSettings) {
     if (providerSettings.timezone) timezone = providerSettings.timezone;
     if (providerSettings.currency) currency = providerSettings.currency;
-    if (providerSettings.bufferMinutes !== undefined)
+    if (providerSettings.bufferMinutes != null)
       bufferMinutes = providerSettings.bufferMinutes;
     if (providerSettings.branding)
-      branding = { ...branding, ...providerSettings.branding };
+      branding = { ...branding, ...withoutUndefined(providerSettings.branding) };
     if (providerSettings.bookingLimits)
-      bookingLimits = { ...bookingLimits, ...providerSettings.bookingLimits };
+      bookingLimits = {
+        ...bookingLimits,
+        ...withoutUndefined(providerSettings.bookingLimits),
+      };
   }
+
+  let bufferAfter = bufferMinutes;
 
   // Apply event type settings (override provider)
   if (eventTypeSettings) {
     if (eventTypeSettings.timezone) timezone = eventTypeSettings.timezone;
     if (eventTypeSettings.currency) currency = eventTypeSettings.currency;
-    if (eventTypeSettings.bufferBefore !== undefined)
+    if (eventTypeSettings.bufferBefore != null)
       bufferMinutes = eventTypeSettings.bufferBefore;
+    if (eventTypeSettings.bufferAfter != null)
+      bufferAfter = eventTypeSettings.bufferAfter;
     if (eventTypeSettings.bookingLimits)
-      bookingLimits = { ...bookingLimits, ...eventTypeSettings.bookingLimits };
+      bookingLimits = {
+        ...bookingLimits,
+        ...withoutUndefined(eventTypeSettings.bookingLimits),
+      };
   }
 
-  return { timezone, currency, bufferMinutes, branding, bookingLimits };
+  return {
+    timezone,
+    currency,
+    bufferMinutes,
+    bufferBefore: bufferMinutes,
+    bufferAfter,
+    branding,
+    bookingLimits,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -199,10 +233,10 @@ const ROLE_PERMISSIONS: Record<OrgRole, OrgPermission[]> = {
  * Get all permissions granted to a role.
  *
  * @param role - The organization role
- * @returns Array of permissions
+ * @returns A new array of permissions (empty for an unknown role)
  */
 export function getRolePermissions(role: OrgRole): OrgPermission[] {
-  return ROLE_PERMISSIONS[role] ?? [];
+  return Object.hasOwn(ROLE_PERMISSIONS, role) ? [...ROLE_PERMISSIONS[role]] : [];
 }
 
 /**
@@ -221,6 +255,10 @@ export function roleHasPermission(
 
 /**
  * Assert that an org member has a required permission.
+ *
+ * This checks the role only. The permission applies to `member.organizationId`,
+ * so also call `assertTenantScope(resource.organizationId, member.organizationId)`
+ * before touching a resource.
  *
  * @param member - The org member
  * @param permission - The required permission
@@ -252,7 +290,7 @@ export function assertTenantScope(
   resourceOrgId: string | null | undefined,
   expectedOrgId: string,
 ): void {
-  if (resourceOrgId == null) {
+  if (!resourceOrgId) {
     throw new TenantAuthorizationError(
       "Resource has no organization scope",
     );
@@ -264,6 +302,8 @@ export function assertTenantScope(
   }
 }
 
+const SLUG_RE = /^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$/;
+
 /**
  * Generate the public booking URL for an organization's provider/event type.
  *
@@ -272,9 +312,8 @@ export function assertTenantScope(
  * @param eventTypeSlug - Event type slug
  * @param baseUrl - Base URL of the application
  * @returns Full booking URL
+ * @throws {TenantAuthorizationError} If a segment is not a valid slug
  */
-const SLUG_RE = /^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$/;
-
 export function buildOrgBookingUrl(
   orgSlug: string,
   providerSlug: string,
@@ -286,7 +325,7 @@ export function buildOrgBookingUrl(
       throw new TenantAuthorizationError(`Invalid ${name}: "${slug}"`);
     }
   }
-  return `${baseUrl}/${orgSlug}/${providerSlug}/${eventTypeSlug}`;
+  return `${baseUrl.replace(/\/+$/, "")}/${orgSlug}/${providerSlug}/${eventTypeSlug}`;
 }
 
 /**

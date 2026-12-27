@@ -6,6 +6,8 @@
  * local modifications.
  */
 
+import { createHash } from "node:crypto";
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -22,6 +24,8 @@ export interface ManifestEntry {
   checksum: string;
   /** Date of installation */
   installedAt: string;
+  /** Registry path, set for shared files that are not a component themselves */
+  sourcePath?: string;
 }
 
 /** The .thebookingkit-manifest.json file structure */
@@ -75,6 +79,17 @@ export function createManifestEntry(
     checksum,
     installedAt: new Date().toISOString(),
   };
+}
+
+/**
+ * SHA-256 checksum of a source file. Line endings are normalised first: git
+ * checks files out with CRLF on Windows, which is not a local modification.
+ *
+ * @param content - File content
+ * @returns Hex-encoded SHA-256 digest
+ */
+export function checksumOf(content: string): string {
+  return createHash("sha256").update(content.replace(/\r\n/g, "\n")).digest("hex");
 }
 
 /**

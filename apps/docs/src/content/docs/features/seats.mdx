@@ -11,8 +11,8 @@ Seat bookings enable event types with multiple attendees per time slot — yoga 
 import { computeSeatAvailability, isGroupEvent } from "@thebookingkit/core";
 
 // Check if an event type supports group bookings
-isGroupEvent({ maxSeats: 20 }); // true
-isGroupEvent({ maxSeats: 1 });  // false
+isGroupEvent(20); // true
+isGroupEvent(1);  // false
 
 // Compute remaining capacity
 const availability = computeSeatAvailability(
@@ -27,12 +27,12 @@ const availability = computeSeatAvailability(
 ## Reserving seats
 
 ```typescript
-import { canReserveSeat, validateSeatReservation, SeatError } from "@thebookingkit/core";
+import { canReserveSeat, validateSeatReservation } from "@thebookingkit/core";
 
 // Quick check
 canReserveSeat(20, existingAttendees, 3); // true if 3+ seats remain
 
-// Full validation (throws SeatError if invalid)
+// Throws SeatError when the event is full or the email already has a confirmed seat
 validateSeatReservation(
   20,                            // maxSeats
   existingAttendees,             // current attendees
@@ -56,18 +56,28 @@ const summary = computeGroupEventSummary(
 // Returns: GroupEventSummary
 // { bookingId, startsAt, endsAt, maxSeats, attendees, confirmedCount, cancelledCount }
 
-formatSeatCount(8, 20); // "8 / 20 seats booked"
+formatSeatCount(12, 20); // "12/20 seats"
 ```
 
 ## UI component
 
 ```tsx
-import { SeatsPicker } from "./components/seats-picker";
+import { SeatsPicker } from "@/components/thebookingkit/seats-picker";
 
-<SeatsPicker
-  maxSeats={availability.remainingSeats}
-  selectedSeats={seatCount}
-  onSeatsChange={setSeatCount}
-  pricePerSeat={eventType.priceCents}
-/>
+export function ClassBooking({ bookingId }: { bookingId: string }) {
+  return (
+    <SeatsPicker
+      maxSeats={20}
+      bookedSeats={12}
+      onReserve={async () => {
+        const res = await fetch(`/api/bookings/${bookingId}/seats`, { method: "POST" });
+        if (!res.ok) throw new Error("The seat could not be reserved");
+      }}
+    />
+  );
+}
 ```
+
+`SeatsPicker` reserves one seat per click.
+
+These functions only check the attendees you pass in. The database does not enforce seat capacity, so read the attendees and insert the new one in the same `SERIALIZABLE` transaction (see [`withSerializableRetry`](/core-concepts/double-booking-prevention)), or two customers can take the last seat.

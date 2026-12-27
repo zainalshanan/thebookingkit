@@ -7,7 +7,8 @@
  */
 
 import { addWeeks, addMonths } from "date-fns";
-import { getActiveBookings } from "./slot-pipeline.js";
+import { getActiveBookings, INACTIVE_STATUSES } from "./slot-pipeline.js";
+import { toWallClock, wallClockToInstant } from "./timezone.js";
 import type { BookingInput } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -27,6 +28,13 @@ export interface RecurringSeriesInput {
   frequency: RecurringFrequency;
   /** Number of occurrences (including the first) */
   count: number;
+  /**
+   * IANA timezone whose wall-clock time the series keeps, normally the
+   * provider's: a 9:00 appointment stays at 9:00 across DST changes. When
+   * omitted, the server's own timezone is used, which on a UTC server moves the
+   * series by an hour at every DST change. Callers **should always pass it**.
+   */
+  timezone?: string;
 }
 
 /** A single occurrence in a recurring series */
@@ -85,6 +93,9 @@ export class RecurringBookingError extends Error {
 /**
  * Generate all occurrence dates for a recurring series.
  *
+ * Monthly series keep the original day of the month and fall back to the last
+ * day in shorter months (Jan 31, Feb 28, Mar 31).
+ *
  * @param input - The recurring series configuration
  * @returns Array of occurrences with start and end times
  * @throws {RecurringBookingError} If input is invalid
@@ -92,22 +103,35 @@ export class RecurringBookingError extends Error {
 export function generateOccurrences(
   input: RecurringSeriesInput,
 ): RecurringOccurrence[] {
-  if (input.count < 1) {
+  if (isNaN(input.startsAt.getTime())) {
+    throw new RecurringBookingError("Start time must be a valid date");
+  }
+
+  if (!isValidFrequency(input.frequency)) {
+    throw new RecurringBookingError(`Unknown frequency "${input.frequency}"`);
+  }
+
+  // Written so that NaN fails too
+  if (!(input.count >= 1)) {
     throw new RecurringBookingError("Count must be at least 1");
+  }
+
+  if (!Number.isInteger(input.count)) {
+    throw new RecurringBookingError("Count must be a whole number");
   }
 
   if (input.count > 52) {
     throw new RecurringBookingError("Count cannot exceed 52 occurrences");
   }
 
-  if (input.durationMinutes < 1) {
+  if (!(input.durationMinutes >= 1)) {
     throw new RecurringBookingError("Duration must be at least 1 minute");
   }
 
   const occurrences: RecurringOccurrence[] = [];
 
   for (let i = 0; i < input.count; i++) {
-    const startsAt = advanceDate(input.startsAt, input.frequency, i);
+    const startsAt = advanceDate(input.startsAt, input.frequency, i, input.timezone);
     const endsAt = new Date(
       startsAt.getTime() + input.durationMinutes * 60 * 1000,
     );
@@ -122,7 +146,23 @@ function advanceDate(
   base: Date,
   frequency: RecurringFrequency,
   steps: number,
+  timezone: string | undefined,
 ): Date {
+  // Step 0 is the booking as requested, even if its local time is ambiguous
+  if (timezone && steps > 0) {
+    // Step through the calendar on the wall clock, then resolve the result
+    const wall = new Date(`${toWallClock(base, timezone)}Z`);
+    if (frequency === "monthly") {
+      const day = wall.getUTCDate();
+      wall.setUTCDate(1);
+      wall.setUTCMonth(wall.getUTCMonth() + steps + 1, 0); // last day of the target month
+      wall.setUTCDate(Math.min(day, wall.getUTCDate()));
+    } else {
+      wall.setUTCDate(wall.getUTCDate() + steps * (frequency === "weekly" ? 7 : 14));
+    }
+    return wallClockToInstant(wall.getTime(), timezone);
+  }
+
   switch (frequency) {
     case "weekly":
       return addWeeks(base, steps);
@@ -178,7 +218,8 @@ export function checkRecurringAvailability(
 /**
  * Determine which bookings to cancel when cancelling future occurrences.
  *
- * Filters out already completed, cancelled, or past bookings.
+ * Filters out past bookings and those in a terminal status (completed,
+ * cancelled, rejected, no-show, or already rescheduled to another booking).
  *
  * @param seriesBookings - All bookings in the series
  * @param now - Current time
@@ -194,10 +235,8 @@ export function cancelFutureOccurrences(
   for (const booking of seriesBookings) {
     const isPast = booking.startsAt <= now;
     const isTerminal =
-      booking.status === "cancelled" ||
       booking.status === "completed" ||
-      booking.status === "rejected" ||
-      booking.status === "no_show";
+      (INACTIVE_STATUSES as readonly string[]).includes(booking.status);
 
     if (isPast || isTerminal) {
       skippedIds.push(booking.id);

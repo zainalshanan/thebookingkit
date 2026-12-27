@@ -1,4 +1,6 @@
-import React, { useState, useMemo } from "react";
+"use client";
+
+import React, { useEffect, useRef, useState, useMemo } from "react";
 import { cn } from "../utils/cn.js";
 
 /** A generated occurrence for display */
@@ -17,10 +19,18 @@ export interface RecurringBookingPickerProps {
   maxOccurrences?: number;
   /** Generated occurrences to display (after computing) */
   occurrences?: OccurrenceDisplay[];
-  /** Called when frequency/count changes to generate occurrences */
+  /** IANA timezone to show the sessions in (default: the browser's) */
+  timezone?: string;
+  /**
+   * Called when frequency/count changes to generate occurrences. Also called on
+   * mount with the initial choice while `occurrences` is undefined.
+   */
   onConfigChange: (frequency: string, count: number) => void;
-  /** Called when the user confirms the recurring series */
-  onConfirm: (frequency: string, count: number) => void;
+  /**
+   * Called when the user confirms the recurring series. If it returns a promise,
+   * the button stays locked until it settles and a rejection is shown.
+   */
+  onConfirm: (frequency: string, count: number) => void | Promise<void>;
   /** Called when cancelled */
   onCancel?: () => void;
   /** Additional CSS class name */
@@ -54,6 +64,7 @@ export function RecurringBookingPicker({
   frequencies = DEFAULT_FREQUENCIES,
   maxOccurrences = 12,
   occurrences,
+  timezone,
   onConfigChange,
   onConfirm,
   onCancel,
@@ -61,7 +72,19 @@ export function RecurringBookingPicker({
   style,
 }: RecurringBookingPickerProps) {
   const [frequency, setFrequency] = useState(frequencies[0]?.value ?? "weekly");
-  const [count, setCount] = useState(4);
+  const [count, setCount] = useState(() => Math.max(1, Math.min(4, maxOccurrences)));
+  /** What is in the number field, which may be empty while it is being retyped */
+  const [countText, setCountText] = useState(String(count));
+  const [isConfirming, setIsConfirming] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const inFlight = useRef(false);
+
+  // Without this, conflicts of the preselected series stay invisible until the
+  // customer happens to change something.
+  useEffect(() => {
+    if (occurrences === undefined) onConfigChange(frequency, count);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const conflicts = useMemo(
     () => occurrences?.filter((o) => o.isConflict) ?? [],
@@ -73,10 +96,33 @@ export function RecurringBookingPicker({
     onConfigChange(newFreq, count);
   };
 
-  const handleCountChange = (newCount: number) => {
+  const handleCountChange = (text: string) => {
+    const newCount = parseInt(text, 10);
+    if (Number.isNaN(newCount)) {
+      setCountText(text);
+      return;
+    }
     const clamped = Math.max(1, Math.min(maxOccurrences, newCount));
+    setCountText(String(clamped));
     setCount(clamped);
     onConfigChange(frequency, clamped);
+  };
+
+  const handleConfirm = async () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setIsConfirming(true);
+    setError(null);
+    try {
+      await onConfirm(frequency, count);
+    } catch (err) {
+      setError(
+        err instanceof Error && err.message ? err.message : "The sessions could not be booked.",
+      );
+    } finally {
+      inFlight.current = false;
+      setIsConfirming(false);
+    }
   };
 
   return (
@@ -96,6 +142,7 @@ export function RecurringBookingPicker({
             className="tbk-select"
             value={frequency}
             onChange={(e) => handleFrequencyChange(e.target.value)}
+            disabled={isConfirming}
           >
             {frequencies.map((f) => (
               <option key={f.value} value={f.value}>
@@ -115,8 +162,10 @@ export function RecurringBookingPicker({
             className="tbk-input"
             min={1}
             max={maxOccurrences}
-            value={count}
-            onChange={(e) => handleCountChange(parseInt(e.target.value, 10))}
+            value={countText}
+            onChange={(e) => handleCountChange(e.target.value)}
+            onBlur={() => setCountText(String(count))}
+            disabled={isConfirming}
           />
         </div>
       </div>
@@ -139,17 +188,20 @@ export function RecurringBookingPicker({
                     weekday: "short",
                     month: "short",
                     day: "numeric",
+                    timeZone: timezone,
                   })}
                 </span>
                 <span className="tbk-occurrence-time">
                   {occ.startsAt.toLocaleTimeString("en-US", {
                     hour: "numeric",
                     minute: "2-digit",
+                    timeZone: timezone,
                   })}
                   {" – "}
                   {occ.endsAt.toLocaleTimeString("en-US", {
                     hour: "numeric",
                     minute: "2-digit",
+                    timeZone: timezone,
                   })}
                 </span>
                 {occ.isConflict && (
@@ -165,24 +217,35 @@ export function RecurringBookingPicker({
 
       {/* Conflict warning */}
       {conflicts.length > 0 && (
-        <p className="tbk-recurring-warning">
+        <p className="tbk-recurring-warning" role="alert">
           {conflicts.length} session(s) have scheduling conflicts. Please adjust
           the frequency or number of sessions.
         </p>
       )}
 
+      {error && (
+        <div className="tbk-alert tbk-alert-error" role="alert">
+          {error}
+        </div>
+      )}
+
       <div className="tbk-form-actions">
         <button
+          type="button"
           className="tbk-button-primary"
-          onClick={() => onConfirm(frequency, count)}
-          disabled={conflicts.length > 0}
+          onClick={handleConfirm}
+          disabled={conflicts.length > 0 || isConfirming}
         >
-          Confirm {count} Sessions
+          {isConfirming
+            ? "Booking..."
+            : `Confirm ${count} ${count === 1 ? "Session" : "Sessions"}`}
         </button>
         {onCancel && (
           <button
+            type="button"
             className="tbk-button-secondary"
             onClick={onCancel}
+            disabled={isConfirming}
           >
             Cancel
           </button>

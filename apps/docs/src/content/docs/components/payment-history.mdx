@@ -3,18 +3,24 @@ title: PaymentHistory
 description: Provider dashboard payment ledger with filtering by status, type, and date range, plus deposit revenue analytics.
 ---
 
-Displays payment records in a sortable table with filtering by **status**, **payment type**, and **date range**. Summary cards show total revenue, refunds, net revenue, and deposit revenue at a glance.
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../../registry/ui/src/components/payment-history.tsx?raw';
+
+Displays payment records in a table with filtering by **status**, **payment type**, and **date range**. Summary cards show total revenue, refunds, net revenue, and deposit revenue at a glance.
 
 ## Install
 
 ```bash
-npx thebookingkit add payment-history
+npx @thebookingkit/cli add payment-history
 ```
 
 ## Usage
 
 ```tsx
-import { PaymentHistory, type PaymentDisplayRecord } from "@/components/payment-history";
+import {
+  PaymentHistory,
+  type PaymentDisplayRecord,
+} from "@/components/thebookingkit/payment-history";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
@@ -25,7 +31,10 @@ export function PaymentDashboard() {
   useEffect(() => {
     fetch("/api/payments")
       .then((res) => res.json())
-      .then(setPayments);
+      .then((records: (Omit<PaymentDisplayRecord, "createdAt"> & { createdAt: string })[]) =>
+        // JSON has no Date type
+        setPayments(records.map((r) => ({ ...r, createdAt: new Date(r.createdAt) }))),
+      );
   }, []);
 
   return (
@@ -38,11 +47,12 @@ export function PaymentDashboard() {
 }
 ```
 
-The "Type" filter lets a provider drill into deposits specifically — useful for reconciling outstanding balances or auditing deposit revenue separately from full prepayments.
+Totals are shown per currency. The "Type" filter lets a provider drill into deposits specifically — useful for reconciling outstanding balances or auditing deposit revenue separately from full prepayments.
 
 ## Props
 
 ```typescript
+/** A payment record for display */
 export interface PaymentDisplayRecord {
   id: string;
   bookingId: string;
@@ -50,16 +60,31 @@ export interface PaymentDisplayRecord {
   customerEmail?: string;
   amountCents: number;
   currency: string;
-  status: "pending" | "succeeded" | "failed" | "refunded" | "partially_refunded";
-  /** "deposit" was added in v0.3.0 */
+  status:
+    | "pending"
+    | "authorized"
+    | "succeeded"
+    | "failed"
+    | "refunded"
+    | "partially_refunded"
+    | "released";
   paymentType: "prepayment" | "deposit" | "no_show_hold" | "cancellation_fee";
   refundAmountCents: number;
+  /**
+   * PaymentIntent of the charge. A cancellation fee that shares it with a
+   * prepayment or deposit was kept back from that charge, so it is listed but
+   * not added to the revenue a second time.
+   */
+  stripePaymentIntentId?: string | null;
   createdAt: Date;
 }
 
+/** Props for the PaymentHistory component */
 export interface PaymentHistoryProps {
   /** Payment records to display */
   payments: PaymentDisplayRecord[];
+  /** IANA timezone for dates and the date filter (default: the browser's) */
+  timezone?: string;
   /** Called when a row is clicked */
   onPaymentClick?: (payment: PaymentDisplayRecord) => void;
   /** Called when the booking link is clicked */
@@ -84,4 +109,4 @@ Each row's payment-type badge gets a per-type CSS hook so you can color deposits
 
 ## Source
 
-Run `npx thebookingkit add payment-history` to copy the source into your project, or browse the latest source on [GitHub](https://github.com/zainalshanan/thebookingkit/blob/main/registry/ui/src/components/payment-history.tsx).
+<Code code={source} lang="tsx" title="payment-history.tsx" />

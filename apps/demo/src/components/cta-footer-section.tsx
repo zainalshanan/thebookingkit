@@ -1,14 +1,12 @@
 "use client";
 
-import { useState } from "react";
+import { useCopy } from "@/lib/use-copy";
 
 function CopyCommand({ command, label }: { command: string; label: string }) {
-  const [copied, setCopied] = useState(false);
+  const [copied, copy] = useCopy();
 
   const handleCopy = () => {
-    navigator.clipboard.writeText(command).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    void copy(command);
   };
 
   return (
@@ -32,12 +30,12 @@ export function CTAFooterSection() {
         </h2>
         <p className="cta-subtitle">
           Open source, MIT licensed. Works with any Postgres 15+ database.
-          No vendor lock-in, no monthly fees. E2E tested with Docker.
+          No vendor lock-in, no monthly fees. Integration-tested against Postgres 15.
         </p>
 
         <div className="cta-commands">
           <div>
-            <CopyCommand command="npx thebookingkit init" label="Quick Start" />
+            <CopyCommand command="npx @thebookingkit/cli init" label="Quick Start" />
             <p style={{ fontSize: "0.72rem", color: "var(--text-muted)", marginTop: "0.25rem" }}>
               Scaffolds project config, env template, and component directory with interactive adapter selection
             </p>

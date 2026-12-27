@@ -1,4 +1,6 @@
-import React, { useEffect, useState } from "react";
+"use client";
+
+import React, { useEffect, useRef, useState } from "react";
 import { cn } from "../utils/cn.js";
 
 /** A queue entry for display */
@@ -62,32 +64,51 @@ export function QueueDisplay({
   style,
 }: QueueDisplayProps) {
   const [entries, setEntries] = useState(initialEntries);
-  const [lastUpdated, setLastUpdated] = useState(new Date());
+  // Set after mount: the server's clock would not match the browser's on hydration
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+  /** Number of the newest result shown, so a slow older refresh cannot replace it */
+  const shownSeq = useRef(0);
+  const seq = useRef(0);
 
-  // Sync with prop changes
+  // Sync with prop changes. Compared by content: a new array with the same
+  // entries must not throw away what a refresh has loaded since.
+  const initialEntriesKey = JSON.stringify(initialEntries);
   useEffect(() => {
+    shownSeq.current = ++seq.current;
     setEntries(initialEntries);
-  }, [initialEntries]);
+    setLastUpdated(new Date());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialEntriesKey]);
 
-  // Auto-refresh
+  const onRefreshRef = useRef(onRefresh);
   useEffect(() => {
-    if (!onRefresh || refreshInterval <= 0) return;
+    onRefreshRef.current = onRefresh;
+  });
+
+  // Auto-refresh. The callback is read from a ref: with an inline function every
+  // parent render would restart the interval, and it might never fire.
+  const canRefresh = !!onRefresh && refreshInterval > 0;
+  useEffect(() => {
+    if (!canRefresh) return;
 
     const interval = setInterval(async () => {
+      const current = ++seq.current;
       try {
-        const updated = await onRefresh();
+        const updated = await onRefreshRef.current?.();
+        if (!updated || current < shownSeq.current) return;
+        shownSeq.current = current;
         setEntries(updated);
         setLastUpdated(new Date());
       } catch {
-        // Silently fail on refresh errors
+        // Keep the last known queue; "Updated" shows how old it is
       }
     }, refreshInterval * 1000);
 
     return () => clearInterval(interval);
-  }, [onRefresh, refreshInterval]);
+  }, [canRefresh, refreshInterval]);
 
   const queuedEntries = entries.filter((e) => e.status === "queued");
-  const inService = entries.find((e) => e.status === "in_service");
+  const inServiceEntries = entries.filter((e) => e.status === "in_service");
 
   return (
     <div className={cn("tbk-queue-display", className)} style={style}>
@@ -113,8 +134,8 @@ export function QueueDisplay({
       </div>
 
       {/* Now Serving */}
-      {inService && (
-        <div className="tbk-queue-now-serving">
+      {inServiceEntries.map((inService) => (
+        <div key={inService.id} className="tbk-queue-now-serving">
           <span className="tbk-queue-now-label">Now Serving</span>
           <span className="tbk-queue-now-name">
             {inService.customerFirstName}
@@ -123,7 +144,7 @@ export function QueueDisplay({
             {inService.serviceName}
           </span>
         </div>
-      )}
+      ))}
 
       {/* Queue List */}
       {queuedEntries.length > 0 ? (
@@ -169,12 +190,14 @@ export function QueueDisplay({
         <span className="tbk-queue-count">
           {queuedEntries.length} in queue
         </span>
-        <span className="tbk-queue-updated">
-          Updated {lastUpdated.toLocaleTimeString("en-US", {
-            hour: "numeric",
-            minute: "2-digit",
-          })}
-        </span>
+        {lastUpdated && (
+          <span className="tbk-queue-updated">
+            Updated {lastUpdated.toLocaleTimeString("en-US", {
+              hour: "numeric",
+              minute: "2-digit",
+            })}
+          </span>
+        )}
       </div>
     </div>
   );

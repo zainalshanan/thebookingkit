@@ -1,9 +1,28 @@
 {
   "$schema": "https://turbo.build/schema.json",
+  "globalDependencies": ["tsconfig.base.json"],
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
-      "outputs": ["dist/**", ".next/**"]
+      "outputs": ["dist/**", ".next/**", "!.next/cache/**"]
+    },
+    "@thebookingkit/docs#build": {
+      "dependsOn": ["^build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/registry/ui/src/**",
+        "$TURBO_ROOT$/packages/cli/src/registry.ts",
+        "$TURBO_ROOT$/scripts/build-registry.ts"
+      ],
+      "outputs": ["dist/**", "public/registry/**"]
+    },
+    "@thebookingkit/cli#test": {
+      "dependsOn": ["^build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/registry/ui/src/**",
+        "$TURBO_ROOT$/registry/ui/package.json"
+      ]
     },
     "dev": {
       "cache": false,

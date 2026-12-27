@@ -28,6 +28,9 @@ export {
   type SerializableRetryOptions,
 } from "./serialization-retry.js";
 
+// External URL validation (SSRF)
+export { validateExternalUrl } from "./url-validation.js";
+
 // Auth middleware & adapters
 export {
   withAuth,
@@ -111,6 +114,8 @@ export {
   formatDateTimeForEmail,
   formatDurationForEmail,
   type NotificationBookingData,
+  type NotificationRecipient,
+  type SendNotificationOptions,
   type ConfirmationEmailPayload,
   type ReminderEmailPayload,
   type CancellationEmailPayload,
@@ -128,6 +133,11 @@ export {
   REMINDER_EMAIL_HTML,
   CANCELLATION_EMAIL_HTML,
   RESCHEDULE_EMAIL_HTML,
+  REMINDER_EMAIL_TEXT,
+  CANCELLATION_EMAIL_TEXT,
+  RESCHEDULE_EMAIL_TEXT,
+  PROVIDER_EMAIL_HTML,
+  PROVIDER_EMAIL_TEXT,
   type EmailTemplateVars,
 } from "./email-templates.js";
 

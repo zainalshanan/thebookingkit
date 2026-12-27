@@ -4,21 +4,32 @@ First off, thank you for considering contributing! It's people like you that mak
 
 ## Development Workflow
 
-This is a monorepo using **Turborepo** and **npm workspaces**.
+This is a monorepo using **Turborepo** and **npm workspaces**. You need Node.js 22.12 or later.
 
 1.  **Fork** the repository and clone it locally.
 2.  **Install dependencies**:
     ```bash
     npm install
     ```
-3.  **Build packages**:
+3.  **Build packages** (the type check and the tests read the build output):
     ```bash
     npm run build
     ```
-4.  **Run tests**:
+4.  **Type check and run tests**:
     ```bash
+    npm run typecheck
     npm test
     ```
+
+## Changing UI Components
+
+The CLI installs components from `apps/docs/public/registry/`, which is generated from `registry/ui/src/`. After you change a component, hook, or utility there, rebuild it and commit the result:
+
+```bash
+npm run registry:build
+```
+
+CI fails when the two differ. To run the same check yourself, use `npm run registry:build -- --check`.
 
 ## Adding Changesets
 
@@ -35,7 +46,7 @@ Follow the prompts to select the affected packages and describe the change. Comm
 ## Pull Request Process
 
 1.  Create a new branch for your feature or fix.
-2.  Ensure tests pass and the code is linted.
+2.  Ensure that the type check and all tests pass.
 3.  Include a changeset if applicable.
 4.  Submit a Pull Request.
 5.  All PRs require approval from the maintainers before merging.

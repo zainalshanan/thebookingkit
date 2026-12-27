@@ -5,33 +5,55 @@ description: Configure background jobs for reminders, auto-reject, and calendar 
 
 The Booking Kit uses background jobs for tasks that shouldn't block the request/response cycle: sending emails, syncing calendars, auto-rejecting overdue bookings.
 
+The packages do not include a job runner or an adapter for one. They give you the `JobAdapter` interface, the job names, and the functions to call inside a job. You connect them to the runner of your choice, as shown below for Inngest, BullMQ, and Vercel Cron.
+
 ## JobAdapter interface
 
 ```typescript
 interface JobAdapter {
-  enqueue(jobName: string, payload: unknown, options?: { delay?: number }): Promise<void>;
-  scheduleAt(jobName: string, payload: unknown, runAt: Date): Promise<void>;
+  /** Run a job as soon as possible */
+  enqueue<T>(jobName: string, payload: T): Promise<void>;
+  /** Run a job at a set time. Returns an ID for `cancel` */
+  schedule<T>(jobName: string, payload: T, runAt: Date): Promise<string>;
+  /** Cancel a scheduled job */
+  cancel(jobId: string): Promise<void>;
 }
 ```
 
-## Built-in job types
+## Job names
 
-| Job name | Purpose |
-|---|---|
-| `send-confirmation-email` | Send booking confirmation email |
-| `send-reminder-email` | Send pre-appointment reminder |
-| `send-cancellation-email` | Send cancellation notice |
-| `send-reschedule-email` | Send reschedule notice |
-| `auto-reject-pending` | Reject pending bookings past deadline |
-| `sync-to-calendar` | Create/update calendar event |
-| `delete-from-calendar` | Remove cancelled calendar event |
+`JOB_NAMES`, exported from `@thebookingkit/server`, holds names to use across your producers and workers. They are constants only: a job does nothing until you write a handler for it.
 
-## Inngest (recommended)
+| Constant | Job name | Handler to call |
+|---|---|---|
+| `SEND_CONFIRMATION_EMAIL` | `thebookingkit/send-confirmation-email` | `sendConfirmationEmail` |
+| `SEND_REMINDER_EMAIL` | `thebookingkit/send-reminder-email` | `sendReminderEmail` |
+| `SEND_CANCELLATION_EMAIL` | `thebookingkit/send-cancellation-email` | `sendCancellationEmail` |
+| `SEND_RESCHEDULE_EMAIL` | `thebookingkit/send-reschedule-email` | `sendRescheduleEmail` |
+| `AUTO_REJECT_PENDING` | `thebookingkit/auto-reject-pending-booking` | Your own update, [see below](#auto-reject) |
+| `SYNC_CALENDAR_EVENT` | `thebookingkit/sync-calendar-event` | `syncBookingToCalendar` |
+| `DELETE_CALENDAR_EVENT` | `thebookingkit/delete-calendar-event` | `deleteBookingFromCalendar` |
+
+There are more for webhooks, walk-ins, recurring series, slot release, and deposits: `CHECK_CALENDAR_CONFLICTS`, `PROCESS_WEBHOOK`, `SEND_WALK_IN_NOTIFICATION`, `SEND_RESOURCE_BOOKING_CONFIRMATION`, `PROCESS_RECURRING_SERIES`, `PROCESS_SLOT_RELEASE`, `ADVANCE_WALK_IN_QUEUE`, `PROCESS_DEPOSIT_REFUND`, and `RETRY_DEPOSIT_CHARGE`.
+
+The email functions throw if your `EmailAdapter` returns `success: false`, so your job runner retries. When one job emails both the customer and the provider, send to each in its own step, so that a retry for one does not send the other a second copy. If your email provider accepts an idempotency key, pass `options.idempotencyKey` on to it in your `EmailAdapter`.
+
+## Inngest
+
+The examples use version 3 of the Inngest SDK.
 
 ### Setup
 
 ```bash
-npm install inngest
+npm install inngest@3
+```
+
+Create the client at `lib/inngest/client.ts`:
+
+```typescript
+import { Inngest } from "inngest";
+
+export const inngest = new Inngest({ id: "my-booking-app" });
 ```
 
 Create the API route at `app/api/inngest/route.ts`:
@@ -50,25 +72,86 @@ export const { GET, POST, PUT } = serve({
 ### Example function
 
 ```typescript
-import { inngest } from "./client";
-import { sendConfirmationEmail } from "@thebookingkit/core";
+import { inngest } from "@/lib/inngest/client";
+import { emailAdapter } from "@/adapters/email";
+import { calendarAdapter } from "@/adapters/calendar";
+import {
+  JOB_NAMES,
+  sendConfirmationEmail,
+  syncBookingToCalendar,
+} from "@thebookingkit/server";
 
-export const handleBookingCreated = inngest.createFunction(
+export const handleConfirmation = inngest.createFunction(
   { id: "send-confirmation" },
-  { event: "booking/created" },
+  { event: JOB_NAMES.SEND_CONFIRMATION_EMAIL },
   async ({ event, step }) => {
-    await step.run("send-email", async () => {
-      await sendConfirmationEmail(event.data, emailAdapter);
-    });
+    // One step per recipient: a retry never repeats an email that was sent
+    await step.run("email-customer", () =>
+      sendConfirmationEmail(event.data, emailAdapter, { recipients: ["customer"] }),
+    );
+    await step.run("email-provider", () =>
+      sendConfirmationEmail(event.data, emailAdapter, { recipients: ["provider"] }),
+    );
+  },
+);
 
-    await step.run("sync-calendar", async () => {
-      await syncBookingToCalendar(event.data, calendarAdapter);
+export const handleCalendarSync = inngest.createFunction(
+  { id: "sync-calendar" },
+  { event: JOB_NAMES.SYNC_CALENDAR_EVENT },
+  async ({ event, step }) => {
+    // Store the returned ID with the booking. Pass it back as `externalEventId`
+    // next time, so the event is updated rather than created again.
+    return step.run("sync", () => syncBookingToCalendar(event.data, calendarAdapter));
+  },
+);
+```
+
+### JobAdapter for Inngest
+
+Inngest cancels a run when it receives a matching event, so scheduled jobs go through one small function that waits and then sends the real event:
+
+```typescript
+import { inngest } from "@/lib/inngest/client";
+import type { JobAdapter } from "@thebookingkit/server";
+
+export const inngestJobAdapter: JobAdapter = {
+  async enqueue(jobName, payload) {
+    await inngest.send({ name: jobName, data: payload });
+  },
+  async schedule(jobName, payload, runAt) {
+    const jobId = crypto.randomUUID();
+    await inngest.send({
+      name: "app/job.scheduled",
+      data: { jobId, jobName, payload, runAt: runAt.toISOString() },
+    });
+    return jobId;
+  },
+  async cancel(jobId) {
+    await inngest.send({ name: "app/job.cancelled", data: { jobId } });
+  },
+};
+
+export const runScheduledJob = inngest.createFunction(
+  {
+    id: "run-scheduled-job",
+    cancelOn: [{ event: "app/job.cancelled", if: "async.data.jobId == event.data.jobId" }],
+  },
+  { event: "app/job.scheduled" },
+  async ({ event, step }) => {
+    await step.sleepUntil("wait", event.data.runAt);
+    await step.sendEvent("dispatch", {
+      name: event.data.jobName,
+      data: event.data.payload,
     });
   },
 );
 ```
 
+Add every function to the `bookingFunctions` array that you pass to `serve`.
+
 ### Environment variables
+
+Inngest reads these itself:
 
 ```
 INNGEST_EVENT_KEY=your-event-key
@@ -79,26 +162,78 @@ INNGEST_SIGNING_KEY=your-signing-key  # Production only
 
 ```typescript
 import { Queue, Worker } from "bullmq";
+import { emailAdapter } from "@/adapters/email";
+import {
+  JOB_NAMES,
+  sendConfirmationEmail,
+  sendReminderEmail,
+  type JobAdapter,
+} from "@thebookingkit/server";
 
-const bookingQueue = new Queue("bookings", { connection: redis });
+const connection = { host: "localhost", port: 6379 };
+const bookingQueue = new Queue("bookings", { connection });
 
 // JobAdapter implementation
-const bullMqAdapter: JobAdapter = {
-  async enqueue(jobName, payload, options) {
-    await bookingQueue.add(jobName, payload, {
-      delay: options?.delay,
-    });
+export const bullMqAdapter: JobAdapter = {
+  async enqueue(jobName, payload) {
+    await bookingQueue.add(jobName, payload);
   },
-  async scheduleAt(jobName, payload, runAt) {
-    const delay = runAt.getTime() - Date.now();
-    await bookingQueue.add(jobName, payload, { delay });
+  async schedule(jobName, payload, runAt) {
+    const delay = Math.max(0, runAt.getTime() - Date.now());
+    const job = await bookingQueue.add(jobName, payload, { delay });
+    return job.id!;
+  },
+  async cancel(jobId) {
+    const job = await bookingQueue.getJob(jobId);
+    await job?.remove();
   },
 };
+
+// Runs in a long-lived process, not in a serverless function
+new Worker(
+  "bookings",
+  async (job) => {
+    switch (job.name) {
+      case JOB_NAMES.SEND_CONFIRMATION_EMAIL:
+        return sendConfirmationEmail(job.data, emailAdapter);
+      case JOB_NAMES.SEND_REMINDER_EMAIL:
+        return sendReminderEmail(job.data, emailAdapter);
+    }
+  },
+  { connection },
+);
+```
+
+## Auto-reject
+
+`scheduleAutoReject` schedules the `AUTO_REJECT_PENDING` job through your adapter and returns the job ID:
+
+```typescript
+import { getAutoRejectDeadline } from "@thebookingkit/core";
+import { scheduleAutoReject } from "@thebookingkit/server";
+
+const deadline = getAutoRejectDeadline(booking.createdAt);
+const jobId = await scheduleAutoReject(booking.id, deadline, jobs);
+```
+
+In the handler, change the booking only if it is still pending. The provider may have answered in the meantime:
+
+```typescript
+import { db } from "@/db";
+import { bookings } from "@thebookingkit/db";
+import { and, eq } from "drizzle-orm";
+
+export async function autoReject(payload: { bookingId: string }) {
+  await db
+    .update(bookings)
+    .set({ status: "rejected" })
+    .where(and(eq(bookings.id, payload.bookingId), eq(bookings.status, "pending")));
+}
 ```
 
 ## Alternative: Vercel Cron
 
-For simpler setups, use Vercel Cron for scheduled tasks:
+For simpler setups, skip the `JobAdapter` and use Vercel Cron to look for due work at fixed intervals:
 
 ```json
 // vercel.json
@@ -115,3 +250,31 @@ For simpler setups, use Vercel Cron for scheduled tasks:
   ]
 }
 ```
+
+These are routes you write. The first one, at `app/api/cron/auto-reject/route.ts`:
+
+```typescript
+import { db } from "@/db";
+import { bookings } from "@thebookingkit/db";
+import { CONFIRMATION_TIMEOUT_HOURS } from "@thebookingkit/core";
+import { and, eq, lt } from "drizzle-orm";
+
+export async function GET(request: Request) {
+  // Vercel sends CRON_SECRET as a Bearer token if you set it
+  const cronSecret = process.env.CRON_SECRET;
+  if (!cronSecret || request.headers.get("authorization") !== `Bearer ${cronSecret}`) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+
+  const cutoff = new Date(Date.now() - CONFIRMATION_TIMEOUT_HOURS * 60 * 60 * 1000);
+  const rejected = await db
+    .update(bookings)
+    .set({ status: "rejected" })
+    .where(and(eq(bookings.status, "pending"), lt(bookings.createdAt, cutoff)))
+    .returning({ id: bookings.id });
+
+  return Response.json({ rejected: rejected.length });
+}
+```
+
+A cron route that sends reminders must record which ones it has sent, or every run sends them again.

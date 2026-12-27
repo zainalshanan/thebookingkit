@@ -161,14 +161,18 @@ export interface PaymentAdapter {
   ): Promise<void>;
 
   /**
-   * Refund a payment intent (full or partial).
+   * Refund a captured payment intent (full or partial). An uncaptured hold
+   * cannot be refunded: use {@link cancelPaymentIntent}.
    *
    * @param connectedAccountId - See {@link capturePaymentIntent}.
+   * @param idempotencyKey - Stable key for this refund. Without it, retrying
+   *   a partial refund refunds the customer again.
    */
   refund(
     paymentIntentId: string,
     amountCents?: number,
     connectedAccountId?: string,
+    idempotencyKey?: string,
   ): Promise<RefundResult>;
 
   /**
@@ -176,7 +180,9 @@ export interface PaymentAdapter {
    * Returns the URL the provider should be redirected to.
    *
    * @param connectedAccountId - Existing connected account ID. If omitted, a
-   *   fresh Express account is created and onboarding starts from scratch.
+   *   fresh Express account is created on every call and its ID is not
+   *   returned, so create and store the account first (for Stripe,
+   *   `StripePaymentAdapter.createConnectAccount()`) and pass its ID here.
    */
   createConnectOnboardingUrl(options: {
     returnUrl: string;

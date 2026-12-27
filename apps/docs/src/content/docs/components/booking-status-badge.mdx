@@ -3,18 +3,21 @@ title: BookingStatusBadge
 description: Visual badge indicator for booking status.
 ---
 
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../../registry/ui/src/components/booking-status-badge.tsx?raw';
+
 Displays a colored badge showing the current status of a booking with semantic labels for pending, confirmed, cancelled, rescheduled, completed, no-show, and rejected states.
 
 ## Install
 
 ```bash
-npx thebookingkit add booking-status-badge
+npx @thebookingkit/cli add booking-status-badge
 ```
 
 ## Usage
 
 ```tsx
-import { BookingStatusBadge } from "@/components/booking-status-badge";
+import { BookingStatusBadge } from "@/components/thebookingkit/booking-status-badge";
 
 export function BookingStatusDisplay() {
   const bookingStatus = "confirmed";
@@ -31,31 +34,6 @@ export function BookingStatusDisplay() {
 ## Props
 
 ```typescript
-export interface BookingStatusBadgeProps {
-  /** Current booking status */
-  status: BookingStatus;
-  /** Additional CSS class name */
-  className?: string;
-  /** Inline styles */
-  style?: React.CSSProperties;
-}
-
-export type BookingStatus =
-  | "pending"
-  | "confirmed"
-  | "cancelled"
-  | "rescheduled"
-  | "completed"
-  | "no_show"
-  | "rejected";
-```
-
-## Source
-
-```tsx
-import React from "react";
-import { cn } from "../utils/cn.js";
-
 /** Valid booking status values */
 export type BookingStatus =
   | "pending"
@@ -75,38 +53,8 @@ export interface BookingStatusBadgeProps {
   /** Inline styles */
   style?: React.CSSProperties;
 }
-
-const statusLabels: Record<BookingStatus, string> = {
-  pending: "Pending",
-  confirmed: "Confirmed",
-  cancelled: "Cancelled",
-  rescheduled: "Rescheduled",
-  completed: "Completed",
-  no_show: "No Show",
-  rejected: "Rejected",
-};
-
-/**
- * Visual badge indicator for booking status.
- *
- * @example
- * ```tsx
- * <BookingStatusBadge status="confirmed" />
- * ```
- */
-export function BookingStatusBadge({
-  status,
-  className,
-  style,
-}: BookingStatusBadgeProps) {
-  return (
-    <span
-      className={cn("tbk-status-badge", `tbk-status-${status}`, className)}
-      style={style}
-      role="status"
-    >
-      {statusLabels[status]}
-    </span>
-  );
-}
 ```
+
+## Source
+
+<Code code={source} lang="tsx" title="booking-status-badge.tsx" />

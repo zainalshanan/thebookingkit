@@ -1,3 +1,5 @@
+"use client";
+
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { cn } from "../utils/cn.js";
 
@@ -16,6 +18,9 @@ export interface KioskShellProps {
   /** Inline styles */
   style?: React.CSSProperties;
 }
+
+/** Longest delay setTimeout supports; anything above fires immediately */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /**
  * Full-screen kiosk wrapper with auto-lock and touch-optimized styles.
@@ -44,40 +49,70 @@ export function KioskShell({
   const [pinInput, setPinInput] = useState("");
   const [pinError, setPinError] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  // NaN (an emptied setting) disables the timer instead of firing immediately
+  const autoLockEnabled = autoLockMinutes > 0;
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
 
   // Reset idle timer on interaction
   const resetIdleTimer = useCallback(() => {
-    if (autoLockMinutes <= 0) return;
+    if (!autoLockEnabled) return;
     if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
     idleTimerRef.current = setTimeout(() => {
       setIsLocked(true);
-    }, autoLockMinutes * 60 * 1000);
-  }, [autoLockMinutes]);
+    }, Math.min(autoLockMinutes * 60 * 1000, MAX_TIMEOUT_MS));
+  }, [autoLockEnabled, autoLockMinutes]);
 
   // Set up idle detection
   useEffect(() => {
-    if (autoLockMinutes <= 0) return;
+    if (!autoLockEnabled) return;
 
     const events = ["mousedown", "mousemove", "keydown", "touchstart", "scroll"];
     const handler = () => resetIdleTimer();
 
-    events.forEach((e) => document.addEventListener(e, handler, { passive: true }));
+    // Capture phase: scrolling a panel does not bubble up to the document
+    const options = { passive: true, capture: true };
+    events.forEach((e) => document.addEventListener(e, handler, options));
     resetIdleTimer();
 
     return () => {
-      events.forEach((e) => document.removeEventListener(e, handler));
+      events.forEach((e) => document.removeEventListener(e, handler, options));
       if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
     };
-  }, [autoLockMinutes, resetIdleTimer]);
+  }, [autoLockEnabled, resetIdleTimer]);
+
+  // The overlay only covers the content. While locked, also keep keyboard and
+  // assistive technology users out of it, and keep key presses from shortcuts
+  // such as the calendar's arrow keys. Set as an attribute because React 18 does
+  // not know `inert`.
+  useEffect(() => {
+    if (!isLocked) return;
+    const covered = [toolbarRef.current, contentRef.current];
+    covered.forEach((el) => el?.setAttribute("inert", ""));
+    const blockKeys = (e: KeyboardEvent) => {
+      if (e.key !== "F11" && !overlayRef.current?.contains(e.target as Node)) {
+        e.stopPropagation();
+      }
+    };
+    window.addEventListener("keydown", blockKeys, true);
+    return () => {
+      covered.forEach((el) => el?.removeAttribute("inert"));
+      window.removeEventListener("keydown", blockKeys, true);
+    };
+  }, [isLocked]);
 
   // Request Wake Lock
   useEffect(() => {
+    let unmounted = false;
     const requestWakeLock = async () => {
       try {
         if ("wakeLock" in navigator) {
-          wakeLockRef.current = await navigator.wakeLock.request("screen");
+          const lock = await navigator.wakeLock.request("screen");
+          if (unmounted) void lock.release();
+          else wakeLockRef.current = lock;
         }
       } catch {
         // Wake Lock not supported or denied
@@ -95,27 +130,25 @@ export function KioskShell({
     document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
+      unmounted = true;
       document.removeEventListener("visibilitychange", handleVisibility);
       wakeLockRef.current?.release();
     };
   }, []);
 
-  // Fullscreen toggle
+  // Fullscreen toggle. State and callback follow the "fullscreenchange" event
+  // below, which also covers leaving fullscreen with Escape.
   const toggleFullscreen = useCallback(async () => {
     try {
       if (!document.fullscreenElement) {
         await containerRef.current?.requestFullscreen();
-        setIsFullscreen(true);
-        onFullscreenChange?.(true);
       } else {
         await document.exitFullscreen();
-        setIsFullscreen(false);
-        onFullscreenChange?.(false);
       }
     } catch {
       // Fullscreen not supported
     }
-  }, [onFullscreenChange]);
+  }, []);
 
   // F11 handler
   useEffect(() => {
@@ -153,6 +186,8 @@ export function KioskShell({
     }
   };
 
+  const isNumericPin = /^\d*$/.test(pin ?? "");
+
   const handlePinKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter") handleUnlock();
   };
@@ -169,7 +204,16 @@ export function KioskShell({
     >
       {/* Lock Screen */}
       {isLocked && (
-        <div className="tbk-kiosk-lock-overlay" role="dialog" aria-label="Kiosk locked">
+        <div
+          ref={overlayRef}
+          className="tbk-kiosk-lock-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Kiosk locked"
+          onKeyDown={(e) => {
+            if (e.key !== "F11") e.stopPropagation();
+          }}
+        >
           <div className="tbk-kiosk-lock-content">
             <div className="tbk-kiosk-lock-icon" aria-hidden="true">
               &#128274;
@@ -181,11 +225,11 @@ export function KioskShell({
                 <div className="tbk-kiosk-pin-input">
                   <input
                     type="password"
-                    inputMode="numeric"
-                    maxLength={6}
+                    inputMode={isNumericPin ? "numeric" : "text"}
+                    autoComplete="off"
                     value={pinInput}
                     onChange={(e) => {
-                      setPinInput(e.target.value.replace(/\D/g, ""));
+                      setPinInput(isNumericPin ? e.target.value.replace(/\D/g, "") : e.target.value);
                       setPinError(false);
                     }}
                     onKeyDown={handlePinKeyDown}
@@ -206,13 +250,14 @@ export function KioskShell({
                   </button>
                 </div>
                 {pinError && (
-                  <p className="tbk-error">Incorrect PIN</p>
+                  <p className="tbk-error" role="alert">Incorrect PIN</p>
                 )}
               </>
             ) : (
               <button
                 type="button"
                 className="tbk-button-primary tbk-button-large"
+                autoFocus
                 onClick={() => {
                   setIsLocked(false);
                   resetIdleTimer();
@@ -226,7 +271,7 @@ export function KioskShell({
       )}
 
       {/* Kiosk Toolbar */}
-      <div className="tbk-kiosk-shell-toolbar">
+      <div ref={toolbarRef} className="tbk-kiosk-shell-toolbar">
         <button
           type="button"
           className="tbk-button-secondary tbk-button-small"
@@ -236,7 +281,7 @@ export function KioskShell({
         >
           {isFullscreen ? "\u2715 Exit" : "\u26F6 Fullscreen"}
         </button>
-        {autoLockMinutes > 0 && (
+        {autoLockEnabled && (
           <button
             type="button"
             className="tbk-button-secondary tbk-button-small"
@@ -250,7 +295,7 @@ export function KioskShell({
       </div>
 
       {/* Main Content */}
-      <div className="tbk-kiosk-shell-content">{children}</div>
+      <div ref={contentRef} className="tbk-kiosk-shell-content">{children}</div>
     </div>
   );
 }

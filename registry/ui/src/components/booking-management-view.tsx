@@ -1,3 +1,5 @@
+"use client";
+
 import React, { useState } from "react";
 import { cn } from "../utils/cn.js";
 import { BookingStatusBadge, type BookingStatus } from "./booking-status-badge.js";
@@ -15,7 +17,7 @@ export interface BookingDetail {
   customerName: string;
   customerEmail: string;
   /** Question key → response value */
-  questionResponses?: Record<string, string>;
+  questionResponses?: Record<string, string | string[]>;
 }
 
 /** Props for the BookingManagementView component */
@@ -54,7 +56,12 @@ type ManagementState =
  * />
  * ```
  */
-export function BookingManagementView({
+export function BookingManagementView(props: BookingManagementViewProps) {
+  // "Cancelled", prompts and errors belong to one booking only
+  return <ManageBooking key={props.booking.bookingId} {...props} />;
+}
+
+function ManageBooking({
   booking,
   onCancel,
   onReschedule,
@@ -70,6 +77,7 @@ export function BookingManagementView({
     booking.status === "cancelled" ||
     booking.status === "rejected" ||
     booking.status === "completed" ||
+    booking.status === "rescheduled" ||
     booking.status === "no_show";
 
   const handleCancelClick = () => setState({ mode: "cancel-confirm" });
@@ -103,7 +111,7 @@ export function BookingManagementView({
         style={style}
       >
         <h2>Booking Cancelled</h2>
-        <p>Your booking has been successfully cancelled.</p>
+        <p role="status">Your booking has been successfully cancelled.</p>
         <dl className="tbk-detail-list">
           <dt>Event</dt>
           <dd>{booking.eventTitle}</dd>
@@ -156,7 +164,7 @@ export function BookingManagementView({
               {Object.entries(booking.questionResponses).map(([key, value]) => (
                 <React.Fragment key={key}>
                   <dt>{key}</dt>
-                  <dd>{value}</dd>
+                  <dd>{Array.isArray(value) ? value.join(", ") : value}</dd>
                 </React.Fragment>
               ))}
             </dl>
@@ -177,7 +185,14 @@ export function BookingManagementView({
       )}
 
       {state.mode === "cancel-confirm" && (
-        <div className="tbk-alert tbk-alert-warning" role="alertdialog">
+        <div
+          className="tbk-alert tbk-alert-warning"
+          role="alertdialog"
+          aria-label="Cancel booking"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") handleCancelAbort();
+          }}
+        >
           <p>
             Are you sure you want to cancel this booking? This action cannot be undone.
           </p>
@@ -193,6 +208,7 @@ export function BookingManagementView({
               type="button"
               className="tbk-button-secondary"
               onClick={handleCancelAbort}
+              autoFocus
             >
               Keep Booking
             </button>
@@ -207,6 +223,7 @@ export function BookingManagementView({
               type="button"
               className="tbk-button-secondary"
               onClick={() => onReschedule(booking.bookingId)}
+              disabled={state.mode === "cancelling"}
             >
               Reschedule
             </button>
@@ -226,12 +243,19 @@ export function BookingManagementView({
 
       {isTerminal && (
         <p className="tbk-terminal-note">
-          This booking is {booking.status} and can no longer be modified.
+          This booking {TERMINAL_TEXT[booking.status] ?? `is ${booking.status}`} and can no longer
+          be modified.
         </p>
       )}
     </div>
   );
 }
+
+/** Statuses whose raw value does not read as a sentence */
+const TERMINAL_TEXT: Partial<Record<BookingStatus, string>> = {
+  no_show: "is marked as a no-show",
+  rescheduled: "has been rescheduled",
+};
 
 function formatBookingTime(
   startsAt: string,

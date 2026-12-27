@@ -70,6 +70,8 @@ export interface WebhookSubscription {
   triggers: WebhookTrigger[];
   secret?: string;
   isActive: boolean;
+  /** Organization that owns the subscription (null/absent = all organizations) */
+  organizationId?: string | null;
   /** Optional scope */
   eventTypeId?: string;
   teamId?: string;
@@ -190,7 +192,8 @@ export function signWebhookPayload(
  * @param secret - The webhook secret key
  * @param options - Optional configuration
  * @param options.toleranceSeconds - Maximum age of the timestamp in seconds (default: 300)
- * @returns Verification result with reason if invalid
+ * @returns Verification result with reason if invalid. A missing or malformed
+ *   signature, or an empty secret, is a `signature_mismatch`.
  */
 export function verifyWebhookSignature(
   rawBody: string,
@@ -203,9 +206,15 @@ export function verifyWebhookSignature(
   const nowSeconds = Math.floor(Date.now() / 1000);
   const age = nowSeconds - timestampSeconds;
 
-  // Check replay protection
-  if (age > tolerance || age < -tolerance) {
+  // Check replay protection (written so that NaN on either side is rejected)
+  if (!(Math.abs(age) <= tolerance)) {
     return { valid: false, reason: "timestamp_expired" };
+  }
+
+  // Hex decoding ignores trailing garbage, so check the format first. An empty
+  // secret is no secret: anyone could have produced the signature.
+  if (!secret || !/^[0-9a-f]{64}$/i.test(signature)) {
+    return { valid: false, reason: "signature_mismatch" };
   }
 
   // Verify HMAC
@@ -215,11 +224,11 @@ export function verifyWebhookSignature(
     timestampSeconds,
   );
 
-  // Constant-time comparison — both buffers must be the same length
+  // Constant-time comparison — both buffers are 32 bytes
   const a = Buffer.from(expectedSignature, "hex");
   const b = Buffer.from(signature, "hex");
 
-  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+  if (!timingSafeEqual(a, b)) {
     return { valid: false, reason: "signature_mismatch" };
   }
 
@@ -257,7 +266,11 @@ export function createWebhookEnvelope(
  *
  * Replaces `{{variable}}` placeholders with values from the envelope.
  * Supported variables: triggerEvent, createdAt, bookingId, eventType,
- * startTime, endTime, status, and any workflow template variables.
+ * startTime, endTime, status, organizerName, organizerEmail. Unknown
+ * placeholders are left as they are.
+ *
+ * Values are escaped for use inside a JSON string, so always quote the
+ * placeholder: `{"name": "{{organizerName}}"}`.
  *
  * @param template - The JSON template string with {{variable}} placeholders
  * @param envelope - The webhook envelope
@@ -288,12 +301,7 @@ export function resolvePayloadTemplate(
     if (value === undefined) return _match; // leave unknown placeholders intact
 
     // JSON-escape the substituted value so it is safe inside a JSON string context
-    return value
-      .replace(/\\/g, "\\\\")
-      .replace(/"/g, '\\"')
-      .replace(/\n/g, "\\n")
-      .replace(/\r/g, "\\r")
-      .replace(/\t/g, "\\t");
+    return JSON.stringify(String(value ?? "")).slice(1, -1);
   });
 }
 
@@ -306,17 +314,33 @@ export function resolvePayloadTemplate(
  *
  * @param subscriptions - All available webhook subscriptions
  * @param trigger - The trigger event that occurred
- * @param scope - Optional scope filters (eventTypeId, teamId)
+ * @param scope - Optional scope filters (eventTypeId, teamId, organizationId).
+ *   In a multi-tenant deployment always pass the booking's `organizationId`
+ *   (null if it has none), or load only that organization's subscriptions:
+ *   without it, subscriptions of every organization match.
  * @returns Matching subscriptions
  */
 export function matchWebhookSubscriptions(
   subscriptions: WebhookSubscription[],
   trigger: WebhookTrigger,
-  scope?: { eventTypeId?: string; teamId?: string },
+  scope?: {
+    eventTypeId?: string;
+    teamId?: string;
+    organizationId?: string | null;
+  },
 ): WebhookSubscription[] {
   return subscriptions.filter((sub) => {
     if (!sub.isActive) return false;
     if (!sub.triggers.includes(trigger)) return false;
+
+    // Tenant isolation: never hand one organization's event to another
+    if (
+      scope?.organizationId !== undefined &&
+      sub.organizationId &&
+      sub.organizationId !== scope.organizationId
+    ) {
+      return false;
+    }
 
     // Scope filtering: subscription must match if it has a scope
     if (sub.eventTypeId && scope?.eventTypeId !== sub.eventTypeId) {
@@ -346,7 +370,7 @@ export function getRetryDelay(
   config: WebhookRetryConfig = DEFAULT_RETRY_CONFIG,
 ): number | null {
   if (attempt >= config.maxRetries) return null;
-  return config.backoffSeconds[attempt] ?? config.backoffSeconds[config.backoffSeconds.length - 1];
+  return config.backoffSeconds[attempt] ?? config.backoffSeconds.at(-1) ?? 0;
 }
 
 /**

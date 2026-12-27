@@ -8,19 +8,18 @@ Event types define the services a provider offers — haircuts, consultations, c
 ## Validation
 
 ```typescript
-import { validateEventType, EventTypeValidationError } from "@thebookingkit/core";
+import { validateEventType } from "@thebookingkit/core";
 
 validateEventType({
   title: "30-Minute Consultation",
   slug: "30-min-consultation",
   durationMinutes: 30,
-  priceCents: 5000,
   minimumNoticeMinutes: 60,
-  maxAdvanceDays: 30,
+  maxFutureDays: 30,
   bufferBefore: 0,
   bufferAfter: 15,
 });
-// Throws EventTypeValidationError if invalid
+// Throws EventTypeValidationError if invalid. `error.field` names the field.
 ```
 
 ## Slug generation
@@ -41,23 +40,23 @@ import type { BookingQuestion } from "@thebookingkit/core";
 
 const questions: BookingQuestion[] = [
   {
-    id: "reason",
+    key: "reason",
     label: "What is the reason for your visit?",
-    type: "textarea",
-    required: true,
+    type: "long_text",
+    isRequired: true,
   },
   {
-    id: "first_visit",
+    key: "first_visit",
     label: "Is this your first visit?",
-    type: "select",
-    required: true,
+    type: "single_select",
+    isRequired: true,
     options: ["Yes", "No"],
   },
   {
-    id: "phone",
+    key: "phone",
     label: "Phone number",
     type: "phone",
-    required: false,
+    isRequired: false,
   },
 ];
 ```
@@ -66,12 +65,13 @@ const questions: BookingQuestion[] = [
 
 | Type | Description |
 |---|---|
-| `text` | Single-line text input |
-| `textarea` | Multi-line text |
-| `select` | Dropdown with predefined options |
-| `multiselect` | Multiple selection from options |
-| `checkbox` | Boolean toggle |
+| `short_text` | Single-line text input |
+| `long_text` | Multi-line text |
+| `single_select` | One of the predefined `options` |
+| `multi_select` | Any number of the predefined `options` |
+| `checkbox` | Single checkbox; must be ticked when required |
 | `phone` | Phone number input |
+| `email` | Email address input |
 | `number` | Numeric input |
 
 ### Validation
@@ -80,11 +80,13 @@ const questions: BookingQuestion[] = [
 import { validateQuestionResponses } from "@thebookingkit/core";
 
 const responses = { reason: "Annual checkup", first_visit: "No" };
-validateQuestionResponses(questions, responses);
-// Throws if required fields are missing or types don't match
+const errors = validateQuestionResponses(questions, responses);
+// string[] of messages, empty when every answer is valid. It does not throw.
 ```
 
 ## Key configuration fields
+
+These are columns of the `event_types` table in `@thebookingkit/db`:
 
 | Field | Type | Description |
 |---|---|---|
@@ -95,7 +97,8 @@ validateQuestionResponses(questions, responses);
 | `bufferBefore` | `number` | Minutes of padding before |
 | `bufferAfter` | `number` | Minutes of padding after |
 | `minimumNoticeMinutes` | `number` | Minimum advance booking time |
-| `maxAdvanceDays` | `number` | How far in advance bookings are allowed |
+| `maxFutureDays` | `number` | How far in advance bookings are allowed (default 60) |
 | `requiresConfirmation` | `boolean` | Whether provider must approve |
-| `maxBookingsPerDay` | `number` | Daily booking limit |
-| `questions` | `BookingQuestion[]` | Custom booking questions (JSONB) |
+| `bookingLimits` | `BookingLimitsConfig` | `maxBookingsPerDay` and `maxBookingsPerWeek` (JSONB) |
+| `maxSeats` | `number` | Capacity per slot (default 1) |
+| `customQuestions` | `BookingQuestion[]` | Custom booking questions (JSONB) |

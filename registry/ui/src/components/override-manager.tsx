@@ -1,9 +1,12 @@
-import React, { useState } from "react";
+"use client";
+
+import React, { useId, useState } from "react";
 import { cn } from "../utils/cn.js";
 
 /** An availability override entry */
 export interface OverrideEntry {
   id?: string;
+  /** Calendar date at UTC midnight, the form the slot engine reads */
   date: Date;
   startTime?: string;
   endTime?: string;
@@ -52,12 +55,19 @@ export function OverrideManager({
   const [startTime, setStartTime] = useState("09:00");
   const [endTime, setEndTime] = useState("17:00");
   const [reason, setReason] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const typeId = useId();
 
   const handleAdd = () => {
     if (!selectedDate) return;
+    if (overrideType === "custom" && !(startTime && startTime < endTime)) {
+      setError("The end time must be after the start time.");
+      return;
+    }
+    setError(null);
 
     const override: Omit<OverrideEntry, "id"> = {
-      date: new Date(selectedDate + "T00:00:00"),
+      date: new Date(selectedDate + "T00:00:00.000Z"),
       isUnavailable: overrideType === "unavailable",
       reason: reason || undefined,
     };
@@ -90,11 +100,12 @@ export function OverrideManager({
         </div>
 
         <div className="tbk-field">
-          <label>Override Type</label>
-          <div className="tbk-radio-group">
+          <span id={typeId}>Override Type</span>
+          <div className="tbk-radio-group" role="radiogroup" aria-labelledby={typeId}>
             <label>
               <input
                 type="radio"
+                name={typeId}
                 value="unavailable"
                 checked={overrideType === "unavailable"}
                 onChange={() => setOverrideType("unavailable")}
@@ -104,6 +115,7 @@ export function OverrideManager({
             <label>
               <input
                 type="radio"
+                name={typeId}
                 value="custom"
                 checked={overrideType === "custom"}
                 onChange={() => setOverrideType("custom")}
@@ -131,6 +143,9 @@ export function OverrideManager({
               aria-label="Override end time"
             />
           </div>
+        )}
+        {overrideType === "custom" && error && (
+          <p className="tbk-error" role="alert">{error}</p>
         )}
 
         <div className="tbk-field">
@@ -160,10 +175,10 @@ export function OverrideManager({
         {overrides.length === 0 && (
           <p className="tbk-empty-message">No overrides set.</p>
         )}
-        {overrides
+        {[...overrides]
           .sort((a, b) => a.date.getTime() - b.date.getTime())
-          .map((override) => (
-            <div key={override.id ?? override.date.toISOString()} className="tbk-override-item">
+          .map((override, index) => (
+            <div key={override.id ?? `new-${index}`} className="tbk-override-item">
               <div className="tbk-override-info">
                 <strong>
                   {override.date.toLocaleDateString("en-US", {
@@ -171,6 +186,7 @@ export function OverrideManager({
                     month: "short",
                     day: "numeric",
                     year: "numeric",
+                    timeZone: "UTC",
                   })}
                 </strong>
                 {override.isUnavailable ? (
@@ -189,7 +205,7 @@ export function OverrideManager({
                   type="button"
                   className="tbk-remove-override"
                   onClick={() => onRemove(override.id!)}
-                  aria-label={`Remove override for ${override.date.toLocaleDateString()}`}
+                  aria-label={`Remove override for ${override.date.toLocaleDateString("en-US", { timeZone: "UTC" })}`}
                 >
                   &times;
                 </button>

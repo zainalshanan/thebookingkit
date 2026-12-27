@@ -263,3 +263,109 @@ describe("handleStripeWebhook", () => {
     expect(store.markEventProcessed).toHaveBeenCalledWith("evt_unk");
   });
 });
+
+describe("handleStripeWebhook — hardening", () => {
+  function eventStripe(event: Record<string, unknown>): StripeWebhookVerifier {
+    return stripeWith(vi.fn().mockReturnValue(event));
+  }
+
+  it.each(["", "   ", undefined as unknown as string])(
+    "refuses to verify against a missing secret (%j)",
+    async (webhookSecret) => {
+      // stripe-node 17 computes an HMAC with an empty key and accepts the
+      // result, so an unset env var let anyone forge payment_intent.succeeded.
+      const stripe = eventStripe({
+        id: "evt_forged",
+        type: "payment_intent.succeeded",
+        data: { object: { id: "pi_x", amount: 100, currency: "usd" } },
+      });
+      const store = makeStore();
+
+      const result = await handleStripeWebhook(
+        { rawBody: "{}", signature: "forged" },
+        { stripe, webhookSecret, store },
+      );
+
+      expect(result.status).toBe(400);
+      expect(result.reason).toMatch(/secret/i);
+      expect(store.onPaymentIntentSucceeded).not.toHaveBeenCalled();
+    },
+  );
+
+  it("reports the received amount next to the authorized one after a partial capture", async () => {
+    const stripe = eventStripe({
+      id: "evt_partial",
+      type: "payment_intent.succeeded",
+      data: {
+        object: { id: "pi_h", amount: 7500, amount_received: 2500, currency: "usd" },
+      },
+    });
+    const store = makeStore();
+
+    await handleStripeWebhook(
+      { rawBody: "{}", signature: "ok" },
+      { stripe, webhookSecret: "whsec_test", store },
+    );
+
+    expect(store.onPaymentIntentSucceeded).toHaveBeenCalledWith(
+      expect.objectContaining({ amountCents: 7500, amountReceivedCents: 2500 }),
+    );
+  });
+
+  it("keeps the intent amount on failures, where nothing was received", async () => {
+    const stripe = eventStripe({
+      id: "evt_fail",
+      type: "payment_intent.payment_failed",
+      data: {
+        object: { id: "pi_f", amount: 7500, amount_received: 0, currency: "usd" },
+      },
+    });
+    const store = makeStore();
+
+    await handleStripeWebhook(
+      { rawBody: "{}", signature: "ok" },
+      { stripe, webhookSecret: "whsec_test", store },
+    );
+
+    expect(store.onPaymentIntentFailed).toHaveBeenCalledWith(
+      expect.objectContaining({ amountCents: 7500 }),
+    );
+  });
+
+  it("exposes the event creation time so stores can ignore out-of-order events", async () => {
+    const stripe = eventStripe({
+      id: "evt_t",
+      type: "payment_intent.payment_failed",
+      created: 1767225600,
+      data: { object: { id: "pi_t", amount: 100, currency: "usd" } },
+    });
+    const store = makeStore();
+
+    await handleStripeWebhook(
+      { rawBody: "{}", signature: "ok" },
+      { stripe, webhookSecret: "whsec_test", store },
+    );
+
+    expect(store.onPaymentIntentFailed).toHaveBeenCalledWith(
+      expect.objectContaining({ createdAt: new Date("2026-01-01T00:00:00Z") }),
+    );
+  });
+
+  it("passes a failed idempotency lookup on to the caller without running handlers", async () => {
+    const stripe = eventStripe({
+      id: "evt_db",
+      type: "payment_intent.succeeded",
+      data: { object: { id: "pi_1", amount: 100, currency: "usd" } },
+    });
+    const store = makeStore();
+    store.hasProcessedEvent = vi.fn().mockRejectedValue(new Error("db down"));
+
+    await expect(
+      handleStripeWebhook(
+        { rawBody: "{}", signature: "ok" },
+        { stripe, webhookSecret: "whsec_test", store },
+      ),
+    ).rejects.toThrow("db down");
+    expect(store.onPaymentIntentSucceeded).not.toHaveBeenCalled();
+  });
+});

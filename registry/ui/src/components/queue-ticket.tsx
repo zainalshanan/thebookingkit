@@ -89,6 +89,7 @@ export function QueueTicket({
         <div className="tbk-ticket-qr">
           <div
             className="tbk-ticket-qr-placeholder"
+            role="img"
             aria-label={`QR code linking to ${statusUrl}`}
             title="Scan to track your position"
           >

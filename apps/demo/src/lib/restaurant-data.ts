@@ -7,7 +7,7 @@ import type {
   AvailabilityRuleInput,
   BookingInput,
 } from "@thebookingkit/core";
-import { getNextServiceDay, makeET } from "./demo-utils";
+import { OPEN_DAYS, makeET, nextDatesOn } from "./demo-utils";
 
 // ---------------------------------------------------------------------------
 // Restaurant constants
@@ -42,18 +42,11 @@ const DINNER_RULE: AvailabilityRuleInput = {
 const TABLE_RULES: AvailabilityRuleInput[] = [LUNCH_RULE, DINNER_RULE];
 
 // ---------------------------------------------------------------------------
-// Seed bookings helpers
-// ---------------------------------------------------------------------------
-
-const tomorrow = getNextServiceDay(1);
-const dayAfter = getNextServiceDay(2);
-const day3 = getNextServiceDay(3);
-
-// ---------------------------------------------------------------------------
 // Resource pool: 8× 2-top, 5× 4-top, 2× 8-top
 // ---------------------------------------------------------------------------
 
-function makeTableBookings(tableId: string): BookingInput[] {
+function makeTableBookings(tableId: string, now: Date): BookingInput[] {
+  const [tomorrow, dayAfter, day3] = nextDatesOn(3, OPEN_DAYS, now);
   const bookingMap: Record<string, BookingInput[]> = {
     // 2-tops: a few at lunch, some at dinner
     "t2-01": [
@@ -157,77 +150,74 @@ function makeTableBookings(tableId: string): BookingInput[] {
   return bookingMap[tableId] ?? [];
 }
 
-// Build the full resource pool
-const RESOURCE_POOL: ResourceInput[] = [
-  // 8× 2-top tables
-  ...Array.from({ length: 8 }, (_, i) => {
-    const id = `t2-0${i + 1}`;
-    return {
-      id,
-      name: `Table ${i + 1} (2-top)`,
-      type: "2-top",
-      capacity: 2,
-      isActive: true,
-      rules: TABLE_RULES,
-      overrides: [],
-      bookings: makeTableBookings(id),
-    } satisfies ResourceInput;
-  }),
-  // 5× 4-top tables
-  ...Array.from({ length: 5 }, (_, i) => {
-    const id = `t4-0${i + 1}`;
-    return {
-      id,
-      name: `Table ${i + 9} (4-top)`,
-      type: "4-top",
-      capacity: 4,
-      isActive: true,
-      rules: TABLE_RULES,
-      overrides: [],
-      bookings: makeTableBookings(id),
-    } satisfies ResourceInput;
-  }),
-  // 2× 8-top tables
-  ...Array.from({ length: 2 }, (_, i) => {
-    const id = `t8-0${i + 1}`;
-    return {
-      id,
-      name: `Table ${i + 14} (8-top)`,
-      type: "8-top",
-      capacity: 8,
-      isActive: true,
-      rules: TABLE_RULES,
-      overrides: [],
-      bookings: makeTableBookings(id),
-    } satisfies ResourceInput;
-  }),
-];
-
 // ---------------------------------------------------------------------------
 // Public exports
 // ---------------------------------------------------------------------------
 
 /**
- * Return the full restaurant resource pool (all 15 tables).
- * Returns a shallow copy to prevent mutation of the module-level array.
+ * Build the full restaurant resource pool (all 15 tables).
+ *
+ * Computed per call so the sample bookings stay relative to today on a
+ * long-running server.
+ *
+ * @param now - Reference instant
  */
-export function getResourcePool(): ResourceInput[] {
-  return [...RESOURCE_POOL];
-}
-
-/**
- * Return all bookings across the resource pool as flat `BookingInput[]`.
- * Used by `getResourcePoolSummary` which needs a unified booking list.
- */
-export function getRestaurantBookingsAsInput(): BookingInput[] {
-  return RESOURCE_POOL.flatMap((r) => r.bookings);
+export function getResourcePool(now: Date = new Date()): ResourceInput[] {
+  return [
+    // 8× 2-top tables
+    ...Array.from({ length: 8 }, (_, i) => {
+      const id = `t2-0${i + 1}`;
+      return {
+        id,
+        name: `Table ${i + 1} (2-top)`,
+        type: "2-top",
+        capacity: 2,
+        isActive: true,
+        rules: TABLE_RULES,
+        overrides: [],
+        bookings: makeTableBookings(id, now),
+      } satisfies ResourceInput;
+    }),
+    // 5× 4-top tables
+    ...Array.from({ length: 5 }, (_, i) => {
+      const id = `t4-0${i + 1}`;
+      return {
+        id,
+        name: `Table ${i + 9} (4-top)`,
+        type: "4-top",
+        capacity: 4,
+        isActive: true,
+        rules: TABLE_RULES,
+        overrides: [],
+        bookings: makeTableBookings(id, now),
+      } satisfies ResourceInput;
+    }),
+    // 2× 8-top tables
+    ...Array.from({ length: 2 }, (_, i) => {
+      const id = `t8-0${i + 1}`;
+      return {
+        id,
+        name: `Table ${i + 14} (8-top)`,
+        type: "8-top",
+        capacity: 8,
+        isActive: true,
+        rules: TABLE_RULES,
+        overrides: [],
+        bookings: makeTableBookings(id, now),
+      } satisfies ResourceInput;
+    }),
+  ];
 }
 
 /**
  * Return per-table booking counts for `round_robin` strategy.
+ *
+ * @param pool - Resource pool to count bookings in
  */
-export function getResourceBookingCounts(): { resourceId: string; bookingCount: number }[] {
-  return RESOURCE_POOL.map((r) => ({
+export function getResourceBookingCounts(
+  pool: ResourceInput[],
+): { resourceId: string; bookingCount: number }[] {
+  return pool.map((r) => ({
     resourceId: r.id,
     bookingCount: r.bookings.filter(
       (b) => b.status !== "cancelled" && b.status !== "rejected",

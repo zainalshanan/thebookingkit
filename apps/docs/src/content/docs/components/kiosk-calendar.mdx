@@ -1,14 +1,17 @@
 ---
 title: KioskCalendar
-description: Full-screen interactive calendar for admin and reception use with day/week views, drag-and-drop rescheduling, and off-hours dimming.
+description: Full-screen interactive calendar for admin and reception use with day, 3-day, and week views, drag-and-drop rescheduling, and off-hours dimming.
 ---
 
-Full-screen interactive calendar for admin and reception staff to manage bookings across multiple providers or resources. Supports day and week views with drag-and-drop rescheduling, resource reassignment, per-resource off-hours dimming, and customizable color coding.
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../../registry/ui/src/components/kiosk-calendar.tsx?raw';
+
+Full-screen interactive calendar for admin and reception staff to manage bookings across multiple providers or resources. Supports day, 3-day, and week views with drag-and-drop rescheduling, resource reassignment, per-resource off-hours dimming, and customizable color coding.
 
 ## Install
 
 ```bash
-npx thebookingkit add kiosk-calendar
+npx @thebookingkit/cli add kiosk-calendar
 ```
 
 ## Usage
@@ -19,7 +22,7 @@ import {
   type KioskEvent,
   type KioskResource,
   type KioskScheduleEntry,
-} from "@/components/kiosk-calendar";
+} from "@/components/thebookingkit/kiosk-calendar";
 import { useState } from "react";
 
 const resources: KioskResource[] = [
@@ -57,10 +60,20 @@ export default function ClinicDashboard() {
     newEnd: Date,
     resourceId?: string | number,
   ) => {
-    await fetch(`/api/bookings/${eventId}/reschedule`, {
+    const res = await fetch(`/api/bookings/${eventId}/reschedule`, {
       method: "POST",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ newStart, newEnd, resourceId }),
     });
+    if (!res.ok) throw new Error("The booking could not be moved.");
+
+    setCalendarEvents((current) =>
+      current.map((event) =>
+        event.id === eventId
+          ? { ...event, startsAt: newStart, endsAt: newEnd, resourceId: resourceId ?? event.resourceId }
+          : event,
+      ),
+    );
   };
 
   const handleSlotDoubleClick = (start: Date, end: Date, resourceId?: string | number) => {
@@ -87,6 +100,79 @@ export default function ClinicDashboard() {
 ## Props
 
 ```typescript
+/** Calendar view: one day, three days from the shown date, or a week */
+export type KioskCalendarView = "day" | "3day" | "week";
+
+/** A resource (provider/room/equipment) shown as a column in day view */
+export interface KioskResource {
+  /** Unique identifier */
+  id: string | number;
+  /** Display label shown in the column header */
+  title: string;
+  /** Whether this resource is off for the day. Grays the column header and prevents drops. */
+  isOff?: boolean;
+}
+
+/** A booking/event for the kiosk calendar */
+export interface KioskEvent {
+  id: string;
+  title: string;
+  customerName: string;
+  customerEmail?: string;
+  customerPhone?: string;
+  startsAt: Date;
+  endsAt: Date;
+  status: BookingStatus;
+  serviceName: string;
+  source: "online" | "walk_in" | "phone" | "admin";
+  notes?: string;
+  /** Price in the currency's smallest unit (cents for USD, whole yen for JPY) */
+  priceCents?: number;
+  /** ISO 4217 currency of `priceCents`. @default "USD" */
+  currency?: string;
+  location?: string;
+  /** Resource ID — determines column placement in day view and filtering in week view */
+  resourceId?: string | number;
+  /** Whether this is a break/block (not a booking) */
+  isBlock?: boolean;
+  blockType?: "break" | "personal" | "meeting" | "closed";
+}
+
+/** Minimal conflict detail for the onConflictDetected callback */
+export interface KioskConflictDetail {
+  bookingId: string;
+  startsAt: Date;
+  endsAt: Date;
+  customerName?: string;
+  type?: string;
+  /** Resource ID for multi-resource conflict filtering */
+  resourceId?: string | number;
+}
+
+/** Staged reschedule state exposed to parent via callback */
+export interface StagedReschedule {
+  eventId: string;
+  originalStart: Date;
+  originalEnd: Date;
+  newStart: Date;
+  newEnd: Date;
+  resourceId?: string | number;
+}
+
+/** Color coding mode */
+export type KioskColorMode = "status" | "event_type" | "source";
+
+/** Per-resource working-hours entry for slot styling */
+export interface KioskScheduleEntry {
+  /** Whether the resource is completely off for the day */
+  isOff: boolean;
+  /** Working hours start in "HH:MM" format */
+  startTime: string;
+  /** Working hours end in "HH:MM" format */
+  endTime: string;
+}
+
+/** Props for the KioskCalendar component */
 export interface KioskCalendarProps {
   /** Events to display */
   events: KioskEvent[];
@@ -95,30 +181,45 @@ export interface KioskCalendarProps {
    *
    * - **Day view**: all resources render as side-by-side columns for one day.
    *   Drag-and-drop between columns reassigns the resource.
-   * - **Week view**: a resource picker appears in the toolbar so the user
-   *   can view one resource's schedule across 7 days.
+   * - **3-day and week view**: a resource picker appears in the toolbar so the
+   *   user can view one resource's schedule across those days.
    * - **Solo mode**: omit this prop (or pass a single resource) and the
    *   calendar renders a standard single-column timeline — no picker,
    *   no resource headers.
    */
   resources?: KioskResource[];
-  /** Default view */
-  defaultView?: "day" | "week";
+  /** Default view: `defaultView` of the kiosk settings */
+  defaultView?: KioskCalendarView;
   /** Color coding mode */
   colorMode?: KioskColorMode;
-  /** Fields to show on compact event blocks */
+  /**
+   * Fields to show on compact event blocks. Customer and service name are shown
+   * unless set to `false`, the others only when set to `true`. Takes `fields`
+   * from KioskSettingsPanel and `compactFields` from the kiosk settings in core.
+   */
   showFields?: {
     customerName?: boolean;
+    customerEmail?: boolean;
+    customerPhone?: boolean;
     serviceName?: boolean;
     status?: boolean;
+    /** Same as `status`, as the kiosk settings call it */
+    bookingStatus?: boolean;
     price?: boolean;
+    location?: boolean;
     notes?: boolean;
   };
+  /**
+   * How much of `showFields` fits on a block: `"compact"` at most customer and
+   * service name, `"standard"` also the status, `"detailed"` everything.
+   * @default "detailed"
+   */
+  blockDensity?: "compact" | "standard" | "detailed";
   /** Start hour for the time grid (0–23). @default 6 */
   dayStartHour?: number;
-  /** End hour for the time grid (0–23). @default 22 */
+  /** End hour for the time grid (1–24, 24 = midnight). @default 22 */
   dayEndHour?: number;
-  /** Slot height in pixels (controls vertical zoom). @default 48 */
+  /** Height of one hour in pixels (controls vertical zoom). @default 48 */
   slotHeight?: number;
   /**
    * First day of the week for the week view grid.
@@ -132,6 +233,7 @@ export interface KioskCalendarProps {
   /**
    * Called when a booking is dragged to a new time (or a new resource column).
    * `resourceId` is the target resource when dragging between columns in day view.
+   * Only used when `rescheduleMode` is `false` (default).
    */
   onEventDrop?: (eventId: string, newStart: Date, newEnd: Date, resourceId?: string | number) => Promise<void>;
   /** Called when a booking is resized */
@@ -145,51 +247,78 @@ export interface KioskCalendarProps {
   resizable?: boolean;
   /** Per-resource schedule map for dimming off-hours slots. Keyed by resource ID. */
   scheduleMap?: Map<string | number, KioskScheduleEntry>;
+  /**
+   * Controlled date value. When provided the calendar displays this date
+   * instead of its own internal state (controlled/uncontrolled pattern).
+   */
+  date?: Date;
+  /**
+   * Called whenever the calendar navigates to a new date (prev/next/today
+   * buttons or keyboard arrows). When a controlled `date` prop is supplied
+   * the parent is responsible for updating the value via this callback.
+   */
+  onDateChange?: (date: Date) => void;
+
+  // ── Two-Phase Reschedule (WP3) ──
+
+  /**
+   * When `true`, drag-and-drop enters a staged confirmation flow instead of
+   * calling `onEventDrop` directly. The event visually moves to the new
+   * position and a confirmation banner appears. @default false
+   */
+  rescheduleMode?: boolean;
+  /**
+   * Called when user drops an event in reschedule mode. The parent may
+   * store the staged intent but should NOT commit the change yet.
+   */
+  onRescheduleStage?: (staged: StagedReschedule) => void;
+  /**
+   * Called when user confirms the staged reschedule from the banner.
+   * Throw to snap the booking back; the error's message is shown.
+   */
+  onRescheduleConfirm?: (staged: StagedReschedule, force?: boolean) => Promise<void>;
+  /** Called when user cancels the staged reschedule */
+  onRescheduleCancel?: () => void;
+
+  // ── Conflict Detection (WP4) ──
+
+  /**
+   * Called instead of `onRescheduleConfirm` when conflicts are detected.
+   * The parent renders a toast/dialog and calls `onForceOverride` or `onCancel`.
+   */
+  onConflictDetected?: (
+    conflicts: KioskConflictDetail[],
+    onForceOverride: () => void,
+    onCancel: () => void,
+  ) => void;
+  /**
+   * Bookings used for client-side conflict detection before confirming a
+   * reschedule. When omitted, conflict checking is skipped (server handles it).
+   */
+  existingBookings?: KioskConflictDetail[];
+
+  // ── Auto-Refresh (WP5) ──
+
+  /** Auto-refresh interval in milliseconds. 0 = disabled. @default 0 */
+  refreshInterval?: number;
+  /** Called by the auto-refresh interval. Parent fetches fresh data. */
+  onRefresh?: () => Promise<void>;
+  /** Called when the calendar's idle state changes. `true` = safe to refresh. */
+  onIdleChange?: (isIdle: boolean) => void;
+
+  // ── Mobile (WP3) ──
+
+  /**
+   * Force all time slots to be selectable (clickable) regardless of event
+   * status. Used for mobile tap-to-slot reschedule. @default false
+   */
+  forceSelectable?: boolean;
+
   /** Additional CSS class name */
   className?: string;
   /** Inline styles */
   style?: React.CSSProperties;
 }
-
-export interface KioskEvent {
-  id: string;
-  title: string;
-  customerName: string;
-  customerEmail?: string;
-  customerPhone?: string;
-  startsAt: Date;
-  endsAt: Date;
-  status: BookingStatus;
-  serviceName: string;
-  source: "online" | "walk_in" | "phone" | "admin";
-  notes?: string;
-  priceCents?: number;
-  location?: string;
-  /** Resource ID — determines column placement in day view and filtering in week view */
-  resourceId?: string | number;
-  /** Whether this is a break/block (not a booking) */
-  isBlock?: boolean;
-  blockType?: "break" | "personal" | "meeting" | "closed";
-}
-
-export interface KioskResource {
-  /** Unique identifier */
-  id: string | number;
-  /** Display label shown in the column header */
-  title: string;
-}
-
-/** Per-resource working-hours entry for slot styling */
-export interface KioskScheduleEntry {
-  /** Whether the resource is completely off for the day */
-  isOff: boolean;
-  /** Working hours start in "HH:MM" format */
-  startTime: string;
-  /** Working hours end in "HH:MM" format */
-  endTime: string;
-}
-
-export type KioskColorMode = "status" | "event_type" | "source";
 ```
 
 ## CSS Classes
@@ -201,14 +330,19 @@ The component applies the following classes for styling:
 | `tbk-kiosk-slot` | Every time slot cell | Base class for all slots |
 | `tbk-slot-off` | Off-hours slot cells | Added when a slot falls outside the resource's working hours (via `scheduleMap`) or the resource is off for the day |
 | `tbk-kiosk-calendar` | Root container | Main wrapper |
-| `tbk-view-day` / `tbk-view-week` | Root container | Current view mode |
+| `tbk-view-day` / `tbk-view-3day` / `tbk-view-week` | Root container | Current view mode |
 
-Style off-hours slots in your CSS:
+The component imports `kiosk-calendar.css`, which the CLI installs next to it and which already dims off-hours slots. Change the look by overriding its `--tbk-*` variables. Pass a class of your own, such as `className="clinic-calendar"`, so that your rule wins:
 
 ```css
-.tbk-slot-off {
-  background-color: #f8fafc;
-  opacity: 0.5;
-  pointer-events: none;
+.tbk-kiosk-calendar.clinic-calendar {
+  --tbk-slot-off-bg: #f8fafc;
+  --tbk-slot-off-opacity: 0.6;
 }
 ```
+
+Pass `className="tbk-dark"` for the dark theme.
+
+## Source
+
+<Code code={source} lang="tsx" title="kiosk-calendar.tsx" />

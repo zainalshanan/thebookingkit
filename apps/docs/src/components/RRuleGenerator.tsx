@@ -8,57 +8,24 @@
  */
 
 import { useState, useCallback, useMemo, useEffect } from "react";
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-const DAYS_OF_WEEK = [
-  { value: "MO", label: "Mon" },
-  { value: "TU", label: "Tue" },
-  { value: "WE", label: "Wed" },
-  { value: "TH", label: "Thu" },
-  { value: "FR", label: "Fri" },
-  { value: "SA", label: "Sat" },
-  { value: "SU", label: "Sun" },
-] as const;
-
-type DayValue = (typeof DAYS_OF_WEEK)[number]["value"];
-
-const FREQUENCIES = ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"] as const;
-type Frequency = (typeof FREQUENCIES)[number];
-
-const MONTHS = [
-  { value: 1, label: "January" },
-  { value: 2, label: "February" },
-  { value: 3, label: "March" },
-  { value: 4, label: "April" },
-  { value: 5, label: "May" },
-  { value: 6, label: "June" },
-  { value: 7, label: "July" },
-  { value: 8, label: "August" },
-  { value: 9, label: "September" },
-  { value: 10, label: "October" },
-  { value: 11, label: "November" },
-  { value: 12, label: "December" },
-] as const;
-
-const TIMEZONES = [
-  "America/New_York",
-  "America/Chicago",
-  "America/Denver",
-  "America/Los_Angeles",
-  "Europe/London",
-  "Europe/Paris",
-  "Europe/Berlin",
-  "Asia/Tokyo",
-  "Asia/Shanghai",
-  "Australia/Sydney",
-  "Pacific/Auckland",
-  "UTC",
-] as const;
-
-type Timezone = (typeof TIMEZONES)[number];
+import {
+  buildDescription,
+  buildRRule,
+  DAYS_OF_WEEK,
+  DEFAULT_STATE,
+  formatTime,
+  FREQUENCIES,
+  getNextOccurrences,
+  invalidExcludedDates,
+  localToday,
+  MONTHS,
+  needsStartDate,
+  TIMEZONES,
+  type DayValue,
+  type Frequency,
+  type GeneratorState,
+  type Timezone,
+} from "./rrule-builder";
 
 // ---------------------------------------------------------------------------
 // Preset templates
@@ -147,330 +114,20 @@ const PRESETS: Record<string, Preset> = {
 };
 
 // ---------------------------------------------------------------------------
-// State shape
-// ---------------------------------------------------------------------------
-
-interface GeneratorState {
-  preset: string;
-  frequency: Frequency;
-  days: DayValue[];
-  interval: number;
-  startTime: string;
-  endTime: string;
-  timezone: Timezone;
-  count: string;
-  until: string;
-  byMonthDay: string;
-  byMonth: string;
-  exdate: string;
-  showAdvanced: boolean;
-}
-
-const DEFAULT_STATE: GeneratorState = {
-  preset: "business-hours",
-  frequency: "WEEKLY",
-  days: ["MO", "TU", "WE", "TH", "FR"],
-  interval: 1,
-  startTime: "09:00",
-  endTime: "17:00",
-  timezone: "America/New_York",
-  count: "",
-  until: "",
-  byMonthDay: "",
-  byMonth: "",
-  exdate: "",
-  showAdvanced: false,
-};
-
-// ---------------------------------------------------------------------------
-// RRULE builder
-// ---------------------------------------------------------------------------
-
-function buildRRule(state: GeneratorState): string {
-  // Build parts in iCalendar recommended order: FREQ first, then modifiers
-  const parts: string[] = [`FREQ=${state.frequency}`];
-
-  if (state.interval > 1) {
-    parts.push(`INTERVAL=${state.interval}`);
-  }
-
-  if (state.frequency === "WEEKLY" && state.days.length > 0) {
-    parts.push(`BYDAY=${state.days.join(",")}`);
-  }
-
-  if (state.frequency === "MONTHLY") {
-    if (state.byMonthDay.trim()) {
-      parts.push(`BYMONTHDAY=${state.byMonthDay.trim()}`);
-    } else if (state.days.length > 0) {
-      // e.g. "1MO" = first Monday of the month
-      parts.push(`BYDAY=1${state.days[0]}`);
-    }
-  }
-
-  if (state.frequency === "YEARLY") {
-    if (state.byMonth.trim()) parts.push(`BYMONTH=${state.byMonth.trim()}`);
-    if (state.byMonthDay.trim()) parts.push(`BYMONTHDAY=${state.byMonthDay.trim()}`);
-  }
-
-  // COUNT and UNTIL are mutually exclusive; COUNT wins if both are set
-  if (state.count.trim() && !state.until.trim()) {
-    const n = parseInt(state.count, 10);
-    if (!isNaN(n) && n > 0) parts.push(`COUNT=${n}`);
-  } else if (state.until.trim() && !state.count.trim()) {
-    const d = new Date(state.until + "T00:00:00");
-    if (!isNaN(d.getTime())) {
-      const y = d.getUTCFullYear().toString();
-      const mo = (d.getUTCMonth() + 1).toString().padStart(2, "0");
-      const da = d.getUTCDate().toString().padStart(2, "0");
-      parts.push(`UNTIL=${y}${mo}${da}T000000Z`);
-    }
-  }
-
-  let rrule = parts.join(";");
-
-  // EXDATE is a separate iCalendar line, not a RRULE parameter
-  if (state.exdate.trim()) {
-    rrule += `\nEXDATE:${state.exdate.trim()}`;
-  }
-
-  return rrule;
-}
-
-// ---------------------------------------------------------------------------
-// Human-readable description
-// ---------------------------------------------------------------------------
-
-function buildDescription(state: GeneratorState): string {
-  const dayOrder: DayValue[] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
-  const dayNames: Record<DayValue, string> = {
-    MO: "Monday",
-    TU: "Tuesday",
-    WE: "Wednesday",
-    TH: "Thursday",
-    FR: "Friday",
-    SA: "Saturday",
-    SU: "Sunday",
-  };
-
-  const sortedDays = [...state.days].sort(
-    (a, b) => dayOrder.indexOf(a) - dayOrder.indexOf(b)
-  );
-
-  function formatTime(t: string): string {
-    const [hStr, mStr] = t.split(":");
-    const h = parseInt(hStr, 10);
-    const m = parseInt(mStr, 10);
-    const suffix = h >= 12 ? "PM" : "AM";
-    const h12 = h === 0 ? 12 : h > 12 ? h - 12 : h;
-    return m === 0 ? `${h12}:00 ${suffix}` : `${h12}:${mStr} ${suffix}`;
-  }
-
-  function joinDays(days: string[]): string {
-    if (days.length === 0) return "no days";
-    if (days.length === 1) return days[0];
-    if (days.length === 2) return `${days[0]} and ${days[1]}`;
-    const last = days[days.length - 1];
-    return `${days.slice(0, -1).join(", ")}, and ${last}`;
-  }
-
-  const startFmt = formatTime(state.startTime);
-  const endFmt = formatTime(state.endTime);
-  const timeRange = `from ${startFmt} to ${endFmt}`;
-  const intervalStr = state.interval > 1 ? ` ${state.interval}` : "";
-
-  let base = "";
-
-  switch (state.frequency) {
-    case "DAILY":
-      base = `Every${intervalStr} day`;
-      break;
-    case "WEEKLY": {
-      const names = sortedDays.map((d) => dayNames[d]);
-      base =
-        state.interval > 1
-          ? `Every ${state.interval} weeks on ${joinDays(names)}`
-          : `Every week on ${joinDays(names)}`;
-      break;
-    }
-    case "MONTHLY": {
-      if (state.byMonthDay.trim()) {
-        base = `Every${intervalStr} month on day ${state.byMonthDay.trim()}`;
-      } else if (sortedDays.length > 0) {
-        base = `Every${intervalStr} month on the first ${dayNames[sortedDays[0]]}`;
-      } else {
-        base = `Every${intervalStr} month`;
-      }
-      break;
-    }
-    case "YEARLY": {
-      const monthName = state.byMonth
-        ? MONTHS.find((m) => m.value === parseInt(state.byMonth, 10))?.label ?? ""
-        : "";
-      const dayPart = state.byMonthDay ? ` on day ${state.byMonthDay}` : "";
-      base = monthName
-        ? `Every${intervalStr} year in ${monthName}${dayPart}`
-        : `Every${intervalStr} year`;
-      break;
-    }
-  }
-
-  let suffix = "";
-  if (state.count.trim()) {
-    const n = parseInt(state.count, 10);
-    if (!isNaN(n)) suffix = `, ending after ${n} occurrence${n !== 1 ? "s" : ""}`;
-  } else if (state.until.trim()) {
-    suffix = `, until ${state.until}`;
-  }
-
-  return `${base}, ${timeRange}${suffix}.`;
-}
-
-// ---------------------------------------------------------------------------
-// Occurrence preview
-// ---------------------------------------------------------------------------
-
-/**
- * Generates the next N occurrence dates purely from the RRULE parameters
- * without requiring the `rrule` npm package. Handles DAILY, WEEKLY, MONTHLY,
- * YEARLY with BYDAY, BYMONTHDAY, COUNT, and UNTIL.
- */
-function getNextOccurrences(state: GeneratorState, count = 5): Date[] {
-  const results: Date[] = [];
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-
-  const startH = parseInt(state.startTime.split(":")[0], 10);
-  const startM = parseInt(state.startTime.split(":")[1], 10);
-
-  const dayOrder: DayValue[] = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
-
-  const selectedDayIndexes = state.days.map((d) => dayOrder.indexOf(d));
-
-  let maxCount = state.count.trim() ? parseInt(state.count, 10) : Infinity;
-  if (isNaN(maxCount) || maxCount <= 0) maxCount = Infinity;
-
-  let untilDate: Date | null = null;
-  if (state.until.trim()) {
-    untilDate = new Date(state.until + "T23:59:59");
-  }
-
-  const limitDate = new Date(today);
-  limitDate.setFullYear(limitDate.getFullYear() + 2);
-
-  // We iterate day-by-day for WEEKLY/DAILY, month-by-month for MONTHLY/YEARLY
-  const cursor = new Date(today);
-  let iterations = 0;
-  const maxIterations = 800;
-
-  while (results.length < count && iterations < maxIterations) {
-    iterations++;
-
-    let matches = false;
-
-    switch (state.frequency) {
-      case "DAILY": {
-        // Every interval days
-        const diff = Math.floor(
-          (cursor.getTime() - today.getTime()) / 86400000
-        );
-        if (diff % state.interval === 0) matches = true;
-        break;
-      }
-      case "WEEKLY": {
-        const weekDiff = Math.floor(
-          (cursor.getTime() - today.getTime()) / (7 * 86400000)
-        );
-        const dayOfWeek = cursor.getDay(); // 0=Sun
-        if (
-          weekDiff % state.interval === 0 &&
-          selectedDayIndexes.includes(dayOfWeek)
-        ) {
-          matches = true;
-        }
-        break;
-      }
-      case "MONTHLY": {
-        const startDate = new Date(today);
-        const monthDiff =
-          (cursor.getFullYear() - startDate.getFullYear()) * 12 +
-          (cursor.getMonth() - startDate.getMonth());
-
-        if (monthDiff % state.interval === 0) {
-          if (state.byMonthDay.trim()) {
-            const dom = parseInt(state.byMonthDay.trim(), 10);
-            if (cursor.getDate() === dom) matches = true;
-          } else if (state.days.length > 0) {
-            // First occurrence of the specified day in the month
-            const targetDayOfWeek = dayOrder.indexOf(state.days[0]);
-            const firstOfMonth = new Date(
-              cursor.getFullYear(),
-              cursor.getMonth(),
-              1
-            );
-            const firstOccurrence = new Date(firstOfMonth);
-            while (firstOccurrence.getDay() !== targetDayOfWeek) {
-              firstOccurrence.setDate(firstOccurrence.getDate() + 1);
-            }
-            if (cursor.getDate() === firstOccurrence.getDate()) matches = true;
-          }
-        }
-        break;
-      }
-      case "YEARLY": {
-        const yearDiff = cursor.getFullYear() - today.getFullYear();
-        if (yearDiff % state.interval === 0) {
-          if (state.byMonth.trim()) {
-            const targetMonth = parseInt(state.byMonth.trim(), 10) - 1;
-            if (cursor.getMonth() === targetMonth) {
-              if (state.byMonthDay.trim()) {
-                const dom = parseInt(state.byMonthDay.trim(), 10);
-                if (cursor.getDate() === dom) matches = true;
-              } else {
-                if (cursor.getDate() === 1) matches = true;
-              }
-            }
-          } else {
-            if (
-              cursor.getMonth() === today.getMonth() &&
-              cursor.getDate() === today.getDate()
-            ) {
-              matches = true;
-            }
-          }
-        }
-        break;
-      }
-    }
-
-    if (matches) {
-      const occurrence = new Date(cursor);
-      occurrence.setHours(startH, startM, 0, 0);
-
-      if (untilDate && occurrence > untilDate) break;
-      if (occurrence > limitDate) break;
-
-      results.push(occurrence);
-      if (results.length >= (isFinite(maxCount) ? Math.min(maxCount, count) : count)) break;
-    }
-
-    cursor.setDate(cursor.getDate() + 1);
-  }
-
-  return results;
-}
-
-// ---------------------------------------------------------------------------
 // Copy-to-clipboard hook
 // ---------------------------------------------------------------------------
 
 function useCopyButton(): [string | null, (text: string, id: string) => void] {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const copy = useCallback((text: string, id: string) => {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopiedId(id);
-      setTimeout(() => setCopiedId(null), 2000);
-    });
+  const copy = useCallback(async (text: string, id: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      return; // Refused, or no clipboard outside https
+    }
+    setCopiedId(id);
+    setTimeout(() => setCopiedId(null), 2000);
   }, []);
 
   return [copiedId, copy];
@@ -789,10 +446,19 @@ export default function RRuleGenerator() {
     }
   }, []);
 
+  // The page is prerendered, so today's date is only known in the browser
+  const [today, setToday] = useState<string | null>(null);
+  useEffect(() => setToday(localToday()), []);
+
   // Derived outputs
-  const rruleString = useMemo(() => buildRRule(state), [state]);
-  const description = useMemo(() => buildDescription(state), [state]);
-  const occurrences = useMemo(() => getNextOccurrences(state, 5), [state]);
+  const startDate = state.startDate || today || "";
+  const rruleString = useMemo(() => buildRRule(state, startDate), [state, startDate]);
+  const description = useMemo(() => buildDescription(state, startDate), [state, startDate]);
+  const occurrences = useMemo(
+    () => (today ? getNextOccurrences(state, today, 5) : null),
+    [state, today],
+  );
+  const invalidExdates = invalidExcludedDates(state);
 
   const availabilityRuleInput = useMemo(() => {
     const lines: string[] = ["{"];
@@ -804,25 +470,15 @@ export default function RRuleGenerator() {
     return lines.join("\n");
   }, [rruleString, state.startTime, state.endTime, state.timezone]);
 
-  function formatOccurrence(d: Date): string {
-    const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const months = [
-      "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    const h = d.getHours();
-    const m = d.getMinutes();
-    const suffix = h >= 12 ? "PM" : "AM";
-    const h12 = h === 0 ? 12 : h > 12 ? h - 12 : h;
-    const startStr = `${h12}:${m.toString().padStart(2, "0")} ${suffix}`;
-
-    const endH = parseInt(state.endTime.split(":")[0], 10);
-    const endM = parseInt(state.endTime.split(":")[1], 10);
-    const endSuffix = endH >= 12 ? "PM" : "AM";
-    const endH12 = endH === 0 ? 12 : endH > 12 ? endH - 12 : endH;
-    const endStr = `${endH12}:${endM.toString().padStart(2, "0")} ${endSuffix}`;
-
-    return `${weekdays[d.getDay()]}, ${months[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()} (${startStr} – ${endStr})`;
+  function formatOccurrence(date: string): string {
+    const label = new Date(`${date}T00:00:00Z`).toLocaleDateString("en-US", {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      timeZone: "UTC",
+    });
+    return `${label} (${formatTime(state.startTime)} – ${formatTime(state.endTime)})`;
   }
 
   // Handlers
@@ -842,6 +498,7 @@ export default function RRuleGenerator() {
       count: p.count ?? "",
       until: p.until ?? "",
       exdate: p.exdate ?? "",
+      startDate: "",
     }));
   }
 
@@ -940,6 +597,23 @@ export default function RRuleGenerator() {
           </div>
         </div>
 
+        {needsStartDate(state) && (
+          <div className="rrule-gen__section">
+            <label className="rrule-gen__label" htmlFor="rg-startdate">
+              Starts On (INTERVAL and COUNT count from this date)
+            </label>
+            <input
+              id="rg-startdate"
+              type="date"
+              className="rrule-gen__input"
+              value={startDate}
+              onChange={(e) =>
+                setState((s) => ({ ...s, startDate: e.target.value, preset: "custom" }))
+              }
+            />
+          </div>
+        )}
+
         {/* Day selector — only for WEEKLY and MONTHLY */}
         {(state.frequency === "WEEKLY" || state.frequency === "MONTHLY") && (
           <div className="rrule-gen__section">
@@ -1004,6 +678,10 @@ export default function RRuleGenerator() {
             />
           </div>
         </div>
+
+        {(!state.startTime || !state.endTime) && (
+          <p className="rrule-gen__warning">Set both a start and an end time.</p>
+        )}
 
         <div className="rrule-gen__section">
           <label className="rrule-gen__label" htmlFor="rg-tz">
@@ -1095,9 +773,11 @@ export default function RRuleGenerator() {
                     placeholder="e.g. 15"
                     className="rrule-gen__input"
                     value={state.byMonthDay}
-                    onChange={(e) =>
-                      setState((s) => ({ ...s, byMonthDay: e.target.value, preset: "custom" }))
-                    }
+                    onChange={(e) => {
+                      const day = parseInt(e.target.value, 10);
+                      const byMonthDay = isNaN(day) ? "" : String(Math.min(31, Math.max(1, day)));
+                      setState((s) => ({ ...s, byMonthDay, preset: "custom" }));
+                    }}
                   />
                 </div>
               )}
@@ -1110,12 +790,11 @@ export default function RRuleGenerator() {
                   <select
                     id="rg-bymonth"
                     className="rrule-gen__select"
-                    value={state.byMonth}
+                    value={state.byMonth || "1"}
                     onChange={(e) =>
                       setState((s) => ({ ...s, byMonth: e.target.value, preset: "custom" }))
                     }
                   >
-                    <option value="">— Any month —</option>
                     {MONTHS.map((m) => (
                       <option key={m.value} value={m.value}>
                         {m.label}
@@ -1139,6 +818,11 @@ export default function RRuleGenerator() {
                     setState((s) => ({ ...s, exdate: e.target.value, preset: "custom" }))
                   }
                 />
+                {invalidExdates.length > 0 && (
+                  <p className="rrule-gen__warning">
+                    Not a valid date: {invalidExdates.join(", ")}. Use YYYYMMDDT000000Z.
+                  </p>
+                )}
               </div>
             </div>
           )}
@@ -1188,14 +872,14 @@ export default function RRuleGenerator() {
           <div className="rrule-gen__output-header">
             <span className="rrule-gen__output-label">Next 5 Occurrences</span>
           </div>
-          {occurrences.length === 0 ? (
+          {occurrences === null ? null : occurrences.length === 0 ? (
             <p className="rrule-gen__empty">
               No upcoming occurrences found — check your settings.
             </p>
           ) : (
             <ul className="rrule-gen__occurrences" aria-label="Next 5 occurrences">
-              {occurrences.map((d, i) => (
-                <li key={i} className="rrule-gen__occurrence">
+              {occurrences.map((d) => (
+                <li key={d} className="rrule-gen__occurrence">
                   {formatOccurrence(d)}
                 </li>
               ))}

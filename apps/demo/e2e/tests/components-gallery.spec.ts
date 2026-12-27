@@ -14,15 +14,14 @@ test.describe("UI Component Library Section", () => {
   test("all component categories are displayed", async ({ page }) => {
     const categories = [
       "Booking Flow",
-      "Service Selection",
-      "Team & Providers",
       "Admin & Dashboard",
-      "Queue & Walk-In",
-      "Utilities",
+      "Walk-In & Queue",
+      "Kiosk",
+      "Payments, Routing & Teams",
     ];
 
     for (const cat of categories) {
-      await expect(page.locator(`#components :has-text("${cat}")`).first()).toBeVisible();
+      await expect(page.locator("#components .component-category-label", { hasText: cat })).toBeVisible();
     }
   });
 

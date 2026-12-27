@@ -158,13 +158,13 @@ function computeCollectiveSlots(
 
   const collectiveSlots: TeamSlot[] = [];
 
+  // Every slot has the same duration, so the start identifies it
+  const startsByMember = members.map(
+    (m) => new Set(memberSlots.get(m.userId)?.map((s) => s.startTime)),
+  );
+
   for (const slot of baseSlots) {
-    const allAvailable = members.every((m) => {
-      const slots = memberSlots.get(m.userId) ?? [];
-      return slots.some(
-        (s) => s.startTime === slot.startTime && s.endTime === slot.endTime,
-      );
-    });
+    const allAvailable = startsByMember.every((starts) => starts.has(slot.startTime));
 
     if (allAvailable) {
       collectiveSlots.push({
@@ -254,7 +254,12 @@ export function assignHost(
   // 2. Sort by priority (ascending = higher priority first)
   const sorted = [...eligible].sort((a, b) => a.priority - b.priority);
   const highestPriority = sorted[0].priority;
-  const samePriority = sorted.filter((m) => m.priority === highestPriority);
+  let samePriority = sorted.filter((m) => m.priority === highestPriority);
+
+  // A weight of 0 means "no share": such members are only picked when nobody
+  // else at their priority is available
+  const weighted = samePriority.filter((m) => m.weight > 0);
+  if (weighted.length > 0) samePriority = weighted;
 
   if (samePriority.length === 1) {
     return {
@@ -280,7 +285,9 @@ export function assignHost(
 
   for (const member of samePriority) {
     const actual = countMap.get(member.userId) ?? 0;
-    const targetRatio = member.weight / totalWeight;
+    // Everyone at weight 0 shares equally
+    const targetRatio =
+      weighted.length > 0 ? member.weight / totalWeight : 1 / samePriority.length;
     const expectedBookings = totalBookings * targetRatio;
     const deficit = expectedBookings - actual;
 

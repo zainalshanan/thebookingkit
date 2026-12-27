@@ -343,7 +343,7 @@ describe("refundDeposit", () => {
     expect(result.feeCents).toBe(1250);
     expect(stripe.refunds.create).toHaveBeenCalledWith(
       { payment_intent: "pi_dep_1", amount: 1250 },
-      { stripeAccount: "acct_provider" },
+      { stripeAccount: "acct_provider", idempotencyKey: `refund-deposit:pi_dep_1:${bookingStart.getTime()}` },
     );
   });
 
@@ -366,4 +366,205 @@ describe("refundDeposit", () => {
     expect(result.feeCents).toBe(2500);
     expect(stripe.refunds.create).not.toHaveBeenCalled();
   });
+});
+
+describe("StripePaymentAdapter — refunds and Connect", () => {
+  it("rules out redirect methods when confirming on-session without a return_url", async () => {
+    const stripe = makeStripeMock();
+    const adapter = new StripePaymentAdapter({ stripe });
+    const charge = {
+      amountCents: 1000,
+      currency: "USD",
+      customerId: "cus_1",
+      paymentMethodId: "pm_1",
+      confirm: true,
+    };
+
+    // Stripe rejects confirmation without a return_url unless the payment is
+    // off-session or redirect-based methods are disabled.
+    await adapter.createPaymentIntent(charge);
+    expect(stripe.paymentIntents.create.mock.calls[0][0]).toMatchObject({
+      automatic_payment_methods: { enabled: true, allow_redirects: "never" },
+    });
+
+    await adapter.createPaymentIntent({ ...charge, offSession: true });
+    expect(stripe.paymentIntents.create.mock.calls[1][0]).not.toHaveProperty(
+      "automatic_payment_methods",
+    );
+  });
+
+  it("forwards an idempotency key to refunds.create", async () => {
+    const stripe = makeStripeMock();
+    const adapter = new StripePaymentAdapter({ stripe });
+
+    await adapter.refund("pi_x", 250, undefined, "refund:bk_1");
+
+    expect(stripe.refunds.create).toHaveBeenCalledWith(
+      { payment_intent: "pi_x", amount: 250 },
+      { idempotencyKey: "refund:bk_1" },
+    );
+  });
+
+  it.each([
+    ["succeeded", "succeeded"],
+    ["pending", "pending"],
+    ["requires_action", "pending"],
+    [null, "pending"],
+    ["failed", "failed"],
+    ["canceled", "failed"],
+  ])("maps Stripe refund status %s to %s", async (stripeStatus, expected) => {
+    const stripe = makeStripeMock();
+    stripe.refunds.create = vi
+      .fn()
+      .mockResolvedValue({ id: "re_1", amount: 100, status: stripeStatus });
+    const adapter = new StripePaymentAdapter({ stripe });
+
+    expect((await adapter.refund("pi_x")).status).toBe(expected);
+  });
+
+  it("createConnectAccount returns the new account ID so it can be stored", async () => {
+    const stripe = makeStripeMock();
+    const adapter = new StripePaymentAdapter({ stripe, defaultCountry: "GB" });
+
+    const accountId = await adapter.createConnectAccount();
+    await adapter.createConnectOnboardingUrl({
+      returnUrl: "https://x/return",
+      refreshUrl: "https://x/refresh",
+      connectedAccountId: accountId,
+    });
+
+    expect(accountId).toBe("acct_new");
+    expect(stripe.accounts.create).toHaveBeenCalledTimes(1);
+    expect(stripe.accountLinks.create).toHaveBeenCalledWith(
+      expect.objectContaining({ account: "acct_new" }),
+    );
+  });
+});
+
+describe("refundDeposit — retries and holds", () => {
+  const start = new Date("2026-03-15T14:00:00Z");
+  const policy = [
+    { hoursBefore: 24, feePercentage: 0 },
+    { hoursBefore: 2, feePercentage: 50 },
+    { hoursBefore: 0, feePercentage: 100 },
+  ];
+  const at = (hoursBefore: number) =>
+    new Date(start.getTime() - hoursBefore * 3_600_000);
+
+  /** Stripe mock that applies the documented v1 idempotency rules. */
+  function refundLedger() {
+    const stripe = makeStripeMock();
+    const seen = new Map<string, { params: string; refund: object }>();
+    const ledger = { refunded: 0 };
+    stripe.refunds.create = vi.fn(
+      async (params: { amount: number }, opts?: { idempotencyKey?: string }) => {
+        const key = opts?.idempotencyKey;
+        const prior = key ? seen.get(key) : undefined;
+        if (prior) {
+          if (prior.params !== JSON.stringify(params)) {
+            throw new Error("idempotency_error");
+          }
+          return prior.refund;
+        }
+        ledger.refunded += params.amount;
+        const refund = { id: "re_1", amount: params.amount, status: "succeeded" };
+        if (key) seen.set(key, { params: JSON.stringify(params), refund });
+        return refund;
+      },
+    ) as never;
+    return { adapter: new StripePaymentAdapter({ stripe }), ledger };
+  }
+
+  it("does not refund twice when the cancellation handler is retried", async () => {
+    const { adapter, ledger } = refundLedger();
+    const input = {
+      paymentIntentId: "pi_dep",
+      originalAmountCents: 2500,
+      bookingStartsAt: start,
+      cancelledAt: at(10),
+      policy,
+    };
+
+    await refundDeposit(adapter, input);
+    await refundDeposit(adapter, input);
+
+    expect(ledger.refunded).toBe(1250);
+  });
+
+  it("refunds each booking of a payment that covers several", async () => {
+    const { adapter, ledger } = refundLedger();
+    const input = { paymentIntentId: "pi_series", originalAmountCents: 2500, cancelledAt: at(10), policy };
+    const nextWeek = new Date(start.getTime() + 7 * 24 * 3_600_000);
+
+    // Two sessions of a series, then two seats of the same session
+    await refundDeposit(adapter, { ...input, bookingStartsAt: start });
+    await refundDeposit(adapter, { ...input, bookingStartsAt: nextWeek, cancelledAt: new Date(nextWeek.getTime() - 10 * 3_600_000) });
+    expect(ledger.refunded).toBe(2500);
+
+    for (const bookingId of ["seat-1", "seat-2", "seat-2"]) {
+      await refundDeposit(adapter, { ...input, bookingStartsAt: start, bookingId });
+    }
+    expect(ledger.refunded).toBe(5000);
+  });
+
+  it("does not refund twice when the retry falls into another policy tier", async () => {
+    const { adapter, ledger } = refundLedger();
+    const input = {
+      paymentIntentId: "pi_dep",
+      originalAmountCents: 2500,
+      bookingStartsAt: start,
+      policy: [
+        { hoursBefore: 24, feePercentage: 50 },
+        { hoursBefore: 0, feePercentage: 75 },
+      ],
+    };
+
+    await refundDeposit(adapter, { ...input, cancelledAt: at(24.01) });
+    await expect(
+      refundDeposit(adapter, { ...input, cancelledAt: at(23.99) }),
+    ).rejects.toThrow("idempotency_error");
+
+    expect(ledger.refunded).toBe(1250);
+  });
+
+  it.each([
+    [48, 0, 2500],
+    [10, 1250, 1250],
+    [1, 2500, 0],
+  ])(
+    "settles an uncaptured hold %d h before start: fee %d, released %d",
+    async (hours, feeCents, releasedCents) => {
+      const stripe = makeStripeMock();
+      const adapter = new StripePaymentAdapter({ stripe });
+
+      const result = await refundDeposit(adapter, {
+        paymentIntentId: "pi_hold",
+        originalAmountCents: 2500,
+        bookingStartsAt: start,
+        cancelledAt: at(hours),
+        policy,
+        connectedAccountId: "acct_1",
+        captured: false,
+      });
+
+      // Stripe: an intent in requires_capture "can't be refunded directly".
+      expect(stripe.refunds.create).not.toHaveBeenCalled();
+      if (feeCents === 0) {
+        expect(stripe.paymentIntents.cancel).toHaveBeenCalledWith(
+          "pi_hold",
+          undefined,
+          { stripeAccount: "acct_1" },
+        );
+        expect(stripe.paymentIntents.capture).not.toHaveBeenCalled();
+      } else {
+        expect(stripe.paymentIntents.capture).toHaveBeenCalledWith(
+          "pi_hold",
+          { amount_to_capture: feeCents },
+          { stripeAccount: "acct_1" },
+        );
+        expect(stripe.paymentIntents.cancel).not.toHaveBeenCalled();
+      }
+      expect(result).toEqual({ refundAmountCents: releasedCents, feeCents });
+    },
+  );
 });

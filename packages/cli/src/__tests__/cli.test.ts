@@ -96,6 +96,12 @@ describe("resolveComponentDependencies", () => {
     expect(managementIdx).toBeGreaterThan(statusBadgeIdx);
   });
 
+  it("orders transitive dependencies before their dependents", () => {
+    const deps = resolveComponentDependencies("kiosk-shell");
+    expect(deps.indexOf("booking-status-badge")).toBeLessThan(deps.indexOf("kiosk-calendar"));
+    expect(deps.at(-1)).toBe("kiosk-shell");
+  });
+
   it("does not include duplicates", () => {
     const deps = resolveComponentDependencies("admin-schedule-view");
     const unique = new Set(deps);
@@ -174,7 +180,9 @@ describe("DEFAULT_MANIFEST", () => {
 describe("generateThebookingkitConfig", () => {
   it("generates valid TypeScript config with defaults", () => {
     const config = generateThebookingkitConfig({});
-    expect(config).toContain('import type { BookingKitConfig } from "@thebookingkit/cli"');
+    // Importing the type would break `next build` when the CLI ran through npx.
+    expect(config).not.toContain("import");
+    expect(config).toContain("export default config;");
     expect(config).toContain("src/components/thebookingkit");
     expect(config).toContain("nextauth");
     expect(config).toContain("inngest");

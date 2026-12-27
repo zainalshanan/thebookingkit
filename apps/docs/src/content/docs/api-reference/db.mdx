@@ -31,9 +31,11 @@ const db = createDb(process.env.DATABASE_URL!, {
 |---|---|---|---|
 | `databaseUrl` | `string` | Yes | Postgres connection string |
 | `options.max` | `number` | No | Maximum pool connections. Default: `10` |
-| `options.ssl` | `boolean \| object` | No | SSL config. Defaults to `false` for `localhost`, `"require"` otherwise |
+| `options.ssl` | `boolean \| "require" \| "allow" \| "prefer" \| "verify-full" \| object` | No | SSL config. By default, follows `sslmode` in the connection string. Without one: off for `localhost` and loopback addresses, `"require"` for any other host |
 
-**Returns** `Database` — a Drizzle ORM instance with the full BookingKit schema loaded.
+For a database on a private network without SSL, such as another Docker container, pass `{ ssl: false }` or add `?sslmode=disable` to the URL.
+
+**Returns** `Database` — a Drizzle ORM instance with the full BookingKit schema loaded. The schema has no Drizzle relations, so `db.query` works without `with`; join tables with `db.select()` instead.
 
 ### `Database`
 
@@ -91,7 +93,7 @@ import {
 | Table export | DB table name | Description |
 |---|---|---|
 | `bookings` | `bookings` | All booking records with status, times, and customer info |
-| `bookingEvents` | `booking_events` | Append-only audit trail of every booking state change |
+| `bookingEvents` | `booking_events` | Append-only audit trail of every booking change |
 | `bookingSeats` | `booking_seats` | Individual seat reservations for group events |
 | `bookingQuestionsResponses` | `booking_questions_responses` | Customer answers to event type intake questions |
 | `recurringBookings` | `recurring_bookings` | Recurring series parent records |
@@ -103,7 +105,7 @@ import {
 | `providers` | `providers` | Service providers (staff members, contractors) |
 | `eventTypes` | `event_types` | Bookable service definitions with duration, price, and settings |
 | `availabilityRules` | `availability_rules` | RRULE-based recurring availability windows |
-| `availabilityOverrides` | `availability_overrides` | One-off date overrides (extra availability or blocks) |
+| `availabilityOverrides` | `availability_overrides` | One-off date overrides (blocks or replacement hours) |
 | `outOfOffice` | `out_of_office` | Multi-day out-of-office periods |
 
 **Organization and team tables**
@@ -112,13 +114,13 @@ import {
 |---|---|---|
 | `organizations` | `organizations` | Multi-tenant organization records |
 | `teams` | `teams` | Provider groups with shared scheduling |
-| `teamMembers` | `team_members` | Provider-to-team membership with roles |
+| `teamMembers` | `team_members` | User-to-team membership with role, priority, and weight |
 
 **Payment and commerce tables**
 
 | Table export | DB table name | Description |
 |---|---|---|
-| `payments` | `payments` | Payment intent and capture records |
+| `payments` | `payments` | Prepayments, deposits, no-show holds, and cancellation fees |
 
 **Automation tables**
 
@@ -131,7 +133,7 @@ import {
 | `emailDeliveryLog` | `email_delivery_log` | Transactional email send history |
 | `routingForms` | `routing_forms` | Conditional routing form definitions |
 | `routingSubmissions` | `routing_submissions` | Customer responses to routing forms |
-| `customerPreferences` | `customer_preferences` | Per-customer notification and timezone preferences |
+| `customerPreferences` | `customer_preferences` | Per-customer email opt-out |
 
 **Queue and resource tables**
 
@@ -142,7 +144,7 @@ import {
 | `resourceAvailabilityRules` | `resource_availability_rules` | RRULE-based resource availability |
 | `resourceAvailabilityOverrides` | `resource_availability_overrides` | One-off resource availability overrides |
 
-All tables include `id` (UUID), `created_at`, and `updated_at` columns. Most tables include an optional `organization_id` column for multi-tenancy.
+All tables have an `id` (UUID). See [Schema Overview](/database/schema/#common-columns) for timestamps and for the tables that have an `organization_id`.
 
 ---
 
@@ -172,21 +174,21 @@ import type {
 
 | Type | Values |
 |---|---|
-| `BookingStatusDb` | `"pending"`, `"confirmed"`, `"completed"`, `"cancelled"`, `"rejected"`, `"rescheduled"`, `"no_show"` |
-| `PaymentStatusDb` | `"unpaid"`, `"paid"`, `"partially_refunded"`, `"refunded"`, `"failed"` |
-| `BookingEventTypeDb` | `"created"`, `"confirmed"`, `"cancelled"`, `"rescheduled"`, `"completed"`, `"no_show"`, `"payment_received"`, `"refunded"`, `"rejected"` |
-| `PaymentTypeDb` | `"full"`, `"deposit"`, `"free"` |
+| `BookingStatusDb` | `"pending"`, `"confirmed"`, `"cancelled"`, `"rescheduled"`, `"completed"`, `"no_show"`, `"rejected"` |
+| `PaymentStatusDb` | `"pending"`, `"authorized"`, `"succeeded"`, `"failed"`, `"refunded"`, `"partially_refunded"`, `"released"` |
+| `BookingEventTypeDb` | `"created"`, `"confirmed"`, `"cancelled"`, `"rescheduled"`, `"completed"`, `"no_show"`, `"rejected"`, `"updated"`, `"payment_received"`, `"payment_failed"` |
+| `PaymentTypeDb` | `"prepayment"`, `"no_show_hold"`, `"cancellation_fee"`, `"deposit"` |
 | `LocationTypeDb` | `"in_person"`, `"video"`, `"phone"`, `"custom"` |
-| `AssignmentStrategyDb` | `"round_robin"`, `"least_busy"`, `"fixed"`, `"customer_choice"` |
-| `TeamMemberRoleDb` | `"owner"`, `"admin"`, `"member"` |
-| `QuestionFieldTypeDb` | `"text"`, `"textarea"`, `"select"`, `"checkbox"`, `"phone"`, `"email"`, `"number"`, `"date"` |
-| `RecurringFrequencyDb` | `"daily"`, `"weekly"`, `"biweekly"`, `"monthly"` |
-| `SeatStatusDb` | `"reserved"`, `"confirmed"`, `"cancelled"` |
-| `WorkflowTriggerDb` | `"booking_created"`, `"booking_confirmed"`, `"booking_cancelled"`, `"booking_rescheduled"`, `"before_event"`, `"after_event"` |
-| `WorkflowActionTypeDb` | `"send_email"`, `"send_sms"`, `"webhook"`, `"update_status"`, `"add_to_calendar"` |
-| `EmailDeliveryStatusDb` | `"queued"`, `"sent"`, `"delivered"`, `"failed"`, `"bounced"` |
-| `BookingSourceDb` | `"web"`, `"api"`, `"embed"`, `"walk_in"`, `"manual"` |
-| `WalkInStatusDb` | `"waiting"`, `"called"`, `"in_progress"`, `"completed"`, `"cancelled"`, `"no_show"` |
+| `AssignmentStrategyDb` | `"round_robin"`, `"collective"`, `"managed"`, `"fixed"` |
+| `TeamMemberRoleDb` | `"admin"`, `"member"` |
+| `QuestionFieldTypeDb` | `"short_text"`, `"long_text"`, `"single_select"`, `"multi_select"`, `"phone"`, `"email"`, `"number"`, `"checkbox"` |
+| `RecurringFrequencyDb` | `"weekly"`, `"biweekly"`, `"monthly"` |
+| `SeatStatusDb` | `"confirmed"`, `"cancelled"` |
+| `WorkflowTriggerDb` | `"booking_created"`, `"booking_confirmed"`, `"booking_cancelled"`, `"booking_rescheduled"`, `"before_event"`, `"after_event"`, `"payment_received"`, `"payment_failed"`, `"no_show_confirmed"`, `"form_submitted"`, `"deposit_collected"`, `"deposit_refunded"` |
+| `WorkflowActionTypeDb` | `"send_email"`, `"send_sms"`, `"fire_webhook"`, `"update_status"`, `"create_calendar_event"` |
+| `EmailDeliveryStatusDb` | `"sent"`, `"delivered"`, `"bounced"`, `"complained"`, `"failed"` |
+| `BookingSourceDb` | `"online"`, `"walk_in"`, `"phone"`, `"admin"` |
+| `WalkInStatusDb` | `"queued"`, `"in_service"`, `"completed"`, `"no_show"`, `"cancelled"` |
 
 ---
 
@@ -268,31 +270,42 @@ import type {
 
 ### `runCustomMigrations()`
 
-Runs the custom SQL migration files that Drizzle Kit does not manage — extensions, exclusion constraints, audit triggers, stored functions, and resource tables.
+Runs the custom SQL migration files that Drizzle Kit does not manage — extensions, exclusion constraints, audit triggers, and stored functions.
+
+Run it after `drizzle-kit push` or `drizzle-kit migrate`, on first setup and after every upgrade. Without it the database accepts overlapping bookings.
 
 ```typescript
-import { runCustomMigrations } from "@thebookingkit/db";
+import { runCustomMigrations } from "@thebookingkit/db/migrate";
 
 await runCustomMigrations(process.env.DATABASE_URL!);
+```
+
+Or from the command line of a project that has `@thebookingkit/db` installed, with `DATABASE_URL` set in the environment:
+
+```bash
+npx -p @thebookingkit/db thebookingkit-db-migrate
 ```
 
 **Parameters**
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `databaseUrl` | `string` | Yes | Postgres connection string |
+| `databaseUrl` | `string` | Yes | Postgres connection string, for a role that owns the tables |
+| `options.ssl` | same as `createDb()` | No | SSL config. By default, follows `sslmode` in the connection string, then the `PGSSL` environment variable. Without either: off for this machine, otherwise used if the server supports it, with a warning if it does not |
+| `options.log` | `(message: string) => void` | No | Receives progress messages. Default: `console.log` |
 
-**Migration files applied (in order)**
+All files run in one transaction, so a failure leaves the database as it was. Running them again is safe. Bookings cannot be read or written while it runs, so upgrade at a quiet time. See [Migrations](/database/migrations/#custom-sql-migrations) for what each file does.
 
-| File | Purpose |
-|---|---|
-| `0001_setup_extensions.sql` | Enable `btree_gist`, `uuid-ossp`, and other required extensions |
-| `0002_booking_audit_trigger.sql` | Install the trigger that writes to `booking_events` on every status change |
-| `0003_gdpr_anonymize.sql` | Install the `anonymize_customer` stored function |
-| `0004_create_booking_function.sql` | Install the atomic `create_booking` function with exclusion constraint enforcement |
-| `0005_resources.sql` | Set up the `EXCLUDE USING gist` constraint on the `resources` table |
+### `getCustomMigrationsDir()` and `CUSTOM_MIGRATION_FILES`
 
-Run this once after your initial schema push and after any upgrade that adds new migration files.
+For applying the SQL with your own migration tool: the directory that holds the files, and their names in the order they must run.
+
+```typescript
+import { CUSTOM_MIGRATION_FILES, getCustomMigrationsDir } from "@thebookingkit/db/migrate";
+import { join } from "node:path";
+
+const files = CUSTOM_MIGRATION_FILES.map((file) => join(getCustomMigrationsDir(), file));
+```
 
 ---
 
@@ -301,8 +314,8 @@ Run this once after your initial schema push and after any upgrade that adds new
 ### Querying bookings with Drizzle
 
 ```typescript
-import { createDb, bookings, providers } from "@thebookingkit/db";
-import { eq, and, gte, lte } from "drizzle-orm";
+import { createDb, bookings } from "@thebookingkit/db";
+import { eq, and, gte } from "drizzle-orm";
 
 const db = createDb(process.env.DATABASE_URL!);
 
@@ -335,11 +348,12 @@ const newBooking: NewBooking = {
   startsAt: new Date("2026-04-15T10:00:00.000Z"),
   endsAt: new Date("2026-04-15T10:30:00.000Z"),
   status: "pending",
-  timezone: "America/New_York",
 };
 
 const [inserted] = await db.insert(bookings).values(newBooking).returning();
 ```
+
+The database rejects an overlapping booking, but not one that ignores opening hours or buffers. See [Double-Booking Prevention](/core-concepts/double-booking-prevention/) for the complete flow.
 
 ### Using select types in API responses
 
@@ -356,7 +370,6 @@ function isConfirmed(booking: Booking): boolean {
 ```typescript
 // lib/db.ts — singleton database client
 import { createDb, type Database } from "@thebookingkit/db";
-import { runCustomMigrations } from "@thebookingkit/db";
 
 let _db: Database | null = null;
 
@@ -366,7 +379,6 @@ export function getDb(): Database {
   }
   return _db;
 }
-
-// In your migration script / startup:
-// await runCustomMigrations(process.env.DATABASE_URL!);
 ```
+
+Run migrations as a step of your deployment, not when the app starts.

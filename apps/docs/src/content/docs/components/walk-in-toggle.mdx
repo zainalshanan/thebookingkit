@@ -3,23 +3,25 @@ title: WalkInToggle
 description: Large toggle switch for providers to control walk-in acceptance with queue visibility.
 ---
 
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../../registry/ui/src/components/walk-in-toggle.tsx?raw';
+
 A prominent on/off control for walk-in acceptance status. Shows the current state (accepting or not), displays the queue count when accepting, and disables automatically outside working hours. Designed for prominent display in provider dashboards.
 
 ## Install
 
 ```bash
-npx thebookingkit add walk-in-toggle
+npx @thebookingkit/cli add walk-in-toggle
 ```
 
 ## Usage
 
 ```tsx
-import { WalkInToggle } from "@/components/walk-in-toggle";
+import { WalkInToggle } from "@/components/thebookingkit/walk-in-toggle";
 import { useState } from "react";
 
 export function ProviderDashboard() {
   const [isAccepting, setIsAccepting] = useState(true);
-  const [queueCount, setQueueCount] = useState(3);
 
   const handleToggle = async (accepting: boolean) => {
     const response = await fetch("/api/providers/me/walk-ins", {
@@ -27,16 +29,15 @@ export function ProviderDashboard() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ acceptingWalkIns: accepting }),
     });
-    if (response.ok) {
-      setIsAccepting(accepting);
-    }
+    if (!response.ok) throw new Error("Failed to update");
+    setIsAccepting(accepting);
   };
 
   return (
     <WalkInToggle
       isAccepting={isAccepting}
       isWithinHours={true}
-      queueCount={queueCount}
+      queueCount={3}
       onToggle={handleToggle}
     />
   );
@@ -46,6 +47,7 @@ export function ProviderDashboard() {
 ## Props
 
 ```typescript
+/** Props for the WalkInToggle component */
 export interface WalkInToggleProps {
   /** Whether the provider is currently accepting walk-ins */
   isAccepting: boolean;
@@ -64,124 +66,4 @@ export interface WalkInToggleProps {
 
 ## Source
 
-```tsx
-import React, { useCallback, useState } from "react";
-import { cn } from "../utils/cn.js";
-
-/** Props for the WalkInToggle component */
-export interface WalkInToggleProps {
-  /** Whether the provider is currently accepting walk-ins */
-  isAccepting: boolean;
-  /** Whether the provider is within working hours */
-  isWithinHours?: boolean;
-  /** Number of walk-ins currently in queue */
-  queueCount?: number;
-  /** Called when the toggle is switched */
-  onToggle: (accepting: boolean) => Promise<void>;
-  /** Additional CSS class name */
-  className?: string;
-  /** Inline styles */
-  style?: React.CSSProperties;
-}
-
-/**
- * Prominent on/off toggle for walk-in acceptance.
- *
- * Shows the current walk-in status with a large toggle switch.
- * Disables when outside working hours and shows queue count.
- *
- * @example
- * ```tsx
- * <WalkInToggle
- *   isAccepting={provider.acceptingWalkIns}
- *   isWithinHours={true}
- *   queueCount={3}
- *   onToggle={async (accepting) => {
- *     await api.toggleWalkIns(provider.id, accepting);
- *   }}
- * />
- * ```
- */
-export function WalkInToggle({
-  isAccepting,
-  isWithinHours = true,
-  queueCount = 0,
-  onToggle,
-  className,
-  style,
-}: WalkInToggleProps) {
-  const [isLoading, setIsLoading] = useState(false);
-
-  const handleToggle = useCallback(async () => {
-    if (isLoading) return;
-    setIsLoading(true);
-    try {
-      await onToggle(!isAccepting);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [isAccepting, isLoading, onToggle]);
-
-  return (
-    <div
-      className={cn(
-        "tbk-walkin-toggle",
-        isAccepting && "tbk-walkin-toggle-on",
-        !isWithinHours && "tbk-walkin-toggle-disabled",
-        className,
-      )}
-      style={style}
-    >
-      <div className="tbk-walkin-toggle-content">
-        <div className="tbk-walkin-toggle-info">
-          <span className="tbk-walkin-toggle-label">
-            Walk-Ins
-          </span>
-          <span
-            className={cn(
-              "tbk-walkin-toggle-status",
-              isAccepting
-                ? "tbk-walkin-status-on"
-                : "tbk-walkin-status-off",
-            )}
-          >
-            {isAccepting ? "Accepting" : "Not Accepting"}
-          </span>
-          {!isWithinHours && (
-            <span className="tbk-walkin-toggle-hint">
-              Outside working hours
-            </span>
-          )}
-        </div>
-
-        <button
-          type="button"
-          role="switch"
-          aria-checked={isAccepting}
-          aria-label={
-            isAccepting
-              ? "Stop accepting walk-ins"
-              : "Start accepting walk-ins"
-          }
-          className={cn(
-            "tbk-toggle-switch",
-            isAccepting && "tbk-toggle-switch-on",
-          )}
-          onClick={handleToggle}
-          disabled={isLoading || !isWithinHours}
-        >
-          <span className="tbk-toggle-thumb" />
-        </button>
-      </div>
-
-      {isAccepting && queueCount > 0 && (
-        <div className="tbk-walkin-toggle-queue">
-          <span className="tbk-badge">
-            {queueCount} in queue
-          </span>
-        </div>
-      )}
-    </div>
-  );
-}
-```
+<Code code={source} lang="tsx" title="walk-in-toggle.tsx" />

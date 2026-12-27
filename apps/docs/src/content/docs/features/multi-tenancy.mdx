@@ -3,7 +3,7 @@ title: Multi-Tenancy
 description: Organization isolation, RBAC, and cascading settings.
 ---
 
-Multi-tenancy lets you build platforms where multiple organizations share a single The Booking Kit deployment with full data isolation.
+Multi-tenancy lets multiple organizations share a single The Booking Kit deployment. The kit gives you nullable `organization_id` columns, role permissions and scope checks. It does not isolate the data for you: every query has to filter by organization.
 
 ## Organization RBAC
 
@@ -11,41 +11,59 @@ Multi-tenancy lets you build platforms where multiple organizations share a sing
 
 | Role | Description |
 |---|---|
-| `owner` | Full access, can delete the organization |
-| `admin` | Manage providers, event types, settings |
-| `member` | View and manage own schedule |
+| `owner` | Everything, including members and organization settings |
+| `admin` | Teams, event types, all bookings, analytics. Not members or organization settings |
+| `member` | Own bookings and own availability |
 
 ### Permissions
 
 ```typescript
-import { getRolePermissions, roleHasPermission, assertOrgPermission, TenantAuthorizationError } from "@thebookingkit/core";
+import {
+  getRolePermissions,
+  roleHasPermission,
+  assertOrgPermission,
+  type OrgMember,
+} from "@thebookingkit/server";
 
 const permissions = getRolePermissions("admin");
-// Returns: OrgPermission[] — e.g., ["manage_providers", "manage_event_types", "view_analytics"]
+// ["manage:teams", "manage:event-types", "view:all-bookings", "view:own-bookings",
+//  "manage:own-availability", "view:analytics"]
 
-roleHasPermission("member", "manage_providers"); // false
+roleHasPermission("member", "manage:event-types"); // false
 
-// Assert in an API handler — throws TenantAuthorizationError if denied
-assertOrgPermission(currentUser, "manage_event_types");
+// In an API handler, with the membership loaded from your session
+const member: OrgMember = { userId: "user-1", organizationId: "org-1", role: "admin" };
+
+// Throws TenantAuthorizationError if denied
+assertOrgPermission(member, "manage:event-types");
 ```
+
+The full list: `manage:members`, `manage:teams`, `manage:event-types`, `view:all-bookings`, `view:own-bookings`, `manage:own-availability`, `view:analytics`, `manage:organization`.
 
 ## Cascading settings
 
 Settings resolve in priority order: **event type > provider > organization > global defaults**.
 
 ```typescript
-import { resolveEffectiveSettings, GLOBAL_DEFAULTS } from "@thebookingkit/core";
+import { resolveEffectiveSettings } from "@thebookingkit/server";
 
 const effective = resolveEffectiveSettings(
-  eventTypeSettings,    // Highest priority
-  providerSettings,
-  orgSettings,
-  GLOBAL_DEFAULTS,      // Fallback
+  { defaultTimezone: "America/New_York", defaultBufferMinutes: 10 }, // organization
+  { bufferMinutes: 15 },                                             // provider
+  { bufferAfter: 0 },                                                // event type (highest priority)
 );
-
-// Returns: ResolvedSettings
-// Each field comes from the most specific level that defines it
+// {
+//   timezone: "America/New_York", // from the organization
+//   currency: "USD",              // global default
+//   bufferMinutes: 15,            // same as bufferBefore
+//   bufferBefore: 15,             // from the provider
+//   bufferAfter: 0,               // from the event type
+//   branding: {},
+//   bookingLimits: {},
+// }
 ```
+
+`null` and `undefined` fall through to the next level, so you can pass database values directly. The global defaults are `UTC`, `USD` and no buffer (exported as `GLOBAL_DEFAULTS`); they always apply last and cannot be passed in.
 
 ### Settings structure
 
@@ -53,23 +71,38 @@ const effective = resolveEffectiveSettings(
 interface OrgSettings {
   defaultTimezone?: string;
   defaultCurrency?: string;
-  defaultBufferBefore?: number;
-  defaultBufferAfter?: number;
-  requiresConfirmation?: boolean;
-  maxAdvanceDays?: number;
-  minimumNoticeMinutes?: number;
+  branding?: OrgBranding; // logoUrl, primaryColor, accentColor, fontFamily
+  defaultBufferMinutes?: number;
+  defaultBookingLimits?: Record<string, unknown>;
+}
+
+interface ProviderSettings {
+  timezone?: string;
+  currency?: string;
+  branding?: Partial<OrgBranding>;
+  bufferMinutes?: number;
+  bookingLimits?: Record<string, unknown>;
+}
+
+interface EventTypeSettings {
+  timezone?: string;
+  currency?: string;
+  bufferBefore?: number;
+  bufferAfter?: number;
+  bookingLimits?: Record<string, unknown>;
 }
 ```
 
 ## Tenant scoping
 
-Ensure queries are scoped to the current organization:
+`assertOrgPermission` checks the role only. Before touching a resource, also check that it belongs to the member's organization:
 
 ```typescript
-import { assertTenantScope } from "@thebookingkit/core";
+import { assertTenantScope } from "@thebookingkit/server";
 
-// Throws if the resource doesn't belong to the user's organization
-assertTenantScope(booking.organizationId, currentUser.organizationId);
+// Throws TenantAuthorizationError if the resource belongs to another organization,
+// or to none
+assertTenantScope(eventType.organizationId, member.organizationId);
 ```
 
 ## Booking URLs
@@ -77,11 +110,12 @@ assertTenantScope(booking.organizationId, currentUser.organizationId);
 Generate and parse organization-scoped booking URLs:
 
 ```typescript
-import { buildOrgBookingUrl, parseOrgBookingPath } from "@thebookingkit/core";
+import { buildOrgBookingUrl, parseOrgBookingPath } from "@thebookingkit/server";
 
-buildOrgBookingUrl("acme-corp", "dr-smith", "consultation");
-// "/org/acme-corp/dr-smith/consultation"
+buildOrgBookingUrl("acme-corp", "dr-smith", "consultation", "https://booking.example.com");
+// "https://booking.example.com/acme-corp/dr-smith/consultation"
 
-parseOrgBookingPath("/org/acme-corp/dr-smith/consultation");
+parseOrgBookingPath("/acme-corp/dr-smith/consultation");
 // { orgSlug: "acme-corp", providerSlug: "dr-smith", eventTypeSlug: "consultation" }
+// null if a segment is not a valid slug
 ```

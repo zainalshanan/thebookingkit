@@ -56,14 +56,14 @@ You cannot extract "just the slot engine" from Cal.com. You take the whole thing
 ### The Booking Kit's Separation
 
 ```
-@slotkit/core    → Pure math. Zero dependencies on any framework, ORM, or runtime.
-@slotkit/db      → Drizzle schema. Swap for any Postgres.
-@slotkit/server  → Auth, webhooks, API. Pluggable adapters.
-@slotkit/d1      → Cloudflare D1 edge adapter.
-registry/ui/     → 31 copy-paste React components. You own the source.
+@thebookingkit/core    → Scheduling math. No dependency on any framework, ORM, or runtime.
+@thebookingkit/db      → Drizzle schema. Swap for any Postgres.
+@thebookingkit/server  → Auth, webhooks, API. Pluggable adapters.
+@thebookingkit/d1      → Cloudflare D1 edge adapter.
+registry/ui/           → 32 copy-paste React components. You own the source.
 ```
 
-Each layer is independently usable. Run `@slotkit/core` in a Cloudflare Worker, a Deno function, or a browser. The Booking Kit doesn't care about your stack — it adapts to it.
+Each layer is independently usable. Run `@thebookingkit/core` in a Cloudflare Worker, a Deno function, or a browser. The Booking Kit doesn't care about your stack — it adapts to it.
 
 ---
 
@@ -82,14 +82,14 @@ Routine software updates in self-hosted Cal.com carry a non-trivial probability 
 ### The Booking Kit's Approach
 
 The Booking Kit uses **Drizzle ORM** with a clean, normalized schema:
-- Every table follows the same convention: `id` (UUID), `created_at`, `updated_at`
-- No JSON blob configuration fields
+- Every table has a UUID `id`; editable tables also have `created_at` and `updated_at`
+- Scheduling data lives in typed columns. JSON columns hold settings such as booking limits, cancellation policies and custom questions
 - Database-level constraints (`EXCLUDE USING gist`) for double-booking prevention — not application-level checks
-- **SERIALIZABLE transactions** with `withSerializableRetry()` (catches SQLSTATE 40001, retries with jittered exponential backoff)
-- Custom SQL migrations in `packages/db/src/migrations/` — you control every statement
-- Portable to any Postgres 15+ provider, or Cloudflare D1 via `@slotkit/d1`
+- `withSerializableRetry()` for your **SERIALIZABLE transactions** (catches SQLSTATE 40001 and 40P01, retries with jittered exponential backoff)
+- Custom SQL migrations ship as plain `.sql` files in `@thebookingkit/db` — you can read every statement
+- Portable to any Postgres 15+ provider, or Cloudflare D1 via `@thebookingkit/d1`
 
-Cal.com's double-booking prevention relies on application-level conflict checking (`checkForConflicts.ts`). The Booking Kit enforces it at the **database level** — even if your application code has a bug, the database won't allow a double booking.
+Cal.com's double-booking prevention relies on application-level conflict checking (`checkForConflicts.ts`). The Booking Kit enforces it at the **database level** — once the custom migrations are applied, the database rejects two overlapping active bookings for one provider or resource, even if your application code has a bug.
 
 ---
 
@@ -97,13 +97,13 @@ Cal.com's double-booking prevention relies on application-level conflict checkin
 
 Cal.com requires a Node.js server with a warm PostgreSQL connection. There is no edge deployment story. Their dayjs wrapper, Prisma client, and tRPC layer all assume a traditional server environment.
 
-The Booking Kit's `@slotkit/core` is **universal**:
+The Booking Kit's `@thebookingkit/core` is **universal**:
 - Runs in browsers (client-side slot computation)
 - Runs in Cloudflare Workers / Deno Deploy / Vercel Edge Functions
 - Runs in Node.js
 - No Node.js-specific APIs (no `crypto`, no `fs`, no `process`)
 
-With `@slotkit/d1`, you can deploy a complete scheduling backend to Cloudflare's edge network — something Cal.com's architecture fundamentally cannot support.
+With `@thebookingkit/d1`, you can deploy a complete scheduling backend to Cloudflare's edge network — something Cal.com's architecture fundamentally cannot support.
 
 ---
 
@@ -117,7 +117,7 @@ Cal.com's response was abrupt: **Workflows was removed from the Free tier entire
 
 **The lesson:** When you build on Cal.com's free tier, you're building on a foundation the vendor can restructure at any time. Features deemed financially unviable or operationally risky are restricted without notice.
 
-**The Booking Kit alternative:** You own the code. The workflow engine, the notification system, the entire automation pipeline — it's MIT-licensed source code in your repository. No vendor can revoke features you control.
+**The Booking Kit alternative:** You own the code. The workflow rules and the notification functions are MIT-licensed packages that run in your app. No vendor can revoke features you control.
 
 ---
 
@@ -141,7 +141,7 @@ Cal.com enforces branding at the **organization level only**. Custom banners, lo
 
 To achieve true design control on Cal.com Cloud, you must abandon their booking page entirely and rebuild the UI from scratch using their "Booker Atoms" React library and API — at which point you've negated the entire convenience of a SaaS tool.
 
-**The Booking Kit alternative:** 31 copy-paste React components with full CSS control. `className` and `style` props on everything. `tbk-` CSS prefix for zero collisions. Different branding per team, per event type, per page — whatever you want.
+**The Booking Kit alternative:** 32 copy-paste React components with full CSS control. `className` and `style` props on everything. `tbk-` CSS prefix for zero collisions. Different branding per team, per event type, per page — whatever you want.
 
 ---
 
@@ -174,11 +174,11 @@ There is no automated mechanism to migrate from Cal.com Cloud to self-hosted. Yo
 ### The Booking Kit Alternative
 
 The Booking Kit's self-hosted deployment is fundamentally simpler because it's not an application — it's packages you compose:
-- `@slotkit/core` has zero infrastructure requirements (runs anywhere)
-- `@slotkit/db` works with any Postgres provider via Drizzle (no ORM migration fragility)
-- `@slotkit/d1` deploys to Cloudflare's managed edge (zero server management)
+- `@thebookingkit/core` has zero infrastructure requirements (runs anywhere)
+- `@thebookingkit/db` works with any Postgres 15+ provider via Drizzle
+- `@thebookingkit/d1` deploys to Cloudflare's managed edge (zero server management)
 - Background jobs use your existing infrastructure via the `JobAdapter` interface
-- No cron jobs to configure — your job runner (Inngest, BullMQ, Trigger.dev) handles scheduling
+- Scheduled jobs run in the job runner you choose (Inngest, BullMQ, Trigger.dev)
 
 ---
 
@@ -186,9 +186,9 @@ The Booking Kit's self-hosted deployment is fundamentally simpler because it's n
 
 Cal.com's booking UI is part of their application. You can theme it, but you cannot extract individual components or rearrange the booking flow. Their date picker, time slots, and booking form are wired to their tRPC API and Zustand store.
 
-The Booking Kit gives you **31 independent React components** following the shadcn/ui convention:
+The Booking Kit gives you **32 React components** following the shadcn/ui convention:
 
-- **Copy-paste source code** — no npm dependency, no version lock
+- **Copy-paste source code** — no Booking Kit UI package to install, no version lock
 - Every component accepts `className` and `style` props
 - Components use a `tbk-` CSS prefix — no style collisions
 - Swap out the calendar library, change the layout, redesign the entire flow
@@ -198,7 +198,7 @@ The Booking Kit gives you **31 independent React components** following the shad
 
 | Component | Purpose |
 |---|---|
-| `KioskCalendar` | Multi-resource day view with provider columns |
+| `KioskCalendar` | Day, 3-day and week view with provider columns |
 | `KioskShell` / `KioskSettingsPanel` | Full kiosk mode for reception desks |
 | `QueueDisplay` / `QueueManager` / `QueueTicket` | Walk-in queue management |
 | `WalkInEntryForm` / `WalkInToggle` / `WalkInAnalytics` | Walk-in scheduling |
@@ -231,20 +231,28 @@ Cal.com has 111 integrations hardcoded as "app store" packages. Adding a new cal
 The Booking Kit uses **typed adapter interfaces**:
 
 ```typescript
-// Swap auth
-const auth: AuthAdapter = new ClerkAdapter();    // or NextAuth, Supabase, Lucia
+import type { EmailAdapter, SendEmailOptions } from "@thebookingkit/server";
 
-// Swap email
-const email: EmailAdapter = new SESAdapter();    // or Resend, SendGrid, Postmark
+// Your code: any service with an API works
+class MyEmailAdapter implements EmailAdapter {
+  async send(options: SendEmailOptions) {
+    const res = await fetch("https://api.example.com/emails", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(options),
+    });
+    return { success: res.ok };
+  }
 
-// Swap jobs
-const jobs: JobAdapter = new BullMQAdapter();     // or Inngest, Trigger.dev
+  async sendBatch(emails: SendEmailOptions[]) {
+    return Promise.all(emails.map((email) => this.send(email)));
+  }
+}
 
-// Swap calendar
-const calendar: CalendarAdapter = new OutlookAdapter(); // or Google, CalDAV
+const email: EmailAdapter = new MyEmailAdapter();
 ```
 
-No marketplace. No app store architecture. Just TypeScript interfaces you implement.
+No marketplace. No app store architecture. Just TypeScript interfaces you implement: auth, email, SMS, jobs, calendar, storage and payments. A Stripe `PaymentAdapter` ships with the kit; [Adapters](/database/adapters) has examples for the others.
 
 ---
 
@@ -252,12 +260,12 @@ No marketplace. No app store architecture. Just TypeScript interfaces you implem
 
 | Metric | The Booking Kit | Cal.com |
 |---|---|---|
-| Core engine size | ~50KB (tree-shakeable) | Not extractable |
-| TypeScript files | ~200 across all packages | ~4,500+ in monorepo |
-| Database models | ~15 normalized tables | 80+ Prisma models |
-| Integration packages | 0 (adapter pattern) | 111 app-store packages |
-| UI components | 31 (copy-paste, no runtime dep) | 51 (npm package dependency) |
-| Date library | date-fns 3.x (one library) | dayjs + date-fns (migrating, both present) |
+| Core engine size | ~32KB gzipped with its dependencies (tree-shakeable) | Not extractable |
+| TypeScript files | ~160 across all packages and components | ~4,500+ in monorepo |
+| Database models | 26 tables | 80+ Prisma models |
+| Integration packages | 0 (adapter pattern; Stripe adapter included) | 111 app-store packages |
+| UI components | 32 (copy-paste) | 51 (npm package dependency) |
+| Date library | date-fns 3 or 4 (one library) | dayjs + date-fns (migrating, both present) |
 
 Cal.com carries two date libraries simultaneously (legacy `@calcom/dayjs` and modern `date-fns`) because they haven't completed the migration. The Booking Kit uses date-fns exclusively.
 
@@ -267,11 +275,10 @@ Cal.com carries two date libraries simultaneously (legacy `@calcom/dayjs` and mo
 
 | | The Booking Kit | Cal.com |
 |---|---|---|
-| Core logic tests | 325 tests, property-based (fast-check) | Unit tests, no property-based |
-| Server tests | 157 tests | Vitest + Playwright (heavy E2E) |
-| D1 adapter tests | 115 tests | N/A |
-| CLI tests | 26 tests | N/A |
-| Double-booking tests | Database-level constraint tests | Application-level conflict checks |
+| Core logic tests | Example-based and property-based (fast-check) | Unit tests, no property-based |
+| Double-booking tests | Constraint tests against a real PostgreSQL 15 | Application-level conflict checks |
+| D1 adapter tests | Overlap tests against a real SQLite database | N/A |
+| Component tests | Vitest + Testing Library, Playwright for the demo | Vitest + Playwright (heavy E2E) |
 
 The Booking Kit uses **property-based testing** (fast-check) for the slot engine — generating thousands of random schedule configurations to prove correctness. Cal.com uses traditional example-based tests.
 
@@ -281,12 +288,12 @@ The Booking Kit uses **property-based testing** (fast-check) for the slot engine
 
 | Task | The Booking Kit | Cal.com |
 |---|---|---|
-| Add scheduling to existing app | `npm install @slotkit/core` | Fork entire repo, deploy whole app |
+| Add scheduling to existing app | `npm install @thebookingkit/core` | Fork entire repo, deploy whole app |
 | Customize booking UI | Edit your copied component files | Override CSS, limited customization |
 | Add a new adapter | Implement a TypeScript interface | Create an app-store package |
-| Deploy to edge | `@slotkit/d1` + Cloudflare Workers | Not supported |
-| Scaffold a project | `npx thebookingkit init` | `git clone` + manual setup |
-| Add a component | `npx thebookingkit add booking-calendar` | N/A (components are in the app) |
+| Deploy to edge | `@thebookingkit/d1` + Cloudflare Workers | Not supported |
+| Scaffold a project | `npx @thebookingkit/cli init` | `git clone` + manual setup |
+| Add a component | `npx @thebookingkit/cli add booking-calendar` | N/A (components are in the app) |
 
 ---
 
@@ -334,10 +341,10 @@ Cal.com is an impressive product. It's also a **massive, complex infrastructure 
 - **MIT license** — no copyleft, no proprietary directories, no legal landmines
 - **Composable packages** — use what you need, leave the rest
 - **Universal runtime** — browser, edge, Node.js — not locked to a server
-- **Copy-paste UI** — 31 components you own, full CSS control, per-team branding
+- **Copy-paste UI** — 32 components you own, full CSS control, per-team branding
 - **Stable features** — no vendor can revoke capabilities from your own source code
-- **Safe migrations** — Drizzle ORM with hand-written SQL, no "happily drop columns" surprises
+- **Readable migrations** — Drizzle ORM plus hand-written SQL files you can review
 - **Walk-in & kiosk** — features for physical businesses that Cal.com doesn't offer
 - **Predictable costs** — MIT-licensed, forever free, no per-seat or per-booking fees
 - **Database-level safety** — `EXCLUDE USING gist` constraints, not application-level checks
-- **Simple operations** — no Redis, no PgBouncer, no manual cron jobs to configure
+- **Simple operations** — a Postgres database (or D1) and the job runner you choose

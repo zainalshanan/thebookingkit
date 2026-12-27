@@ -1,7 +1,9 @@
 ---
 title: Type Reference
-description: Key TypeScript types exported from @thebookingkit/core.
+description: Key TypeScript types exported from @thebookingkit/core and @thebookingkit/server.
 ---
+
+The scheduling, team, payment, and resource types come from `@thebookingkit/core`. The webhook, workflow, auth, and multi-tenancy types come from `@thebookingkit/server`. Database row types are listed in the [db reference](/api-reference/db/#select-types).
 
 ## Core types
 
@@ -12,9 +14,10 @@ interface Slot {
   endTime: string;     // UTC ISO-8601
   localStart: string;  // Formatted in customer timezone
   localEnd: string;
+  releaseMetadata?: { discountPercent: number };  // Only with "discount_incentive"
 }
 
-/** Date range for queries */
+/** Date range for queries. UTC midnight means that calendar date */
 interface DateRange {
   start: Date;
   end: Date;
@@ -24,25 +27,38 @@ interface DateRange {
 interface AvailabilityRuleInput {
   rrule: string;
   startTime: string;    // "HH:mm"
-  endTime: string;      // "HH:mm"
+  endTime: string;      // "HH:mm". At or before startTime means the next day
   timezone: string;     // IANA timezone
-  validFrom?: Date | null;
-  validUntil?: Date | null;
+  validFrom?: Date | null;   // First local date, inclusive
+  validUntil?: Date | null;  // Last local date, inclusive
 }
 
 /** Availability override input */
 interface AvailabilityOverrideInput {
-  date: Date;
-  startTime?: string | null;
+  date: Date;                  // UTC midnight of the local date
+  startTime?: string | null;   // Omit both times to block the whole date
   endTime?: string | null;
-  isUnavailable: boolean;
+  isUnavailable: boolean;      // true blocks the hours, false replaces the date's hours
+  timezone?: string;           // Only used when there are no rules
 }
+
+type BookingStatus =
+  | "pending"
+  | "confirmed"
+  | "cancelled"
+  | "rejected"
+  | "completed"
+  | "no_show"
+  | "rescheduled";
 
 /** Existing booking input */
 interface BookingInput {
+  id?: string;             // Used to exclude a booking from its own conflict check
   startsAt: Date;
   endsAt: Date;
-  status: string;
+  status: BookingStatus;
+  resourceId?: string;     // Resource bookings only
+  guestCount?: number;     // Default: 1
 }
 
 /** Slot computation options */
@@ -53,6 +69,7 @@ interface SlotComputeOptions {
   slotInterval?: number;   // Default: same as duration
   eventTypeId?: string;
   now?: Date;              // Reference point for filtering past slots (default: current time)
+  slotRelease?: SlotReleaseConfig;  // Release slots gradually
 }
 
 /** Slot availability check result */
@@ -88,7 +105,7 @@ interface MemberBookingCount {
 
 interface AssignmentResult {
   hostId: string;
-  reason: string;
+  reason: "fixed_host" | "highest_priority" | "weight_balanced";
 }
 ```
 
@@ -109,59 +126,228 @@ interface CancellationFeeResult {
   matchedTier: CancellationPolicyTier;
 }
 
-type PaymentType = "prepayment" | "no_show_hold" | "cancellation_fee";
+type PaymentType = "prepayment" | "deposit" | "no_show_hold" | "cancellation_fee";
+
+/** Set one of the two. All amounts are in the currency's smallest unit */
+interface DepositConfig {
+  depositCents?: number | null;
+  depositPercentage?: number | null;
+}
+
+interface PaymentRecord {
+  id: string;
+  bookingId: string;
+  stripePaymentIntentId: string | null;
+  amountCents: number;
+  currency: string;
+  status:
+    | "pending"
+    | "authorized"
+    | "succeeded"
+    | "failed"
+    | "refunded"
+    | "partially_refunded"
+    | "released";
+  paymentType: PaymentType;
+  refundAmountCents: number;
+  createdAt: Date;
+}
+
+interface PaymentSummary {
+  totalRevenueCents: number;
+  totalRefundedCents: number;
+  netRevenueCents: number;
+  depositRevenueCents: number;
+  countByStatus: Record<string, number>;
+  countByType: Record<PaymentType, number>;
+  totalPayments: number;
+}
 ```
+
+## Resource types
+
+See the [Resource Engine reference](/api-reference/resource-engine/#types) for `ResourceInput`, `ResourceSlot`, `ResourceSlotOptions`, and the related result types.
 
 ## Webhook types
 
+From `@thebookingkit/server`.
+
 ```typescript
+type WebhookTrigger =
+  | "BOOKING_CREATED"
+  | "BOOKING_CONFIRMED"
+  | "BOOKING_CANCELLED"
+  | "BOOKING_RESCHEDULED"
+  | "BOOKING_REJECTED"
+  | "BOOKING_COMPLETED"
+  | "BOOKING_NO_SHOW"
+  | "BOOKING_PAID"
+  | "PAYMENT_REFUNDED"
+  | "FORM_SUBMITTED"
+  | "OOO_CREATED"
+  | "RECURRING_SERIES_CREATED"
+  | "OCCURRENCE_CANCELLED"
+  | "OCCURRENCE_RESCHEDULED"
+  | "RESOURCE_BOOKED"
+  | "RESOURCE_RELEASED"
+  | "SLOT_RELEASED"
+  | "WALK_IN_ADDED"
+  | "WALK_IN_STARTED"
+  | "WALK_IN_COMPLETED"
+  | "WALK_IN_CANCELLED";
+
 interface WebhookSubscription {
   id: string;
-  url: string;
+  subscriberUrl: string;
   triggers: WebhookTrigger[];
-  secret: string;
+  secret?: string;
   isActive: boolean;
+  organizationId?: string | null;
+  eventTypeId?: string;       // Only events of this event type
+  teamId?: string;            // Only events of this team
+  payloadTemplate?: string;
 }
 
+/** The JSON body that is sent */
 interface WebhookEnvelope {
-  id: string;
-  trigger: WebhookTrigger;
+  triggerEvent: WebhookTrigger;
+  createdAt: string;          // UTC ISO-8601
   payload: WebhookPayload;
-  signature: string;
-  timestamp: number;
-  subscriptionId: string;
+}
+
+interface WebhookPayload {
+  bookingId: string;
+  eventType: string;
+  startTime: string;
+  endTime: string;
+  organizer: { name: string; email: string };
+  attendees: WebhookAttendee[];
+  status: string;
+  responses?: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
+}
+
+interface WebhookAttendee {
+  email: string;
+  name: string;
+  phone?: string;
 }
 ```
 
+The signature and timestamp are sent as headers, not in the body. See the [server reference](/api-reference/server/#webhooks).
+
 ## Workflow types
 
-```typescript
-type WorkflowTrigger = "booking.created" | "booking.confirmed" | "booking.cancelled" | "booking.rescheduled" | "booking.completed" | "booking.no_show" | "booking.reminder";
+From `@thebookingkit/server`.
 
-type WorkflowActionType = "send_email" | "send_sms" | "fire_webhook" | "update_status" | "sync_calendar";
+```typescript
+type WorkflowTrigger =
+  | "booking_created"
+  | "booking_confirmed"
+  | "booking_cancelled"
+  | "booking_rescheduled"
+  | "before_event"
+  | "after_event"
+  | "payment_received"
+  | "payment_failed"
+  | "deposit_collected"
+  | "deposit_refunded"
+  | "no_show_confirmed"
+  | "form_submitted";
+
+type WorkflowActionType =
+  | "send_email"
+  | "send_sms"
+  | "fire_webhook"
+  | "update_status"
+  | "create_calendar_event";
+
+interface WorkflowCondition {
+  field: string;
+  operator: "equals" | "not_equals" | "contains" | "in";
+  value: string | string[];
+}
 
 interface WorkflowDefinition {
+  id: string;
   name: string;
   trigger: WorkflowTrigger;
   conditions: WorkflowCondition[];
   actions: WorkflowAction[];
+  isActive: boolean;
+}
+
+type WorkflowAction =
+  | { type: "send_email"; to: string; subject: string; body: string }
+  | { type: "send_sms"; to: string; body: string }
+  | {
+      type: "fire_webhook";
+      url: string;
+      payload?: string;
+      method?: "POST" | "PUT" | "PATCH";
+      headers?: Record<string, string>;
+    }
+  | { type: "update_status"; status: string }
+  | { type: "create_calendar_event"; notes?: string };
+```
+
+## Auth types
+
+From `@thebookingkit/server`.
+
+```typescript
+interface AuthUser {
+  id: string;
+  email: string;
+  name?: string;
+  role?: "admin" | "provider" | "member" | "customer";
+}
+
+interface AuthSession {
+  user: AuthUser;
+  expires: Date;
+}
+
+/** You implement this for your auth provider */
+interface AuthAdapter {
+  getCurrentUser(request: Request): Promise<AuthUser | null>;
+  getSession(request: Request): Promise<AuthSession | null>;
+  verifyToken(token: string): Promise<AuthUser | null>;
 }
 ```
 
+The other adapter interfaces are described in [Adapters](/database/adapters/).
+
 ## Multi-tenancy types
+
+From `@thebookingkit/server`.
 
 ```typescript
 type OrgRole = "owner" | "admin" | "member";
 
+interface OrgMember {
+  userId: string;
+  organizationId: string;
+  role: OrgRole;
+}
+
+interface OrgBranding {
+  logoUrl?: string;
+  primaryColor?: string;
+  accentColor?: string;
+  fontFamily?: string;
+}
+
+/** What resolveEffectiveSettings() returns */
 interface ResolvedSettings {
-  defaultTimezone: string;
-  defaultCurrency: string;
-  defaultBufferBefore: number;
-  defaultBufferAfter: number;
-  requiresConfirmation: boolean;
-  maxAdvanceDays: number;
-  minimumNoticeMinutes: number;
+  timezone: string;
+  currency: string;
+  bufferMinutes: number;
+  bufferBefore: number;
+  bufferAfter: number;
+  branding: OrgBranding;
+  bookingLimits: Record<string, unknown>;
 }
 ```
 
-See the full type definitions in `packages/core/src/` source files.
+Your editor shows the full definitions, with comments, from the `.d.ts` files in each package.

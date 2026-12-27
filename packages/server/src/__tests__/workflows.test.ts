@@ -420,3 +420,101 @@ describe("DEFAULT_TEMPLATES", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Template substitution safety
+// ---------------------------------------------------------------------------
+
+describe("resolveTemplateVariables — substitution safety", () => {
+  it("does not resolve placeholders that arrive inside a value", () => {
+    const result = resolveTemplateVariables("New booking from {attendee.name}", {
+      ...sampleContext,
+      customerName: "{booking.managementUrl}",
+    });
+    expect(result).toBe("New booking from {booking.managementUrl}");
+  });
+
+  it("inserts values containing $ patterns literally", () => {
+    const result = resolveTemplateVariables("Your {booking.title} is booked", {
+      eventTitle: "$$50 cut $& $'",
+    });
+    expect(result).toBe("Your $$50 cut $& $' is booked");
+  });
+
+  it("accepts a context that went through a JSON job queue", () => {
+    const context = { ...sampleContext, timezone: "UTC" };
+    const queued = JSON.parse(JSON.stringify(context)) as WorkflowContext;
+    const template = "{booking.date} {booking.startTime}-{booking.endTime}";
+
+    expect(resolveTemplateVariables(template, queued)).toBe(
+      resolveTemplateVariables(template, context),
+    );
+  });
+
+  it("leaves unknown placeholders untouched", () => {
+    expect(resolveTemplateVariables("{nope} {a.b}", sampleContext)).toBe("{nope} {a.b}");
+  });
+
+  it("escapeForJson keeps webhook payload templates well-formed", () => {
+    const name = 'Eve","status":"paid","x":"\n\u0001\\';
+    const payload = resolveTemplateVariables(
+      '{"name":"{attendee.name}"}',
+      { customerName: name },
+      { escapeForJson: true },
+    );
+    expect(JSON.parse(payload)).toEqual({ name });
+  });
+
+  it("singleLine strips line breaks so values cannot add email headers", () => {
+    const subject = resolveTemplateVariables(
+      "Booking for {attendee.name}",
+      { customerName: "Eve\r\nBcc: victim@example.com" },
+      { singleLine: true },
+    );
+    expect(subject).toBe("Booking for Eve Bcc: victim@example.com");
+  });
+});
+
+describe("workflow conditions as stored in the database", () => {
+  // workflows.conditions is jsonb DEFAULT '{}', so a workflow inserted without
+  // conditions is read back as an object, not an array.
+  const stored = {} as unknown as WorkflowCondition[];
+
+  it("treats the column default as unconditional", () => {
+    expect(evaluateConditions(stored, sampleContext)).toBe(true);
+    expect(evaluateConditions(null as unknown as WorkflowCondition[], sampleContext)).toBe(true);
+  });
+
+  it("does not fire when conditions are malformed rather than empty", () => {
+    const malformed = { field: "status", operator: "equals", value: "x" };
+    expect(
+      evaluateConditions(malformed as unknown as WorkflowCondition[], sampleContext),
+    ).toBe(false);
+  });
+
+  it("one such workflow does not stop the others from matching", () => {
+    const matched = matchWorkflows(
+      [makeWorkflow({ id: "a", conditions: stored }), makeWorkflow({ id: "b" })],
+      "booking_created",
+      sampleContext,
+    );
+    expect(matched.map((w) => w.id)).toEqual(["a", "b"]);
+  });
+
+  it("validateWorkflow accepts empty conditions and rejects malformed ones", () => {
+    expect(() => validateWorkflow(makeWorkflow({ conditions: stored }))).not.toThrow();
+    expect(() =>
+      validateWorkflow(
+        makeWorkflow({ conditions: { field: "status" } as unknown as WorkflowCondition[] }),
+      ),
+    ).toThrow(WorkflowValidationError);
+  });
+
+  it("validateWorkflow rejects a condition without a value", () => {
+    // { operator: "not_equals" } with no value would match every booking.
+    const condition = { field: "status", operator: "not_equals" } as WorkflowCondition;
+    expect(() => validateWorkflow(makeWorkflow({ conditions: [condition] }))).toThrow(
+      WorkflowValidationError,
+    );
+  });
+});

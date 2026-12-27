@@ -1,6 +1,8 @@
+import { sanitizeHeaderValue } from "../email-templates.js";
+
 /**
  * Email sending adapter interface.
- * Default implementation uses Resend. Swap to SendGrid, AWS SES,
+ * No implementation ships with the package. Implement it for Resend, SendGrid, AWS SES,
  * or Postmark by implementing this interface.
  */
 export interface EmailAdapter {
@@ -32,11 +34,22 @@ export interface SendEmailOptions {
   attachments?: EmailAttachment[];
   /** Tags for categorization */
   tags?: Record<string, string>;
+  /**
+   * The same for every attempt at the same notification to the same recipient.
+   * Job runners retry a whole step when one of its emails fails, so pass this to
+   * the provider (Resend: `Idempotency-Key`) or skip keys already sent;
+   * otherwise a retry can email the same person again.
+   */
+  idempotencyKey?: string;
 }
 
 /** An email attachment */
 export interface EmailAttachment {
   filename: string;
+  /**
+   * Raw file content; strings are UTF-8 text, not base64. Providers that
+   * expect base64 (Resend, SendGrid, Postmark) need the adapter to encode it.
+   */
   content: string | Buffer;
   contentType?: string;
 }
@@ -77,14 +90,14 @@ export function generateICSAttachment(booking: {
     "CALSCALE:GREGORIAN",
     "METHOD:PUBLISH",
     "BEGIN:VEVENT",
-    `UID:${booking.id}@thebookingkit`,
+    `UID:${sanitizeHeaderValue(booking.id)}@thebookingkit`,
     `DTSTART:${formatICSDate(booking.startsAt)}`,
     `DTEND:${formatICSDate(booking.endsAt)}`,
     `SUMMARY:${escapeICS(booking.title)}`,
     booking.location ? `LOCATION:${escapeICS(booking.location)}` : "",
     booking.description ? `DESCRIPTION:${escapeICS(booking.description)}` : "",
-    booking.organizerEmail ? `ORGANIZER:mailto:${booking.organizerEmail}` : "",
-    `ATTENDEE:mailto:${booking.attendeeEmail}`,
+    booking.organizerEmail ? `ORGANIZER:mailto:${sanitizeHeaderValue(booking.organizerEmail)}` : "",
+    `ATTENDEE:mailto:${sanitizeHeaderValue(booking.attendeeEmail)}`,
     `DTSTAMP:${formatICSDate(new Date())}`,
     "END:VEVENT",
     "END:VCALENDAR",
@@ -104,6 +117,6 @@ function escapeICS(text: string): string {
     .replace(/\\/g, "\\\\")
     .replace(/;/g, "\\;")
     .replace(/,/g, "\\,")
-    .replace(/\r/g, "\\r")
-    .replace(/\n/g, "\\n");
+    // RFC 5545 has a single line-break escape, \n
+    .replace(/\r\n|\r|\n/g, "\\n");
 }

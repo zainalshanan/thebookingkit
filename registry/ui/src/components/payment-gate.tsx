@@ -1,5 +1,8 @@
-import React, { useState, useCallback } from "react";
+"use client";
+
+import React, { useRef, useState, useCallback } from "react";
 import { cn } from "../utils/cn.js";
+import { formatAmount } from "../utils/currency.js";
 
 /** What kind of payment is being collected. Drives copy and labels. */
 export type PaymentGateMode = "prepayment" | "deposit" | "no_show_hold";
@@ -22,8 +25,19 @@ export interface PaymentGateProps {
    * the remaining balance ("Balance of $X due at the appointment").
    */
   totalPriceCents?: number;
-  /** Called when payment succeeds */
-  onPaymentSuccess: (paymentIntentId: string) => void;
+  /**
+   * Confirms the payment with your provider when the customer presses the pay
+   * button (e.g. calls `stripe.confirmPayment()`). Resolve with the
+   * PaymentIntent (or SetupIntent) ID once the money is secured; throw to show
+   * the error and let the customer retry. Anything but an ID counts as a failure.
+   */
+  onConfirmPayment: () => Promise<string>;
+  /**
+   * Called with that ID after `onConfirmPayment` succeeded. If it fails, the
+   * error is shown and pressing the button again only repeats this call: the
+   * card is not charged twice.
+   */
+  onPaymentSuccess: (paymentIntentId: string) => void | Promise<void>;
   /** Called when payment fails */
   onPaymentError?: (error: string) => void;
   /** Called when the user cancels/goes back */
@@ -65,6 +79,18 @@ const MODE_COPY: Record<PaymentGateMode, { title: string; verb: string }> = {
  *   amountCents={2500}
  *   currency="USD"
  *   clientSecret={clientSecret}
+ *   onConfirmPayment={async () => {
+ *     const { error, paymentIntent } = await stripe.confirmPayment({
+ *       elements,
+ *       redirect: "if_required",
+ *     });
+ *     if (error) throw new Error(error.message);
+ *     // "requires_capture" is an authorized deposit or no-show hold
+ *     if (!["succeeded", "requires_capture"].includes(paymentIntent.status)) {
+ *       throw new Error("The payment is not complete yet.");
+ *     }
+ *     return paymentIntent.id;
+ *   }}
  *   onPaymentSuccess={(id) => confirmBooking(id)}
  *   renderPaymentElement={() => <PaymentElement />}
  * />
@@ -76,6 +102,7 @@ export function PaymentGate({
   clientSecret,
   mode = "prepayment",
   totalPriceCents,
+  onConfirmPayment,
   onPaymentSuccess,
   onPaymentError,
   onCancel,
@@ -86,7 +113,14 @@ export function PaymentGate({
   renderPaymentElement,
 }: PaymentGateProps) {
   const [internalProcessing, setInternalProcessing] = useState(false);
-  const processing = externalProcessing ?? internalProcessing;
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  /** Client secret whose payment is confirmed and handled by the parent */
+  const [doneSecret, setDoneSecret] = useState<string | null>(null);
+  /** Last confirmed payment: a retry after it must not charge the card again */
+  const confirmed = useRef<{ secret: string; paymentId: string } | null>(null);
+  const inFlight = useRef(false);
+  const processing = externalProcessing || internalProcessing;
+  const isDone = doneSecret === clientSecret;
 
   const formattedAmount = formatAmount(amountCents, currency);
   const copy = MODE_COPY[mode];
@@ -99,24 +133,36 @@ export function PaymentGate({
   const handleSubmit = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
-      if (processing) return;
+      if (processing || isDone || inFlight.current) return;
 
+      inFlight.current = true;
       setInternalProcessing(true);
+      setErrorMessage(null);
 
+      const isConfirmed = () => confirmed.current?.secret === clientSecret;
       try {
-        // This component acts as a UI shell. On form submit it signals the parent
-        // via onPaymentSuccess with the clientSecret. The parent is responsible
-        // for calling stripe.confirmPayment() and handling the result.
-        onPaymentSuccess(clientSecret);
+        let payment = isConfirmed() ? confirmed.current : null;
+        if (!payment) {
+          const paymentId = await onConfirmPayment();
+          if (typeof paymentId !== "string" || !paymentId) {
+            throw new Error("The payment could not be confirmed.");
+          }
+          payment = confirmed.current = { secret: clientSecret, paymentId };
+        }
+        await onPaymentSuccess(payment.paymentId);
+        setDoneSecret(clientSecret);
       } catch (err) {
         const message =
-          err instanceof Error ? err.message : "Payment failed";
-        onPaymentError?.(message);
+          err instanceof Error && err.message ? err.message : "Payment failed";
+        setErrorMessage(message);
+        // With the money taken, what failed is the parent's own follow-up
+        if (!isConfirmed()) onPaymentError?.(message);
       } finally {
+        inFlight.current = false;
         setInternalProcessing(false);
       }
     },
-    [processing, clientSecret, onPaymentSuccess, onPaymentError],
+    [processing, isDone, clientSecret, onConfirmPayment, onPaymentSuccess, onPaymentError],
   );
 
   return (
@@ -149,11 +195,17 @@ export function PaymentGate({
           )}
         </div>
 
+        {errorMessage && (
+          <div className="tbk-alert tbk-alert-error" role="alert">
+            {errorMessage}
+          </div>
+        )}
+
         <div className="tbk-payment-actions">
           <button
             type="submit"
             className="tbk-button-primary"
-            disabled={processing}
+            disabled={processing || isDone}
           >
             {processing ? "Processing..." : buttonLabel}
           </button>
@@ -172,17 +224,4 @@ export function PaymentGate({
       </form>
     </div>
   );
-}
-
-/** Format an amount in cents to a display string */
-function formatAmount(amountCents: number, currency: string): string {
-  const amount = amountCents / 100;
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency: currency.toUpperCase(),
-    }).format(amount);
-  } catch {
-    return `${currency.toUpperCase()} ${amount.toFixed(2)}`;
-  }
 }

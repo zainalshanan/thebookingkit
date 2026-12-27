@@ -1,4 +1,6 @@
-import React, { useCallback, useState } from "react";
+"use client";
+
+import React, { useCallback, useRef, useState } from "react";
 import { cn } from "../utils/cn.js";
 
 /** Walk-in queue entry for provider management */
@@ -41,7 +43,7 @@ export interface QueueManagerProps {
  *
  * Shows the full walk-in queue with customer details, wait times,
  * and action buttons for managing the service lifecycle. Supports
- * drag-to-reorder for priority changes.
+ * drag-to-reorder (or the up/down buttons) for priority changes.
  *
  * @example
  * ```tsx
@@ -65,16 +67,25 @@ export function QueueManager({
   className,
   style,
 }: QueueManagerProps) {
-  const [loadingId, setLoadingId] = useState<string | null>(null);
+  // Several entries can be busy at once; each stays locked until its own action ends
+  const [loadingIds, setLoadingIds] = useState<ReadonlySet<string>>(new Set());
+  const busy = useRef(new Set<string>());
+  const [error, setError] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
 
   const withLoading = useCallback(
     (id: string, action: (id: string) => Promise<void>) => async () => {
-      setLoadingId(id);
+      if (busy.current.has(id)) return;
+      busy.current.add(id);
+      setLoadingIds(new Set(busy.current));
+      setError(null);
       try {
         await action(id);
+      } catch (err) {
+        setError(errorMessage(err));
       } finally {
-        setLoadingId(null);
+        busy.current.delete(id);
+        setLoadingIds(new Set(busy.current));
       }
     },
     [],
@@ -95,14 +106,15 @@ export function QueueManager({
     setDragOverId(null);
   };
 
-  const handleDrop = async (e: React.DragEvent, targetId: string) => {
+  const handleDrop = (e: React.DragEvent, targetId: string) => {
     e.preventDefault();
     setDragOverId(null);
+    void moveEntry(e.dataTransfer.getData("text/plain"), targetId);
+  };
 
-    if (!onReorder) return;
-
-    const sourceId = e.dataTransfer.getData("text/plain");
-    if (sourceId === targetId) return;
+  /** Put one queued entry in another's place */
+  const moveEntry = async (sourceId: string, targetId: string | undefined) => {
+    if (!onReorder || !targetId || sourceId === targetId) return;
 
     const queuedEntries = entries.filter((en) => en.status === "queued");
     const ids = queuedEntries.map((en) => en.id);
@@ -119,13 +131,19 @@ export function QueueManager({
       .filter((en) => en.status === "in_service")
       .map((en) => en.id);
 
-    await onReorder([...inServiceIds, ...ids]);
+    setError(null);
+    try {
+      await onReorder([...inServiceIds, ...ids]);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
   };
 
-  const inService = entries.find((e) => e.status === "in_service");
+  const inServiceEntries = entries.filter((e) => e.status === "in_service");
+  const hasInService = inServiceEntries.length > 0;
   const queued = entries.filter((e) => e.status === "queued");
 
-  const isLoading = (id: string) => loadingId === id;
+  const isLoading = (id: string) => loadingIds.has(id);
 
   const formatTime = (date: Date) =>
     date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
@@ -143,58 +161,66 @@ export function QueueManager({
         <span className="tbk-badge">{entries.length} total</span>
       </div>
 
+      {error && (
+        <div className="tbk-alert tbk-alert-error" role="alert">
+          {error}
+        </div>
+      )}
+
       {/* In-Service Entry */}
-      {inService && (
+      {inServiceEntries.length > 0 && (
         <div className="tbk-queue-in-service">
           <div className="tbk-queue-in-service-label">Now Serving</div>
-          <div className="tbk-queue-card tbk-queue-card-active">
-            <div className="tbk-queue-card-header">
-              <span className="tbk-queue-card-name">
-                {inService.customerName}
-              </span>
-              <span className="tbk-queue-card-service">
-                {inService.serviceName} ({inService.durationMinutes} min)
-              </span>
-            </div>
-            {(inService.customerPhone || inService.customerEmail) && (
-              <div className="tbk-queue-card-contact">
-                {inService.customerPhone && (
-                  <span>{inService.customerPhone}</span>
-                )}
-                {inService.customerEmail && (
-                  <span>{inService.customerEmail}</span>
-                )}
+          {inServiceEntries.map((inService) => (
+            <div key={inService.id} className="tbk-queue-card tbk-queue-card-active">
+              <div className="tbk-queue-card-header">
+                <span className="tbk-queue-card-name">
+                  {inService.customerName}
+                </span>
+                <span className="tbk-queue-card-service">
+                  {inService.serviceName} ({inService.durationMinutes} min)
+                </span>
               </div>
-            )}
-            {inService.notes && (
-              <div className="tbk-queue-card-notes">{inService.notes}</div>
-            )}
-            <div className="tbk-queue-card-actions">
-              <button
-                type="button"
-                className="tbk-button-primary"
-                onClick={withLoading(inService.id, onCompleteService)}
-                disabled={isLoading(inService.id)}
-              >
-                {isLoading(inService.id) ? "..." : "Complete"}
-              </button>
-              <button
-                type="button"
-                className="tbk-button-danger"
-                onClick={withLoading(inService.id, onMarkNoShow)}
-                disabled={isLoading(inService.id)}
-              >
-                No-Show
-              </button>
+              {(inService.customerPhone || inService.customerEmail) && (
+                <div className="tbk-queue-card-contact">
+                  {inService.customerPhone && (
+                    <span>{inService.customerPhone}</span>
+                  )}
+                  {inService.customerEmail && (
+                    <span>{inService.customerEmail}</span>
+                  )}
+                </div>
+              )}
+              {inService.notes && (
+                <div className="tbk-queue-card-notes">{inService.notes}</div>
+              )}
+              <div className="tbk-queue-card-actions">
+                <button
+                  type="button"
+                  className="tbk-button-primary"
+                  onClick={withLoading(inService.id, onCompleteService)}
+                  disabled={isLoading(inService.id)}
+                >
+                  {isLoading(inService.id) ? "..." : "Complete"}
+                </button>
+                <button
+                  type="button"
+                  className="tbk-button-danger"
+                  onClick={withLoading(inService.id, onMarkNoShow)}
+                  disabled={isLoading(inService.id)}
+                >
+                  No-Show
+                </button>
+              </div>
             </div>
-          </div>
+          ))}
         </div>
       )}
 
       {/* Queued Entries */}
       {queued.length > 0 ? (
         <div className="tbk-queue-list" role="list">
-          {queued.map((entry) => (
+          {queued.map((entry, index) => (
             <div
               key={entry.id}
               className={cn(
@@ -242,9 +268,9 @@ export function QueueManager({
                   type="button"
                   className="tbk-button-primary"
                   onClick={withLoading(entry.id, onStartService)}
-                  disabled={isLoading(entry.id) || !!inService}
+                  disabled={isLoading(entry.id) || hasInService}
                   title={
-                    inService
+                    hasInService
                       ? "Complete the current service first"
                       : "Start service"
                   }
@@ -267,12 +293,34 @@ export function QueueManager({
                 >
                   Remove
                 </button>
+                {onReorder && (
+                  <>
+                    <button
+                      type="button"
+                      className="tbk-button-secondary"
+                      onClick={() => moveEntry(entry.id, queued[index - 1]?.id)}
+                      disabled={index === 0}
+                      aria-label={`Move ${entry.customerName} up`}
+                    >
+                      &uarr;
+                    </button>
+                    <button
+                      type="button"
+                      className="tbk-button-secondary"
+                      onClick={() => moveEntry(entry.id, queued[index + 1]?.id)}
+                      disabled={index === queued.length - 1}
+                      aria-label={`Move ${entry.customerName} down`}
+                    >
+                      &darr;
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           ))}
         </div>
       ) : (
-        !inService && (
+        !hasInService && (
           <div className="tbk-queue-empty">
             No walk-ins in queue.
           </div>
@@ -280,4 +328,8 @@ export function QueueManager({
       )}
     </div>
   );
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error && err.message ? err.message : "Something went wrong.";
 }

@@ -7,6 +7,7 @@
  */
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { isValidTimezone } from "@thebookingkit/core";
 
 // ---------------------------------------------------------------------------
 // Standard Response Types
@@ -181,12 +182,16 @@ export interface GeneratedApiKey {
  * Only the hash is stored in the database.
  *
  * @param prefix - Key prefix (e.g., "sk_live_" or "sk_test_")
+ * @param secret - Optional HMAC secret (defaults to THEBOOKINGKIT_API_KEY_SECRET env var)
  * @returns Generated key with hash for storage
  */
-export function generateApiKey(prefix: string = "sk_live_"): GeneratedApiKey {
+export function generateApiKey(
+  prefix: string = "sk_live_",
+  secret?: string,
+): GeneratedApiKey {
   const rawKey = randomBytes(32).toString("hex");
   const key = `${prefix}${rawKey}`;
-  const hash = hashApiKey(key);
+  const hash = hashApiKey(key, secret);
   const displayPrefix = key.slice(0, prefix.length + 8) + "...";
 
   return { key, prefix: displayPrefix, hash };
@@ -219,10 +224,17 @@ export function hashApiKey(key: string, secret?: string): string {
  *
  * @param key - The key to verify
  * @param storedHash - The hash stored in the database
- * @returns Whether the key is valid
+ * @param secret - Optional HMAC secret; must be the one the key was hashed with
+ *   (defaults to THEBOOKINGKIT_API_KEY_SECRET env var)
+ * @returns Whether the key matches. Expiry and scopes are separate checks: see
+ *   `isKeyExpired()` and `hasScope()`.
  */
-export function verifyApiKey(key: string, storedHash: string): boolean {
-  const hash = hashApiKey(key);
+export function verifyApiKey(
+  key: string,
+  storedHash: string,
+  secret?: string,
+): boolean {
+  const hash = hashApiKey(key, secret);
 
   // Constant-time comparison — both buffers must be the same length
   const a = Buffer.from(hash, "hex");
@@ -251,11 +263,11 @@ export function hasScope(
  * Check if an API key has expired.
  *
  * @param expiresAt - Optional expiry timestamp
- * @returns Whether the key is expired
+ * @returns Whether the key is expired. An invalid date counts as expired.
  */
 export function isKeyExpired(expiresAt: Date | undefined | null): boolean {
   if (!expiresAt) return false;
-  return expiresAt.getTime() < Date.now();
+  return !(expiresAt.getTime() >= Date.now());
 }
 
 // ---------------------------------------------------------------------------
@@ -279,7 +291,11 @@ export interface RateLimitResult {
 /**
  * Check if a request should be allowed under rate limiting.
  *
- * Uses a fixed 1-minute window.
+ * Uses a fixed 1-minute window, so up to twice the limit can pass around a
+ * window boundary. The function is pure: load and save the state atomically
+ * (or concurrent requests are undercounted), expire stored state after a
+ * minute, and key it on something the client cannot choose, such as the API
+ * key's ID.
  *
  * @param state - Current rate limit state
  * @param limit - Maximum requests per minute
@@ -294,20 +310,9 @@ export function checkRateLimit(
   const windowMs = 60 * 1000; // 1 minute
   const windowStart = nowMs - (nowMs % windowMs);
 
-  // New window or no existing state
-  if (!state || state.windowStartMs !== windowStart) {
-    return {
-      result: {
-        allowed: true,
-        remaining: limit - 1,
-        resetMs: windowStart + windowMs,
-        limit,
-      },
-      newState: { count: 1, windowStartMs: windowStart },
-    };
-  }
-
-  const newCount = state.count + 1;
+  // Start from zero in a new window
+  const count = state?.windowStartMs === windowStart ? state.count : 0;
+  const newCount = count + 1;
   const allowed = newCount <= limit;
 
   return {
@@ -328,6 +333,8 @@ export function checkRateLimit(
 /**
  * Encode a cursor for pagination (base64 JSON).
  *
+ * Cursors are neither signed nor encrypted: clients can read and change them.
+ *
  * @param data - The cursor data to encode
  * @returns Base64-encoded cursor string
  */
@@ -337,6 +344,9 @@ export function encodeCursor(data: Record<string, unknown>): string {
 
 /**
  * Decode a pagination cursor.
+ *
+ * The result is untrusted input: check each field before using it in a query,
+ * and take tenant and owner filters from the session, never from the cursor.
  *
  * @param cursor - The base64-encoded cursor string
  * @returns The decoded cursor data, or null if invalid
@@ -401,6 +411,10 @@ export function validateSlotQueryParams(params: {
     errors.push({ field: "providerId", message: "providerId must be a valid UUID" });
   }
 
+  if (params.teamId && !UUID_RE.test(params.teamId)) {
+    errors.push({ field: "teamId", message: "teamId must be a valid UUID" });
+  }
+
   if (params.eventTypeId && !UUID_RE.test(params.eventTypeId)) {
     errors.push({ field: "eventTypeId", message: "eventTypeId must be a valid UUID" });
   }
@@ -433,6 +447,13 @@ export function validateSlotQueryParams(params: {
         }
       }
     }
+  }
+
+  if (params.timezone && !isValidTimezone(params.timezone)) {
+    errors.push({
+      field: "timezone",
+      message: `Invalid timezone: "${params.timezone}"`,
+    });
   }
 
   return { valid: errors.length === 0, errors };

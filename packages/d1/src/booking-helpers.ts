@@ -62,8 +62,8 @@ export interface D1AvailabilityOverrideRow {
  * const rows = await db.select().from(bookings)
  *   .where(and(
  *     eq(bookings.barberId, barberId),
- *     gte(bookings.startsAt, bounds.gte),
  *     lte(bookings.startsAt, bounds.lte),
+ *     gt(bookings.endsAt, bounds.gte),
  *   )).all();
  *
  * const inputs = d1BookingRowsToInputs(rows);
@@ -183,14 +183,18 @@ export function encodeD1Date(value: Date | string, timezone?: string): string {
  * @param dateStr - "YYYY-MM-DD" date string.
  * @returns `{ gte, lte }` strings ready for Drizzle's `gte()`/`lte()` helpers.
  *
+ * Filter on overlap, as below: `startsAt <= lte AND endsAt > gte`. Filtering on
+ * `startsAt` alone drops a booking that began before midnight and runs into the
+ * day, and the slot engine then offers time that is already taken.
+ *
  * @example
  * ```ts
  * const bounds = d1DayBounds("2026-03-09");
  * const rows = await db.select().from(bookings)
  *   .where(and(
  *     eq(bookings.barberId, barberId),
- *     gte(bookings.startsAt, bounds.gte),
  *     lte(bookings.startsAt, bounds.lte),
+ *     gt(bookings.endsAt, bounds.gte),
  *   )).all();
  * ```
  */
@@ -215,8 +219,8 @@ export function d1DayBounds(dateStr: string): { gte: string; lte: string } {
  * const rows = await db.select().from(bookings)
  *   .where(and(
  *     eq(bookings.barberId, barberId),
- *     gte(bookings.startsAt, bounds.gte),
  *     lte(bookings.startsAt, bounds.lte),
+ *     gt(bookings.endsAt, bounds.gte),
  *   )).all();
  *
  * // 2. Feed into slot engine — same UTC boundary, no format mismatch

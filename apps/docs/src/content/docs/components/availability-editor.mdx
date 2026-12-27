@@ -3,39 +3,55 @@ title: AvailabilityEditor
 description: Weekly schedule builder with RRULE output.
 ---
 
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../../registry/ui/src/components/availability-editor.tsx?raw';
+
 A visual editor for building weekly availability schedules. Outputs RRULE strings for storage in the database.
 
 ## Install
 
 ```bash
-npx thebookingkit add availability-editor
+npx @thebookingkit/cli add availability-editor
 ```
 
 ## Usage
 
 ```tsx
-import { AvailabilityEditor, scheduleToRRules } from "./components/availability-editor";
+import { useState } from "react";
+import {
+  AvailabilityEditor,
+  scheduleToRRules,
+  type WeeklySchedule,
+} from "@/components/thebookingkit/availability-editor";
 
-function AvailabilityPage() {
+export function AvailabilityPage() {
   const [schedule, setSchedule] = useState<WeeklySchedule>({
-    monday: [{ start: "09:00", end: "17:00" }],
-    tuesday: [{ start: "09:00", end: "17:00" }],
-    wednesday: [{ start: "09:00", end: "17:00" }],
-    thursday: [{ start: "09:00", end: "17:00" }],
-    friday: [{ start: "09:00", end: "17:00" }],
+    monday: [{ startTime: "09:00", endTime: "17:00" }],
+    tuesday: [{ startTime: "09:00", endTime: "17:00" }],
+    wednesday: [{ startTime: "09:00", endTime: "17:00" }],
+    thursday: [{ startTime: "09:00", endTime: "17:00" }],
+    friday: [{ startTime: "09:00", endTime: "17:00" }],
     saturday: [],
     sunday: [],
   });
 
-  const handleSave = () => {
-    const rrules = scheduleToRRules(schedule, "America/New_York");
-    // Save rrules to database
+  const handleSave = async (value: WeeklySchedule) => {
+    // [{ rrule: "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", startTime: "09:00",
+    //    endTime: "17:00", timezone: "America/New_York" }]
+    const rules = scheduleToRRules(value, "America/New_York");
+    const res = await fetch("/api/availability", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rules }),
+    });
+    if (!res.ok) throw new Error("The schedule could not be saved.");
   };
 
   return (
     <AvailabilityEditor
-      schedule={schedule}
-      onScheduleChange={setSchedule}
+      value={schedule}
+      onChange={setSchedule}
+      onSave={handleSave}
       timezone="America/New_York"
     />
   );
@@ -45,51 +61,6 @@ function AvailabilityPage() {
 ## Props
 
 ```typescript
-interface AvailabilityEditorProps {
-  /** Current weekly schedule */
-  value: WeeklySchedule;
-  /** Callback when schedule changes */
-  onChange: (schedule: WeeklySchedule) => void;
-  /** Callback when schedule is saved */
-  onSave?: (schedule: WeeklySchedule) => void;
-  /** Provider's timezone */
-  timezone?: string;
-  /** Callback when timezone is changed */
-  onTimezoneChange?: (timezone: string) => void;
-  /** Whether the editor is in a saving state */
-  isSaving?: boolean;
-  /** Additional CSS class name */
-  className?: string;
-  /** Inline styles */
-  style?: React.CSSProperties;
-}
-
-interface WeeklySchedule {
-  [key: string]: TimeRange[];
-}
-
-interface TimeRange {
-  startTime: string; // "HH:mm"
-  endTime: string;   // "HH:mm"
-}
-```
-
-## Features
-
-- Edit availability for each day of the week
-- Add multiple time blocks per day (e.g., morning + afternoon with lunch break)
-- Time picker inputs for precise start/end times
-- Copy schedule from one day to all other days
-- Remove individual time ranges or entire days
-- Optional timezone selector
-- `scheduleToRRules()` helper converts the visual schedule to RRULE strings for database storage
-
-## Source
-
-```tsx
-import React, { useState, useCallback } from "react";
-import { cn } from "../utils/cn.js";
-
 /** A time range for a day of the week */
 export interface TimeRange {
   startTime: string; // "HH:mm"
@@ -118,251 +89,18 @@ export interface AvailabilityEditorProps {
   /** Inline styles */
   style?: React.CSSProperties;
 }
-
-const DAYS_OF_WEEK = [
-  { key: "monday", label: "Monday" },
-  { key: "tuesday", label: "Tuesday" },
-  { key: "wednesday", label: "Wednesday" },
-  { key: "thursday", label: "Thursday" },
-  { key: "friday", label: "Friday" },
-  { key: "saturday", label: "Saturday" },
-  { key: "sunday", label: "Sunday" },
-];
-
-/**
- * Visual editor for weekly recurring availability hours.
- *
- * Providers define their available hours for each day of the week.
- * Multiple time ranges per day are supported (e.g., 9-12 and 1-5).
- * Generates RRULE-compatible schedules.
- *
- * @example
- * ```tsx
- * <AvailabilityEditor
- *   value={schedule}
- *   onChange={setSchedule}
- *   onSave={handleSave}
- *   timezone="America/New_York"
- * />
- * ```
- */
-export function AvailabilityEditor({
-  value,
-  onChange,
-  onSave,
-  timezone,
-  onTimezoneChange,
-  isSaving = false,
-  className,
-  style,
-}: AvailabilityEditorProps) {
-  const addTimeRange = useCallback(
-    (day: string) => {
-      const existing = value[day] ?? [];
-      const lastEnd = existing.length > 0 ? existing[existing.length - 1].endTime : "09:00";
-      onChange({
-        ...value,
-        [day]: [...existing, { startTime: lastEnd, endTime: "17:00" }],
-      });
-    },
-    [value, onChange],
-  );
-
-  const removeTimeRange = useCallback(
-    (day: string, index: number) => {
-      const existing = value[day] ?? [];
-      onChange({
-        ...value,
-        [day]: existing.filter((_, i) => i !== index),
-      });
-    },
-    [value, onChange],
-  );
-
-  const updateTimeRange = useCallback(
-    (day: string, index: number, field: "startTime" | "endTime", val: string) => {
-      const existing = value[day] ?? [];
-      const updated = existing.map((range, i) =>
-        i === index ? { ...range, [field]: val } : range,
-      );
-      onChange({ ...value, [day]: updated });
-    },
-    [value, onChange],
-  );
-
-  const copyToAllDays = useCallback(
-    (sourceDay: string) => {
-      const sourceRanges = value[sourceDay] ?? [];
-      const newSchedule: WeeklySchedule = {};
-      for (const day of DAYS_OF_WEEK) {
-        newSchedule[day.key] = [...sourceRanges.map((r) => ({ ...r }))];
-      }
-      onChange(newSchedule);
-    },
-    [value, onChange],
-  );
-
-  return (
-    <div className={cn("tbk-availability-editor", className)} style={style}>
-      {timezone && (
-        <div className="tbk-editor-timezone">
-          <span>Timezone: {timezone}</span>
-          {onTimezoneChange && (
-            <select
-              value={timezone}
-              onChange={(e) => onTimezoneChange((e.target as HTMLSelectElement).value)}
-              className="tbk-timezone-select"
-              aria-label="Provider timezone"
-            >
-              {COMMON_TIMEZONES.map((tz) => (
-                <option key={tz} value={tz}>{tz.replace(/_/g, " ")}</option>
-              ))}
-            </select>
-          )}
-        </div>
-      )}
-
-      <div className="tbk-days-list">
-        {DAYS_OF_WEEK.map((day) => {
-          const ranges = value[day.key] ?? [];
-          return (
-            <div key={day.key} className="tbk-day-row">
-              <div className="tbk-day-label">
-                <span>{day.label}</span>
-              </div>
-              <div className="tbk-day-ranges">
-                {ranges.length === 0 && (
-                  <span className="tbk-unavailable-label">Unavailable</span>
-                )}
-                {ranges.map((range, idx) => (
-                  <div key={idx} className="tbk-time-range">
-                    <input
-                      type="time"
-                      value={range.startTime}
-                      onChange={(e) =>
-                        updateTimeRange(day.key, idx, "startTime", (e.target as HTMLInputElement).value)
-                      }
-                      className="tbk-time-input"
-                      aria-label={`${day.label} start time ${idx + 1}`}
-                    />
-                    <span className="tbk-time-separator">to</span>
-                    <input
-                      type="time"
-                      value={range.endTime}
-                      onChange={(e) =>
-                        updateTimeRange(day.key, idx, "endTime", (e.target as HTMLInputElement).value)
-                      }
-                      className="tbk-time-input"
-                      aria-label={`${day.label} end time ${idx + 1}`}
-                    />
-                    <button
-                      type="button"
-                      className="tbk-remove-range"
-                      onClick={() => removeTimeRange(day.key, idx)}
-                      aria-label={`Remove time range ${idx + 1} for ${day.label}`}
-                    >
-                      &times;
-                    </button>
-                  </div>
-                ))}
-                <div className="tbk-day-actions">
-                  <button
-                    type="button"
-                    className="tbk-add-range"
-                    onClick={() => addTimeRange(day.key)}
-                  >
-                    + Add hours
-                  </button>
-                  {ranges.length > 0 && (
-                    <button
-                      type="button"
-                      className="tbk-copy-all"
-                      onClick={() => copyToAllDays(day.key)}
-                    >
-                      Copy to all days
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {onSave && (
-        <button
-          type="button"
-          className="tbk-button-primary"
-          onClick={() => onSave(value)}
-          disabled={isSaving}
-        >
-          {isSaving ? "Saving..." : "Save Availability"}
-        </button>
-      )}
-    </div>
-  );
-}
-
-/**
- * Convert a WeeklySchedule to RRULE strings for storage.
- *
- * Groups days with the same time ranges into single RRULE strings.
- */
-export function scheduleToRRules(
-  schedule: WeeklySchedule,
-): Array<{ rrule: string; startTime: string; endTime: string }> {
-  const dayMap: Record<string, string> = {
-    monday: "MO",
-    tuesday: "TU",
-    wednesday: "WE",
-    thursday: "TH",
-    friday: "FR",
-    saturday: "SA",
-    sunday: "SU",
-  };
-
-  // Group days by their time ranges
-  const groups = new Map<string, { days: string[]; startTime: string; endTime: string }>();
-
-  for (const [dayKey, ranges] of Object.entries(schedule)) {
-    const rruleDay = dayMap[dayKey];
-    if (!rruleDay) continue;
-
-    for (const range of ranges) {
-      const key = `${range.startTime}-${range.endTime}`;
-      const existing = groups.get(key);
-      if (existing) {
-        existing.days.push(rruleDay);
-      } else {
-        groups.set(key, {
-          days: [rruleDay],
-          startTime: range.startTime,
-          endTime: range.endTime,
-        });
-      }
-    }
-  }
-
-  return Array.from(groups.values()).map((group) => ({
-    rrule: `FREQ=WEEKLY;BYDAY=${group.days.join(",")}`,
-    startTime: group.startTime,
-    endTime: group.endTime,
-  }));
-}
-
-const COMMON_TIMEZONES = [
-  "America/New_York",
-  "America/Chicago",
-  "America/Denver",
-  "America/Los_Angeles",
-  "Europe/London",
-  "Europe/Paris",
-  "Europe/Berlin",
-  "Asia/Tokyo",
-  "Asia/Shanghai",
-  "Asia/Kolkata",
-  "Australia/Sydney",
-  "Pacific/Auckland",
-  "UTC",
-];
 ```
+
+## Features
+
+- Edit availability for each day of the week
+- Add multiple time blocks per day (e.g., morning + afternoon with lunch break)
+- Time picker inputs for precise start/end times. Saving is blocked while a range is empty or starts and ends at the same time (00:00 to 00:00 means the full day)
+- Copy schedule from one day to all other days
+- Remove individual time ranges or entire days
+- Optional timezone selector (pass `timezone` and `onTimezoneChange`)
+- `scheduleToRRules(schedule, timezone)` groups days with the same hours and returns `{ rrule, startTime, endTime, timezone }` for each group, ready to store and to pass to `getAvailableSlots()`. Server code can import it from `@/components/thebookingkit/utils/availability-rules`, which has no client code
+
+## Source
+
+<Code code={source} lang="tsx" title="availability-editor.tsx" />

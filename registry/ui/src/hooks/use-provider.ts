@@ -1,3 +1,5 @@
+"use client";
+
 import { useState, useEffect, useCallback } from "react";
 
 /** Provider profile data */
@@ -18,7 +20,10 @@ export interface UseProviderReturn {
   isLoading: boolean;
   /** Error if the session fetch failed */
   error: Error | null;
-  /** Sign out the current provider */
+  /**
+   * Sign out the current provider. Rejects (and sets `error`) when the server
+   * refuses, in which case the provider stays signed in.
+   */
   logout: () => Promise<void>;
 }
 
@@ -87,7 +92,21 @@ export function useProvider(options: UseProviderOptions = {}): UseProviderReturn
   }, [apiUrl]);
 
   const logout = useCallback(async () => {
-    await fetch("/api/auth/signout", { method: "POST", credentials: "include" });
+    setError(null);
+    try {
+      const res = await fetch("/api/auth/signout", {
+        method: "POST",
+        credentials: "include",
+      });
+      // 401 means there is no session left, which is what we wanted
+      if (!res.ok && res.status !== 401) {
+        throw new Error(`Failed to sign out: ${res.status}`);
+      }
+    } catch (err) {
+      const failure = err instanceof Error ? err : new Error("Failed to sign out");
+      setError(failure);
+      throw failure;
+    }
     setProvider(null);
     onLogout?.();
   }, [onLogout]);

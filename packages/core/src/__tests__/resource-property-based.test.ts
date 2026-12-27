@@ -3,6 +3,7 @@ import * as fc from "fast-check";
 import {
   getResourceAvailableSlots,
   assignResource,
+  isResourceSlotAvailable,
 } from "../resource-engine.js";
 import { ResourceUnavailableError } from "../errors.js";
 import type {
@@ -684,7 +685,10 @@ describe("Property-based: Resource Scheduling Invariants", () => {
                     window.startTime.getTime() < b.endsAt.getTime() &&
                     window.endTime.getTime() > b.startsAt.getTime(),
                 );
-                return !busy;
+                if (busy) return false;
+                // A resource that is closed at that time is not a candidate
+                return isResourceSlotAvailable([r], r.id, window.startTime, window.endTime)
+                  .available;
               });
 
               if (freeAndFit.length === 0) return;

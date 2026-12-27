@@ -125,6 +125,15 @@ function normalizeIntentStatus(
   return "processing";
 }
 
+/**
+ * Stripe refunds can also be `requires_action` (waiting for the customer's
+ * bank details) or `canceled` (Stripe documents this as a type of failure).
+ */
+function normalizeRefundStatus(status: string | null): RefundResult["status"] {
+  if (status === "succeeded" || status === "failed") return status;
+  return status === "canceled" ? "failed" : "pending";
+}
+
 export class StripePaymentAdapter implements PaymentAdapter {
   private readonly stripe: StripeLike;
   private readonly webhookSecret?: string;
@@ -161,6 +170,13 @@ export class StripePaymentAdapter implements PaymentAdapter {
     if (options.paymentMethodId) params.payment_method = options.paymentMethodId;
     if (options.offSession !== undefined) params.off_session = options.offSession;
     if (options.confirm !== undefined) params.confirm = options.confirm;
+    if (options.confirm && !options.offSession) {
+      // Confirming on-session needs a return_url unless redirects are ruled out.
+      params.automatic_payment_methods = {
+        enabled: true,
+        allow_redirects: "never",
+      };
+    }
 
     const requestOpts =
       options.connectedAccountId || options.idempotencyKey
@@ -253,6 +269,7 @@ export class StripePaymentAdapter implements PaymentAdapter {
     paymentIntentId: string,
     amountCents?: number,
     connectedAccountId?: string,
+    idempotencyKey?: string,
   ): Promise<RefundResult> {
     const params: Record<string, unknown> = {
       payment_intent: paymentIntentId,
@@ -260,15 +277,40 @@ export class StripePaymentAdapter implements PaymentAdapter {
     if (typeof amountCents === "number") {
       params.amount = amountCents;
     }
-    const requestOpts = connectedAccountId
-      ? { stripeAccount: connectedAccountId }
-      : undefined;
+    const requestOpts =
+      connectedAccountId || idempotencyKey
+        ? {
+            ...(connectedAccountId ? { stripeAccount: connectedAccountId } : {}),
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+          }
+        : undefined;
     const refund = await this.stripe.refunds.create(params, requestOpts);
     return {
       refundId: refund.id,
       amountCents: refund.amount,
-      status: (refund.status ?? "pending") as RefundResult["status"],
+      status: normalizeRefundStatus(refund.status),
     };
+  }
+
+  /**
+   * Create a Connect Express account and return its ID.
+   *
+   * Store the ID on the provider before sending them to
+   * {@link createConnectOnboardingUrl}: the onboarding URL does not reveal
+   * it, and Stripe does not append it to the return URL.
+   *
+   * @returns The new account ID (`acct_...`)
+   */
+  async createConnectAccount(): Promise<string> {
+    const account = await this.stripe.accounts.create({
+      type: "express",
+      country: this.defaultCountry,
+      capabilities: {
+        card_payments: { requested: true },
+        transfers: { requested: true },
+      },
+    });
+    return account.id;
   }
 
   async createConnectOnboardingUrl(options: {
@@ -276,18 +318,8 @@ export class StripePaymentAdapter implements PaymentAdapter {
     refreshUrl: string;
     connectedAccountId?: string;
   }): Promise<string> {
-    let accountId = options.connectedAccountId;
-    if (!accountId) {
-      const account = await this.stripe.accounts.create({
-        type: "express",
-        country: this.defaultCountry,
-        capabilities: {
-          card_payments: { requested: true },
-          transfers: { requested: true },
-        },
-      });
-      accountId = account.id;
-    }
+    const accountId =
+      options.connectedAccountId ?? (await this.createConnectAccount());
 
     const link = await this.stripe.accountLinks.create({
       account: accountId,

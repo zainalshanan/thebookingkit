@@ -528,7 +528,7 @@ describe("SRV-L2: resolveTemplateVariables should respect the booking timezone, 
 // ---------------------------------------------------------------------------
 
 describe("SRV-L3: generateICSAttachment escapeICS should escape \\r characters", () => {
-  it("a title containing \\r\\n should have \\r escaped in the ICS output", () => {
+  it("a title containing \\r\\n should become one ICS line break escape", () => {
     const booking = {
       id: "booking-ics-1",
       title: "Consultation\r\nInjected:PROPERTY:value",
@@ -540,21 +540,18 @@ describe("SRV-L3: generateICSAttachment escapeICS should escape \\r characters",
     const attachment = generateICSAttachment(booking);
     const icsContent = attachment.content as string;
 
-    // RFC 5545 §3.3.11 requires \r to be escaped in text values.
-    // The current escapeICS only handles \n, \, ;, and ,
+    // RFC 5545 §3.3.11 TEXT has one line-break escape, \n. There is no \r
+    // escape: emitting one shows a stray "r" or "\r" in calendar apps.
     // A \r\n in a SUMMARY line injects a new ICS property header.
     //
     // FAILS: current code does not escape \r, so the raw \r\n passes through.
     expect(icsContent).not.toMatch(/SUMMARY:.*\r\nInjected:/);
 
-    // The \r should be escaped as \\r in the output
     const summaryLine = icsContent
       .split("\r\n")
       .find((l) => l.startsWith("SUMMARY:"));
     expect(summaryLine).toBeDefined();
-    // After proper escaping the summary value should contain the literal text \\r\\n
-    // not a real carriage-return that breaks the line.
-    expect(summaryLine).toContain("\\r");
+    expect(summaryLine).toBe("SUMMARY:Consultation\\nInjected:PROPERTY:value");
   });
 
   it("a description with \\r should be escaped, not passed through as a bare carriage return", () => {
@@ -577,6 +574,6 @@ describe("SRV-L3: generateICSAttachment escapeICS should escape \\r characters",
 
     // FAILS: current escapeICS does not replace \r, so bare \r remains.
     expect(descLine).not.toMatch(/\r(?!\\)/); // must not contain unescaped \r
-    expect(descLine).toContain("\\r"); // must contain the escaped form
+    expect(descLine).toBe("DESCRIPTION:Line one\\nLine two");
   });
 });

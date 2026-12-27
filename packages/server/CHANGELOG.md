@@ -1,5 +1,24 @@
 # @thebookingkit/server
 
+## 0.6.0
+
+### Minor Changes
+
+- - `refundDeposit` sends an idempotency key, so a retried cancellation cannot refund twice. Pass `bookingId` when one payment covers several bookings. `captured: false` settles uncaptured holds.
+  - `handleStripeWebhook` refuses to run without a webhook secret. Events gain optional `amountReceivedCents` and `createdAt`.
+  - `withAuth` denies unknown values of `requiredRole`, and returns 403/409 for tenant and serialization errors. Ownership checks fail when both sides are blank.
+  - `validateExternalUrl` is exported and blocks many more private and internal addresses.
+  - `matchWebhookSubscriptions` can be scoped by `organizationId`. **Action:** pass it in multi-tenant apps, or another organization's webhook can match.
+  - Booking tokens and API keys with an invalid expiry are rejected instead of never expiring, and an empty token secret throws.
+  - `withSerializableRetry` also retries deadlocks (`40P01`).
+  - Notification senders throw when delivery fails, pass an optional `idempotencyKey` to the adapter, and skip reminders for appointments that have started.
+  - Calendar sync updates the existing event on reschedule instead of creating a second one.
+
+### Patch Changes
+
+- Updated dependencies
+  - @thebookingkit/core@0.6.0
+
 ## 0.5.0
 
 ### Minor Changes

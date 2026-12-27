@@ -1,5 +1,8 @@
+"use client";
+
 import React, { useState } from "react";
 import { useForm } from "react-hook-form";
+import { apiErrorMessage } from "../utils/api-error.js";
 import { cn } from "../utils/cn.js";
 
 /** Supported auth modes */
@@ -97,10 +100,10 @@ export function ProviderAuth({
         body: JSON.stringify({ email: values.email, password: values.password }),
       });
       if (!res.ok) {
-        const data = (await res.json()) as { error?: string };
-        throw new Error(data.error ?? "Login failed.");
+        throw new Error(apiErrorMessage(await readJson(res)) || "Login failed.");
       }
-      const provider = (await res.json()) as { id: string; displayName: string };
+      const provider = await readJson<{ id: string; displayName: string }>(res);
+      if (!provider) throw new Error("Login failed.");
       onLoginSuccess?.(provider);
     } catch (err) {
       setServerError(err instanceof Error ? err.message : "Login failed.");
@@ -125,10 +128,10 @@ export function ProviderAuth({
         }),
       });
       if (!res.ok) {
-        const data = (await res.json()) as { error?: string };
-        throw new Error(data.error ?? "Signup failed.");
+        throw new Error(apiErrorMessage(await readJson(res)) || "Signup failed.");
       }
-      const provider = (await res.json()) as { id: string; displayName: string };
+      const provider = await readJson<{ id: string; displayName: string }>(res);
+      if (!provider) throw new Error("Signup failed.");
       onSignupSuccess?.(provider);
     } catch (err) {
       setServerError(err instanceof Error ? err.message : "Signup failed.");
@@ -138,11 +141,13 @@ export function ProviderAuth({
   const handleResetRequest = async (values: ResetRequestValues) => {
     setServerError(null);
     try {
-      await fetch(resetUrl, {
+      const res = await fetch(resetUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: values.email }),
       });
+      // Other failures (e.g. 404) must not reveal whether the account exists
+      if (res.status >= 500 || res.status === 429) throw new Error();
       setMode("reset-sent");
     } catch {
       setServerError("Failed to send reset email. Please try again.");
@@ -171,6 +176,7 @@ export function ProviderAuth({
 
           <form
             onSubmit={loginForm.handleSubmit(handleLogin)}
+            method="post"
             noValidate
           >
             <div className="tbk-field">
@@ -191,7 +197,7 @@ export function ProviderAuth({
                 })}
               />
               {loginForm.formState.errors.email ? (
-                <p className="tbk-error">
+                <p className="tbk-error" role="alert">
                   {loginForm.formState.errors.email.message}
                 </p>
               ) : null}
@@ -211,7 +217,7 @@ export function ProviderAuth({
                 })}
               />
               {loginForm.formState.errors.password ? (
-                <p className="tbk-error">
+                <p className="tbk-error" role="alert">
                   {loginForm.formState.errors.password.message}
                 </p>
               ) : null}
@@ -268,6 +274,7 @@ export function ProviderAuth({
 
           <form
             onSubmit={signupForm.handleSubmit(handleSignup)}
+            method="post"
             noValidate
           >
             <div className="tbk-field">
@@ -285,7 +292,7 @@ export function ProviderAuth({
                 })}
               />
               {signupForm.formState.errors.displayName ? (
-                <p className="tbk-error">
+                <p className="tbk-error" role="alert">
                   {signupForm.formState.errors.displayName.message}
                 </p>
               ) : null}
@@ -309,7 +316,7 @@ export function ProviderAuth({
                 })}
               />
               {signupForm.formState.errors.email ? (
-                <p className="tbk-error">
+                <p className="tbk-error" role="alert">
                   {signupForm.formState.errors.email.message}
                 </p>
               ) : null}
@@ -330,7 +337,7 @@ export function ProviderAuth({
                 })}
               />
               {signupForm.formState.errors.password ? (
-                <p className="tbk-error">
+                <p className="tbk-error" role="alert">
                   {signupForm.formState.errors.password.message}
                 </p>
               ) : null}
@@ -350,7 +357,7 @@ export function ProviderAuth({
                 })}
               />
               {signupForm.formState.errors.confirmPassword ? (
-                <p className="tbk-error">
+                <p className="tbk-error" role="alert">
                   {signupForm.formState.errors.confirmPassword.message}
                 </p>
               ) : null}
@@ -391,6 +398,7 @@ export function ProviderAuth({
 
           <form
             onSubmit={resetForm.handleSubmit(handleResetRequest)}
+            method="post"
             noValidate
           >
             <div className="tbk-field">
@@ -411,7 +419,7 @@ export function ProviderAuth({
                 })}
               />
               {resetForm.formState.errors.email ? (
-                <p className="tbk-error">
+                <p className="tbk-error" role="alert">
                   {resetForm.formState.errors.email.message}
                 </p>
               ) : null}
@@ -492,4 +500,9 @@ function GoogleIcon() {
       />
     </svg>
   );
+}
+
+/** Parse a JSON body; null when the server answered with something else (an HTML error page) */
+async function readJson<T>(res: Response): Promise<T | null> {
+  return (await res.json().catch(() => null)) as T | null;
 }

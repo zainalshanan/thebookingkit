@@ -1,7 +1,11 @@
 import type { Metadata } from "next";
 import "./globals.css";
 
+const SITE_URL = "https://thebookingkit.dev";
+
 export const metadata: Metadata = {
+  metadataBase: new URL(SITE_URL),
+  alternates: { canonical: "/" },
   title: "The Booking Kit — The Headless Booking Primitive | Live Demo",
   description:
     "Interactive demo of The Booking Kit: open-source scheduling toolkit for developers. Live booking flow powered by @thebookingkit/core pure functions.",
@@ -9,9 +13,11 @@ export const metadata: Metadata = {
     title: "The Booking Kit — The Headless Booking Primitive",
     description:
       "Production-grade scheduling infrastructure. Slot engine, Drizzle schema, and copy-paste React components.",
-    url: "https://thebookingkit.dev",
-    siteName: "TheBookingKit",
+    url: SITE_URL,
+    siteName: "The Booking Kit",
+    type: "website",
   },
+  twitter: { card: "summary_large_image" },
   icons: {
     icon: [
       { url: "/favicon.svg", type: "image/svg+xml" },
@@ -29,10 +35,6 @@ export default function RootLayout({
   return (
     <html lang="en">
       <head>
-        {/* Favicon — SVG for modern browsers, ICO fallback for legacy */}
-        <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-        <link rel="icon" href="/favicon.ico" sizes="any" />
-        <link rel="shortcut icon" href="/favicon.ico" />
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
         <link

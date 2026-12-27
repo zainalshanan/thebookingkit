@@ -23,12 +23,12 @@ The Booking Kit wraps each RRULE in an `AvailabilityRuleInput` object that adds 
 
 ```typescript
 interface AvailabilityRuleInput {
-  rrule: string;            // iCalendar RRULE string (without the "RRULE:" prefix)
+  rrule: string;            // iCalendar RRULE string (the "RRULE:" prefix is optional)
   startTime: string;        // "HH:mm" — when availability opens each occurrence
   endTime: string;          // "HH:mm" — when availability closes each occurrence
   timezone: string;         // IANA timezone identifier
-  validFrom?: Date | null;  // Optional: rule becomes active from this date
-  validUntil?: Date | null; // Optional: rule expires after this date
+  validFrom?: Date | null;  // Optional: first local date the rule applies to
+  validUntil?: Date | null; // Optional: last local date the rule applies to
 }
 ```
 
@@ -37,8 +37,8 @@ interface AvailabilityRuleInput {
 The slot engine processes availability rules through a three-step pipeline:
 
 1. **Base Layer** — `parseRecurrence()` expands the RRULE into concrete date windows within a query range.
-2. **Mask Layer** — `AvailabilityOverride` and `OutOfOffice` entries are applied on top to block or reshape specific days.
-3. **Filter Layer** — Existing bookings are subtracted, buffer times are applied, and booking limits are enforced.
+2. **Mask Layer** — `AvailabilityOverrideInput` entries are applied on top to block or replace the hours of specific days.
+3. **Filter Layer** — Existing bookings are subtracted and buffer times are applied.
 
 This means an RRULE defines the *template* for when someone is available — overrides handle the exceptions.
 
@@ -46,14 +46,14 @@ This means an RRULE defines the *template* for when someone is available — ove
 
 | Part | Example | Meaning |
 |---|---|---|
-| `FREQ` | `FREQ=WEEKLY` | How often the pattern repeats |
+| `FREQ` | `FREQ=WEEKLY` | How often the pattern repeats: `DAILY`, `WEEKLY`, `MONTHLY`, or `YEARLY` |
 | `BYDAY` | `BYDAY=MO,TU,WE,TH,FR` | Which days of the week |
 | `INTERVAL` | `INTERVAL=2` | Every 2nd week / month / etc. |
 | `COUNT` | `COUNT=10` | End after 10 occurrences |
 | `UNTIL` | `UNTIL=20261231T000000Z` | End by a specific date (UTC) |
 | `BYMONTHDAY` | `BYMONTHDAY=15` | Day of the month (for MONTHLY) |
 | `BYMONTH` | `BYMONTH=6` | Month of the year (for YEARLY) |
-| `EXDATE` | `EXDATE:20260325T000000Z` | Exclude specific UTC datetimes |
+| `EXDATE` | `EXDATE:20260325T000000Z` | Exclude specific local dates, each written as UTC midnight |
 
 Note: `EXDATE` is written on a new line, not separated by a semicolon:
 
@@ -62,50 +62,61 @@ FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR
 EXDATE:20260325T000000Z,20260401T000000Z
 ```
 
+Times of day come from `startTime` and `endTime`, so `BYHOUR` and similar parts are ignored.
+
 ## Common patterns
+
+The examples below use this import:
+
+```typescript
+import type { AvailabilityRuleInput } from "@thebookingkit/core";
+```
 
 ### Standard business hours
 
 ```typescript
-{
+const businessHours: AvailabilityRuleInput = {
   rrule: "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
   startTime: "09:00",
   endTime: "17:00",
   timezone: "America/New_York",
-}
+};
 ```
 
 ### Weekends only
 
 ```typescript
-{
+const weekends: AvailabilityRuleInput = {
   rrule: "FREQ=WEEKLY;BYDAY=SA,SU",
   startTime: "10:00",
   endTime: "18:00",
   timezone: "Europe/London",
-}
+};
 ```
 
 ### Every other week (bi-weekly)
 
 ```typescript
-{
+const everyOtherWeek: AvailabilityRuleInput = {
   rrule: "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE,FR",
   startTime: "09:00",
   endTime: "17:00",
   timezone: "America/Chicago",
-}
+  validFrom: new Date("2026-03-02"), // the first week it covers
+};
 ```
+
+Without `validFrom` (or a `DTSTART` line in the RRULE), the weeks are counted from January 1, 2024.
 
 ### First Monday of every month
 
 ```typescript
-{
+const firstMonday: AvailabilityRuleInput = {
   rrule: "FREQ=MONTHLY;BYDAY=1MO",
   startTime: "10:00",
   endTime: "16:00",
   timezone: "America/New_York",
-}
+};
 ```
 
 ### Seasonal availability (summer months only)
@@ -113,14 +124,14 @@ EXDATE:20260325T000000Z,20260401T000000Z
 Combine an RRULE with `validFrom` / `validUntil` instead of embedding dates in the rule itself — this keeps the rule reusable across years:
 
 ```typescript
-{
+const summer: AvailabilityRuleInput = {
   rrule: "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
   startTime: "07:00",
   endTime: "15:00",
   timezone: "America/Denver",
   validFrom: new Date("2026-06-01"),
   validUntil: new Date("2026-08-31"),
-}
+};
 ```
 
 ## Split schedules (lunch break)
@@ -145,22 +156,27 @@ const afternoonBlock: AvailabilityRuleInput = {
 
 ## Saving rules to the database
 
-Pass the `AvailabilityRuleInput` objects to `setAvailabilityRules()` from `@thebookingkit/core`:
+Insert them into the `availability_rules` table from `@thebookingkit/db`:
 
 ```typescript
-import { setAvailabilityRules } from "@thebookingkit/core";
+import { availabilityRules } from "@thebookingkit/db";
 
-await setAvailabilityRules(db, providerId, [
-  {
-    rrule: "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
-    startTime: "09:00",
-    endTime: "17:00",
-    timezone: "America/New_York",
-  },
+await db.insert(availabilityRules).values([
+  { providerId, ...morningBlock },
+  { providerId, ...afternoonBlock },
 ]);
 ```
 
-The rules are stored in the `availability_rules` table and referenced by the slot engine whenever `getAvailableSlots()` is called for that provider.
+The slot engine does not read the database. Load the provider's rules and pass them to `getAvailableSlots()`:
+
+```typescript
+import { eq } from "drizzle-orm";
+
+const rules = await db
+  .select()
+  .from(availabilityRules)
+  .where(eq(availabilityRules.providerId, providerId));
+```
 
 ## Further reading
 

@@ -4,6 +4,8 @@ import {
   intersectSchedulesToRules,
   type WeeklySchedule,
 } from "../schedule-adapter.js";
+import { getAvailableSlots } from "@thebookingkit/core";
+import { d1LocalDayQuery } from "../booking-helpers.js";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -264,5 +266,66 @@ describe("intersectSchedulesToRules()", () => {
     expect(rules).toHaveLength(1);
     expect(rules[0].startTime).toBe("10:00"); // barber's later start
     expect(rules[0].endTime).toBe("18:00");   // barber's earlier end
+  });
+});
+
+describe("time normalization", () => {
+  const closed = { startTime: null, endTime: null, isOff: true };
+  const monday = (startTime: string, endTime: string): WeeklySchedule => ({
+    monday: { startTime, endTime, isOff: false },
+    tuesday: closed,
+    wednesday: closed,
+    thursday: closed,
+    friday: closed,
+    saturday: closed,
+    sunday: closed,
+  });
+
+  it.each([
+    // [barber, location, expected] — each pair mis-sorts when compared as raw strings
+    [["9:00", "17:00"], ["10:00", "16:00"], ["10:00", "16:00"]],
+    [["09:00", "17:00"], ["8:00", "9:30"], ["09:00", "09:30"]],
+    [["9:00", "17:00"], ["08:00", "20:00"], ["09:00", "17:00"]],
+  ])("intersects %j with %j as %j", (a, b, expected) => {
+    const rules = intersectSchedulesToRules(
+      monday(a[0], a[1]),
+      monday(b[0], b[1]),
+      "UTC",
+    );
+    expect(rules.map((r) => [r.startTime, r.endTime])).toEqual([expected]);
+  });
+
+  it("treats a day as closed when either schedule's time is unreadable", () => {
+    const rules = intersectSchedulesToRules(
+      monday("09:00", "5pm"),
+      monday("08:00", "17:00"),
+      "UTC",
+    );
+    expect(rules).toEqual([]);
+  });
+
+  it("keeps a day that closes at 24:00, and the engine offers slots up to midnight", () => {
+    const rules = weeklyScheduleToRules(monday("22:00", "24:00"), "America/New_York");
+    expect(rules).toHaveLength(1);
+
+    const { dateRange } = d1LocalDayQuery("2026-06-15", "America/New_York");
+    const slots = getAvailableSlots(rules, [], [], dateRange, "America/New_York", {
+      duration: 60,
+      now: new Date("2026-01-01T00:00:00.000Z"),
+    });
+    expect(slots.map((s) => s.startTime)).toEqual([
+      "2026-06-16T02:00:00.000Z",
+      "2026-06-16T03:00:00.000Z",
+    ]);
+  });
+
+  it("intersects 24:00 with an earlier close, and rejects it as a start", () => {
+    const rules = intersectSchedulesToRules(
+      monday("18:00", "24:00"),
+      monday("09:00", "22:00"),
+      "UTC",
+    );
+    expect(rules.map((r) => [r.startTime, r.endTime])).toEqual([["18:00", "22:00"]]);
+    expect(weeklyScheduleToRules(monday("24:00", "24:00"), "UTC")).toEqual([]);
   });
 });

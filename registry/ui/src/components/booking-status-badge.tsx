@@ -48,9 +48,8 @@ export function BookingStatusBadge({
     <span
       className={cn("tbk-status-badge", `tbk-status-${status}`, className)}
       style={style}
-      role="status"
     >
-      {statusLabels[status]}
+      {statusLabels[status] ?? status}
     </span>
   );
 }

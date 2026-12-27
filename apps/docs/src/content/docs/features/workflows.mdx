@@ -3,19 +3,23 @@ title: Workflow Automation
 description: Trigger-condition-action engine for automating booking processes.
 ---
 
-The workflow engine lets you automate actions in response to booking events — send custom emails, fire webhooks, update booking status, or sync calendars based on configurable triggers and conditions.
+The workflow engine lets you automate actions in response to booking events — send custom emails, fire webhooks, update booking status, or create calendar events based on configurable triggers and conditions.
+
+The engine validates workflows, picks the ones that match an event, and fills in templates. Running the actions is up to your application, usually in a [background job](/deployment/background-jobs).
 
 ## Workflow structure
 
 ```typescript
-import type { WorkflowDefinition } from "@thebookingkit/core";
+import type { WorkflowDefinition } from "@thebookingkit/server";
 
 const workflow: WorkflowDefinition = {
-  name: "Send follow-up after completion",
-  trigger: "booking.completed",
+  id: "follow-up",
+  name: "Send follow-up after a consultation",
+  isActive: true,
+  trigger: "after_event",
   conditions: [
     {
-      field: "event.title",
+      field: "eventTitle",
       operator: "contains",
       value: "Consultation",
     },
@@ -23,11 +27,9 @@ const workflow: WorkflowDefinition = {
   actions: [
     {
       type: "send_email",
-      config: {
-        to: "{{customer.email}}",
-        subject: "Thank you for your consultation, {{customer.name}}!",
-        body: "We hope your session on {{booking.date}} was helpful.",
-      },
+      to: "customer",
+      subject: "Thank you for your consultation, {attendee.name}!",
+      body: "We hope your session on {booking.date} was helpful.",
     },
   ],
 };
@@ -37,61 +39,96 @@ const workflow: WorkflowDefinition = {
 
 | Trigger | Fires when |
 |---|---|
-| `booking.created` | A new booking is created |
-| `booking.confirmed` | A booking is confirmed |
-| `booking.cancelled` | A booking is cancelled |
-| `booking.rescheduled` | A booking is rescheduled |
-| `booking.completed` | An appointment is marked complete |
-| `booking.no_show` | A customer no-shows |
-| `booking.reminder` | Reminder time is reached |
+| `booking_created` | A new booking is created |
+| `booking_confirmed` | A booking is confirmed |
+| `booking_cancelled` | A booking is cancelled |
+| `booking_rescheduled` | A booking is rescheduled |
+| `before_event` | An appointment is about to start |
+| `after_event` | An appointment has ended |
+| `payment_received` | A payment succeeds |
+| `payment_failed` | A payment fails |
+| `deposit_collected` | A deposit is paid |
+| `deposit_refunded` | A deposit is refunded |
+| `no_show_confirmed` | A booking is marked as a no-show |
+| `form_submitted` | A routing form is submitted |
+
+Your code fires the triggers by calling `matchWorkflows` at the right moment. `before_event` and `after_event` have no offset field, so you decide how long before or after the appointment they run.
 
 ## Conditions
 
 ```typescript
-import { evaluateConditions } from "@thebookingkit/core";
+import {
+  evaluateConditions,
+  type WorkflowCondition,
+  type WorkflowContext,
+} from "@thebookingkit/server";
+
+const context: WorkflowContext = {
+  bookingId: "booking-123",
+  status: "confirmed",
+  eventTitle: "Premium Haircut",
+  eventDuration: 45,
+  customerName: "Jane Doe",
+  customerEmail: "jane@example.com",
+  hostName: "John Barber",
+  startsAt: new Date("2026-03-10T14:00:00Z"),
+  endsAt: new Date("2026-03-10T14:45:00Z"),
+  timezone: "America/New_York",
+};
 
 const conditions: WorkflowCondition[] = [
-  { field: "booking.priceCents", operator: "greater_than", value: 0 },
-  { field: "event.title", operator: "contains", value: "Premium" },
+  { field: "status", operator: "in", value: ["confirmed", "completed"] },
+  { field: "eventTitle", operator: "contains", value: "Premium" },
 ];
 
 const match = evaluateConditions(conditions, context);
-// Returns true if ALL conditions match
+// Returns true if ALL conditions match, or if there are none
 ```
+
+`field` is the name of a property of the context. You can add your own properties to it.
 
 ### Operators
 
-`equals`, `not_equals`, `contains`, `not_contains`, `greater_than`, `less_than`, `is_empty`, `is_not_empty`
+`equals`, `not_equals`, `contains` (ignores case), and `in` (takes an array)
 
 ## Actions
 
-| Type | Description |
-|---|---|
-| `send_email` | Send an email via EmailAdapter |
-| `send_sms` | Send an SMS via SmsAdapter |
-| `fire_webhook` | POST to a URL |
-| `update_status` | Change booking status |
-| `sync_calendar` | Create/update calendar event |
+| Type | Fields | Description |
+|---|---|---|
+| `send_email` | `to`, `subject`, `body` | Send an email. `to` is `"customer"`, `"host"`, or an address |
+| `send_sms` | `to`, `body` | Send an SMS |
+| `fire_webhook` | `url`, `payload?`, `method?`, `headers?` | Call a URL. It must be a public `https://` address |
+| `update_status` | `status` | Change the booking status |
+| `create_calendar_event` | `notes?` | Create a calendar event |
 
 ## Template variables
 
-All text fields support template variables:
+Text fields can contain template variables:
 
 ```typescript
-import { resolveTemplateVariables, TEMPLATE_VARIABLES } from "@thebookingkit/core";
+import { resolveTemplateVariables } from "@thebookingkit/server";
 
-const resolved = resolveTemplateVariables(
-  "Hello {{customer.name}}, your {{event.title}} is on {{booking.date}}",
-  context
+const html = resolveTemplateVariables(
+  "Hello {attendee.name}, your {booking.title} is on {booking.date}",
+  context,
+  { escapeForHtml: true }
 );
 ```
 
-Available variables: `{{customer.name}}`, `{{customer.email}}`, `{{booking.date}}`, `{{booking.time}}`, `{{event.title}}`, `{{event.duration}}`, `{{provider.name}}`, `{{booking.status}}`, and more.
+Available variables: `{booking.title}`, `{booking.startTime}`, `{booking.endTime}`, `{booking.date}`, `{booking.managementUrl}`, `{attendee.name}`, `{attendee.email}`, `{host.name}`, `{event.location}`, and `{event.duration}`. The list is exported as `TEMPLATE_VARIABLES`, and `DEFAULT_TEMPLATES` has ready-made subjects and bodies.
+
+The values come from customers, so escape them for where they end up:
+
+| Option | Use for |
+|---|---|
+| `escapeForHtml` | HTML email bodies |
+| `singleLine` | Email subjects |
+| `escapeForJson` | `fire_webhook` payloads |
 
 ## Validation
 
 ```typescript
-import { validateWorkflow, WorkflowValidationError } from "@thebookingkit/core";
+import { validateWorkflow } from "@thebookingkit/server";
 
 validateWorkflow(workflow);
 // Throws WorkflowValidationError if trigger, conditions, or actions are invalid
@@ -100,8 +137,8 @@ validateWorkflow(workflow);
 ## Matching workflows
 
 ```typescript
-import { matchWorkflows } from "@thebookingkit/core";
+import { matchWorkflows } from "@thebookingkit/server";
 
-const matching = matchWorkflows(allWorkflows, "booking.confirmed", context);
-// Returns workflows whose trigger matches and all conditions pass
+const matching = matchWorkflows(allWorkflows, "booking_confirmed", context);
+// Returns the active workflows whose trigger matches and whose conditions all pass
 ```

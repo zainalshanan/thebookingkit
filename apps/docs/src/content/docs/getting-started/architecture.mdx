@@ -12,7 +12,7 @@ The Booking Kit is organized into three layers that can be used independently or
 │                  Your Application                  │
 ├─────────────────────────┬─────────────────────────┤
 │   @thebookingkit/ui     │      API Routes         │
-│   31 React components   │      (your code)        │
+│   32 React components   │      (your code)        │
 │   Copy-paste, you own   │                         │
 ├─────────────────────────┤                         │
 │   @thebookingkit/core   │                         │
@@ -20,9 +20,9 @@ The Booking Kit is organized into three layers that can be used independently or
 │   scheduling math,      │                         │
 │   business logic        │                         │
 ├─────────────────────────┼─────────────────────────┤
-│   @thebookingkit/db     │   Adapter Interfaces    │
-│   Drizzle schema,       │   Auth · Email · Jobs   │
-│   26 tables, Postgres   │   Calendar · Payment    │
+│   @thebookingkit/db     │   @thebookingkit/server │
+│   Drizzle schema,       │   Auth, webhooks, email │
+│   26 tables, Postgres   │   Adapter interfaces    │
 └─────────────────────────┴─────────────────────────┘
 ```
 
@@ -33,12 +33,17 @@ Pure TypeScript with zero framework dependencies. Contains:
 - **Slot engine** — Three-step computation pipeline (RRULE → overrides → bookings)
 - **Timezone utilities** — UTC normalization and local display
 - **RRULE parser** — iCalendar recurrence expansion with EXDATE support
-- **Booking limits** — Daily/weekly/monthly caps
+- **Booking limits** — Daily and weekly caps, minimum notice, maximum days ahead
 - **Team scheduling** — Round-robin, collective, managed, fixed strategies
-- **Payments** — Cancellation policies, fee computation
+- **Resources** — Tables, rooms, and courts with capacity
+- **Payments** — Cancellation policies, deposits, fee computation
+
+The backend helpers are in a separate package, `@thebookingkit/server`:
+
 - **Workflows** — Trigger-condition-action evaluation
 - **Webhooks** — HMAC signing, verification, retry logic
 - **Auth middleware** — Provider ownership and customer access assertions
+- **Transaction retry** — `withSerializableRetry()` for `SERIALIZABLE` transactions
 - **Adapter interfaces** — TypeScript interfaces for external services
 
 ### 2. Data layer (`@thebookingkit/db`)
@@ -48,15 +53,16 @@ Drizzle ORM schema with 26 PostgreSQL tables:
 - Full TypeScript type inference from schema definitions
 - Custom SQL migrations for `btree_gist`, audit triggers, and GDPR anonymization
 - `EXCLUDE USING gist` constraint for database-level double-booking prevention
-- `SERIALIZABLE` transactions with automatic retry (`withSerializableRetry()`)
+
+This layer is for Postgres. For Cloudflare D1 and SQLite, `@thebookingkit/d1` provides date handling and booking guards; you bring your own tables. See the [D1 reference](/api-reference/d1/).
 
 ### 3. UI layer (`@thebookingkit/ui`)
 
-31 React components following the shadcn/ui convention:
+32 React components following the shadcn/ui convention:
 
 - Copy source code into your project — you own it completely
 - Built on react-day-picker, react-big-calendar, react-hook-form
-- All components accept `className` and `style` props for customization
+- Components accept `className` and `style` props for customization
 
 ## Slot computation pipeline
 
@@ -68,41 +74,53 @@ RRULE rules  →  Base windows  →  Apply overrides  →  Subtract bookings  �
 ```
 
 1. **Base Layer:** Expand `availability_rules` via RRULE into time windows for the requested date range
-2. **Mask Layer:** Apply `availability_overrides` — block dates, shorten hours, or add extra hours
+2. **Mask Layer:** Apply `availability_overrides` — block dates or hours, or replace a date's hours
 3. **Filter Layer:** Subtract existing bookings and their buffer time to produce available slots
 
 ## Adapter pattern
 
-External dependencies are abstracted behind TypeScript interfaces. Swap implementations without changing business logic:
+External services are abstracted behind TypeScript interfaces in `@thebookingkit/server`. You implement an interface for the service you use, and your business logic does not change if you switch. Only the Stripe adapter ships with the package:
 
-| Adapter | Purpose | Default | Alternatives |
+| Adapter | Purpose | Ships with the package | Services you could connect |
 |---|---|---|---|
-| `AuthAdapter` | Authentication | NextAuth.js | Supabase Auth, Clerk, Lucia |
-| `EmailAdapter` | Transactional email | Resend | SendGrid, AWS SES, Postmark |
-| `CalendarAdapter` | Calendar sync | Google Calendar | Outlook, CalDAV |
-| `JobAdapter` | Background jobs | Inngest | Trigger.dev, BullMQ |
-| `PaymentAdapter` | Payment processing | Stripe | — |
-| `StorageAdapter` | Secret storage | Env vars | Vault, KMS |
+| `AuthAdapter` | Authentication | — | NextAuth.js, Supabase Auth, Clerk, Lucia |
+| `EmailAdapter` | Transactional email | — | Resend, SendGrid, AWS SES, Postmark |
+| `CalendarAdapter` | Calendar sync | — | Google Calendar, Outlook, CalDAV |
+| `JobAdapter` | Background jobs | — | Inngest, Trigger.dev, BullMQ |
+| `PaymentAdapter` | Payment processing | `StripePaymentAdapter` | — |
+| `StorageAdapter` | Secret storage | — | Env var encryption key, Vault, KMS |
 | `SmsAdapter` | SMS notifications | — | Twilio, MessageBird |
 
 ```typescript
+import {
+  sendConfirmationEmail,
+  type EmailAdapter,
+  type EmailResult,
+  type SendEmailOptions,
+} from "@thebookingkit/server";
+
 // Example: implement the EmailAdapter interface
 const myEmailAdapter: EmailAdapter = {
-  async sendEmail(options: SendEmailOptions): Promise<EmailResult> {
-    // Your implementation
-    return { messageId: "abc", status: "sent" };
+  async send(options: SendEmailOptions): Promise<EmailResult> {
+    // Call your email service here
+    return { success: true, messageId: "abc" };
+  },
+  async sendBatch(emails) {
+    return Promise.all(emails.map((email) => this.send(email)));
   },
 };
 
 // Pass it to notification functions
-await sendConfirmationEmail(payload, myEmailAdapter);
+await sendConfirmationEmail(bookingPayload, myEmailAdapter);
 ```
+
+See [Adapters](/database/adapters/) for each interface with an example.
 
 ## Double-booking prevention
 
 The Booking Kit prevents double-bookings at two levels:
 
-1. **Database constraint:** `EXCLUDE USING gist` with `btree_gist` (a PostgreSQL extension that enables range-based exclusion constraints) ensures no two confirmed bookings overlap for the same provider
-2. **Application-level:** `SERIALIZABLE` transactions (the strictest isolation level — guarantees no concurrent booking conflicts) with `withSerializableRetry()` — catches serialization failures (SQLSTATE 40001) and retries up to 3 times with jittered exponential backoff
+1. **Database constraint:** `EXCLUDE USING gist` with `btree_gist` (a PostgreSQL extension that enables range-based exclusion constraints) ensures no two active bookings overlap for the same provider, or for the same resource. It is created by the [custom migrations](/database/migrations/), not by Drizzle
+2. **Application-level:** `SERIALIZABLE` transactions (the strictest isolation level) keep your own checks, such as buffers and limits, correct under concurrent requests. You open the transaction; `withSerializableRetry()` runs it again after a serialization failure (SQLSTATE 40001) or deadlock (40P01), up to 3 times with jittered exponential backoff
 
-This means double-bookings are impossible even under high concurrent load.
+With the constraint in place, the database refuses the second of two overlapping bookings however many requests arrive at once. See [Double-Booking Prevention](/core-concepts/double-booking-prevention/) for the complete flow.

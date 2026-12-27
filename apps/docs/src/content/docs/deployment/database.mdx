@@ -3,7 +3,7 @@ title: Database Setup
 description: Configure PostgreSQL for The Booking Kit in development and production.
 ---
 
-The Booking Kit requires PostgreSQL 15+ with the `btree_gist` extension.
+The Booking Kit requires PostgreSQL 15+ with the `btree_gist` and `pgcrypto` extensions.
 
 ## Supported providers
 
@@ -21,6 +21,8 @@ The Booking Kit requires PostgreSQL 15+ with the `btree_gist` extension.
 
 ### Docker Compose
 
+From a clone of the repository:
+
 ```bash
 docker compose up -d
 ```
@@ -28,26 +30,36 @@ docker compose up -d
 This starts Postgres 15 with:
 - Database: `thebookingkit`
 - Port: `5432`
-- User: `postgres`
-- Password: from `.env`
+- User: `thebookingkit`
+- Password: `thebookingkit`
 
 ### Connection string
 
 ```
-DATABASE_URL="postgresql://postgres:password@localhost:5432/thebookingkit"
+DATABASE_URL="postgresql://thebookingkit:thebookingkit@localhost:5432/thebookingkit"
 ```
 
 ## Schema setup
+
+In your own app, with `@thebookingkit/db` installed and a [`drizzle.config.ts`](/database/migrations/#drizzle-migrations) that points at its schema:
 
 ```bash
 # 1. Push Drizzle schema (tables, enums, indexes)
 npx drizzle-kit push
 
-# 2. Apply custom migrations (btree_gist, audit triggers, GDPR)
-npx tsx packages/db/src/migrate.ts
+# 2. Apply custom migrations (double-booking constraints, audit trigger, GDPR)
+npx -p @thebookingkit/db thebookingkit-db-migrate
+```
 
-# 3. (Optional) Seed sample data
-npm run db:seed -w @thebookingkit/db
+Both steps are required, in this order. Without step 2 the database accepts overlapping bookings.
+
+In a clone of the repository, use the npm scripts instead:
+
+```bash
+npm run build -w @thebookingkit/db
+npm run db:push
+npm run db:migrate:custom -w @thebookingkit/db
+npm run db:seed   # optional sample data
 ```
 
 ## Production deployment
@@ -62,6 +74,8 @@ Create a Postgres 15+ database with your preferred provider. Ensure the user has
 DATABASE_URL="postgresql://user:pass@host:5432/thebookingkit?sslmode=require"
 ```
 
+`createDb()` follows `sslmode` in the connection string. Without one, it requires SSL for every host except `localhost` and loopback addresses. For a database on a private network without SSL, add `?sslmode=disable` or pass `{ ssl: false }`.
+
 ### 3. Run migrations
 
 ```bash
@@ -70,23 +84,46 @@ npx drizzle-kit generate
 npx drizzle-kit migrate
 
 # Apply custom SQL migrations
-npx tsx packages/db/src/migrate.ts
+npx -p @thebookingkit/db thebookingkit-db-migrate
 ```
 
-### 4. Verify btree_gist
+Repeat this after every upgrade. See [Migrations](/database/migrations/#upgrading-from-050-or-earlier) for upgrade notes.
 
-The double-booking prevention constraint requires `btree_gist`. Most managed Postgres providers support it. Verify:
+### 4. Verify the constraints
+
+Double-booking prevention depends on two constraints, which need `btree_gist`. Verify that both exist:
 
 ```sql
-SELECT * FROM pg_extension WHERE extname = 'btree_gist';
+SELECT conname FROM pg_constraint
+WHERE conname IN ('bookings_no_overlap', 'bookings_resource_no_overlap');
 ```
 
-If the extension isn't installed, the custom migration script will create it automatically (requires `CREATE EXTENSION` permission).
+The custom migrations create the extensions and the constraints. If they fail with a permission error, the role is not allowed to run `CREATE EXTENSION`; most managed providers let you enable extensions from their dashboard.
 
 ## Connection pooling
 
-For serverless deployments (Vercel, Cloudflare), use connection pooling:
+For serverless deployments, connect your app through a pooler:
 
-- **Neon:** Use the pooled connection string (append `?pgbouncer=true`)
+- **Neon:** Use the pooled connection string (the host name contains `-pooler`)
 - **Supabase:** Use the pooled port (6543 instead of 5432)
-- **PgBouncer:** Set `DIRECT_URL` for migrations, `DATABASE_URL` for the pooled URL
+- **PgBouncer:** Point `DATABASE_URL` at the pooler
+
+Transaction-mode poolers do not support prepared statements in every setup. If you see errors about them, create the client yourself with `prepare: false`:
+
+```typescript
+import { drizzle } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
+import * as schema from "@thebookingkit/db/schema";
+
+const client = postgres(process.env.DATABASE_URL!, { prepare: false });
+export const db = drizzle(client, { schema });
+```
+
+Run migrations over a direct connection. Both migration tools read `DATABASE_URL`, so pass the direct one for that command:
+
+```bash
+DATABASE_URL="$DIRECT_URL" npx drizzle-kit migrate
+DATABASE_URL="$DIRECT_URL" npx -p @thebookingkit/db thebookingkit-db-migrate
+```
+
+`DIRECT_URL` is only a name for a variable of yours. The packages do not read it.

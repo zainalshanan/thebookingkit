@@ -1,5 +1,7 @@
+"use client";
+
 import React from "react";
-import { useForm, type SubmitHandler } from "react-hook-form";
+import { useForm, type FieldValues } from "react-hook-form";
 import type { BookingQuestion } from "@thebookingkit/core";
 import { cn } from "../utils/cn.js";
 
@@ -11,16 +13,22 @@ export interface BookingFormData {
   email: string;
   /** Customer phone (optional) */
   phone?: string;
-  /** Custom question responses keyed by question key */
-  responses: Record<string, string>;
+  /**
+   * Custom question responses keyed by question key. `multi_select` answers are
+   * arrays; a ticked checkbox is "Yes", an unticked one "".
+   */
+  responses: Record<string, string | string[]>;
 }
 
 /** Props for the BookingQuestions component */
 export interface BookingQuestionsProps {
   /** Custom questions defined on the event type */
   questions?: BookingQuestion[];
-  /** Callback when form is submitted */
-  onSubmit: (data: BookingFormData) => void;
+  /**
+   * Callback when form is submitted. If it returns a promise, the form stays
+   * locked until it settles and shows the error if it rejects.
+   */
+  onSubmit: (data: BookingFormData) => void | Promise<void>;
   /** Whether the form is in a submitting state */
   isSubmitting?: boolean;
   /** Submit button text */
@@ -48,7 +56,7 @@ export interface BookingQuestionsProps {
 export function BookingQuestions({
   questions = [],
   onSubmit,
-  isSubmitting = false,
+  isSubmitting: externalSubmitting = false,
   submitLabel = "Continue",
   className,
   style,
@@ -56,17 +64,29 @@ export function BookingQuestions({
   const {
     register,
     handleSubmit,
-    formState: { errors },
-  } = useForm<Record<string, string>>();
+    setError,
+    formState: { errors, isSubmitting: internalSubmitting },
+  } = useForm();
+  const isSubmitting = externalSubmitting || internalSubmitting;
 
-  const onFormSubmit: SubmitHandler<Record<string, string>> = (data) => {
-    const { name, email, phone, ...rest } = data;
-    onSubmit({
-      name,
-      email,
-      phone: phone || undefined,
-      responses: rest,
-    });
+  const onFormSubmit = async (data: FieldValues) => {
+    const responses: BookingFormData["responses"] = {};
+    for (const q of questions) {
+      responses[q.key] = toResponse(q, data[fieldName(q.key)]);
+    }
+    try {
+      await onSubmit({
+        name: data.name.trim(),
+        email: data.email.trim(),
+        phone: data.phone || undefined,
+        responses,
+      });
+    } catch (err) {
+      setError("root", {
+        message:
+          err instanceof Error && err.message ? err.message : "Something went wrong.",
+      });
+    }
   };
 
   return (
@@ -85,7 +105,11 @@ export function BookingQuestions({
           id="tbk-name"
           type="text"
           className="tbk-input"
-          {...register("name", { required: "Name is required" })}
+          autoComplete="name"
+          {...register("name", {
+            required: "Name is required",
+            validate: (v: string) => v.trim() !== "" || "Name is required",
+          })}
           aria-invalid={!!errors.name}
         />
         {errors.name && (
@@ -103,10 +127,11 @@ export function BookingQuestions({
           id="tbk-email"
           type="email"
           className="tbk-input"
+          autoComplete="email"
           {...register("email", {
             required: "Email is required",
             pattern: {
-              value: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
+              value: /^\s*[^\s@]+@[^\s@]+\.[^\s@]+\s*$/,
               message: "Please enter a valid email address",
             },
           })}
@@ -127,6 +152,7 @@ export function BookingQuestions({
           id="tbk-phone"
           type="tel"
           className="tbk-input"
+          autoComplete="tel"
           {...register("phone", {
             pattern: {
               value: /^[+]?[\d\s()-]{7,20}$/,
@@ -145,13 +171,26 @@ export function BookingQuestions({
       {/* Custom questions */}
       {questions.map((q) => (
         <div key={q.key} className="tbk-field">
-          <label htmlFor={`tbk-q-${q.key}`} className="tbk-label">
-            {q.label}
-            {q.isRequired && <span className="tbk-required"> *</span>}
-          </label>
+          {q.type === "multi_select" ? (
+            <span id={`tbk-q-${q.key}-label`} className="tbk-label">
+              {q.label}
+              {q.isRequired && <span className="tbk-required"> *</span>}
+            </span>
+          ) : (
+            <label htmlFor={`tbk-q-${q.key}`} className="tbk-label">
+              {q.label}
+              {q.isRequired && <span className="tbk-required"> *</span>}
+            </label>
+          )}
           {renderQuestionInput(q, register, errors)}
         </div>
       ))}
+
+      {errors.root && (
+        <div className="tbk-alert tbk-alert-error" role="alert">
+          {errors.root.message}
+        </div>
+      )}
 
       <button
         type="submit"
@@ -164,12 +203,31 @@ export function BookingQuestions({
   );
 }
 
+/**
+ * Internal form name of a question. Question keys are free text: used directly,
+ * "email" would overwrite the customer's email and "pet.name" would nest.
+ */
+function fieldName(key: string): string {
+  return `q_${key.replace(/\W/g, (c) => `$${c.charCodeAt(0)}`)}`;
+}
+
+/** Turn a raw form value into the answer for a question */
+function toResponse(q: BookingQuestion, value: unknown): string | string[] {
+  if (q.type === "checkbox") return value ? "Yes" : "";
+  if (q.type === "multi_select") {
+    // A group with a single option yields its value or false, not an array
+    return Array.isArray(value) ? value : value ? [String(value)] : [];
+  }
+  return String(value ?? "");
+}
+
 function renderQuestionInput(
   q: BookingQuestion,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   register: any,
   errors: Record<string, unknown>,
 ) {
+  const name = fieldName(q.key);
   const validation = q.isRequired ? { required: `${q.label} is required` } : {};
 
   switch (q.type) {
@@ -180,12 +238,12 @@ function renderQuestionInput(
             id={`tbk-q-${q.key}`}
             className="tbk-textarea"
             rows={3}
-            {...register(q.key, validation)}
-            aria-invalid={!!errors[q.key]}
+            {...register(name, validation)}
+            aria-invalid={!!errors[name]}
           />
-          {errors[q.key] ? (
+          {errors[name] ? (
             <p className="tbk-error" role="alert">
-              {String((errors[q.key] as { message?: string })?.message ?? "")}
+              {String((errors[name] as { message?: string })?.message ?? "")}
             </p>
           ) : null}
         </>
@@ -197,8 +255,8 @@ function renderQuestionInput(
           <select
             id={`tbk-q-${q.key}`}
             className="tbk-select"
-            {...register(q.key, validation)}
-            aria-invalid={!!errors[q.key]}
+            {...register(name, validation)}
+            aria-invalid={!!errors[name]}
           >
             <option value="">Select...</option>
             {q.options?.map((opt: string) => (
@@ -207,9 +265,9 @@ function renderQuestionInput(
               </option>
             ))}
           </select>
-          {errors[q.key] ? (
+          {errors[name] ? (
             <p className="tbk-error" role="alert">
-              {String((errors[q.key] as { message?: string })?.message ?? "")}
+              {String((errors[name] as { message?: string })?.message ?? "")}
             </p>
           ) : null}
         </>
@@ -222,12 +280,12 @@ function renderQuestionInput(
             id={`tbk-q-${q.key}`}
             type="checkbox"
             className="tbk-checkbox"
-            {...register(q.key, validation)}
-            aria-invalid={!!errors[q.key]}
+            {...register(name, validation)}
+            aria-invalid={!!errors[name]}
           />
-          {errors[q.key] ? (
+          {errors[name] ? (
             <p className="tbk-error" role="alert">
-              {String((errors[q.key] as { message?: string })?.message ?? "")}
+              {String((errors[name] as { message?: string })?.message ?? "")}
             </p>
           ) : null}
         </div>
@@ -240,16 +298,16 @@ function renderQuestionInput(
             id={`tbk-q-${q.key}`}
             type="number"
             className="tbk-input"
-            {...register(q.key, {
+            {...register(name, {
               ...validation,
               validate: (v: string) =>
                 !v || !isNaN(Number(v)) || "Must be a number",
             })}
-            aria-invalid={!!errors[q.key]}
+            aria-invalid={!!errors[name]}
           />
-          {errors[q.key] ? (
+          {errors[name] ? (
             <p className="tbk-error" role="alert">
-              {String((errors[q.key] as { message?: string })?.message ?? "")}
+              {String((errors[name] as { message?: string })?.message ?? "")}
             </p>
           ) : null}
         </>
@@ -262,18 +320,18 @@ function renderQuestionInput(
             id={`tbk-q-${q.key}`}
             type="email"
             className="tbk-input"
-            {...register(q.key, {
+            {...register(name, {
               ...validation,
               pattern: {
                 value: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
                 message: "Please enter a valid email address",
               },
             })}
-            aria-invalid={!!errors[q.key]}
+            aria-invalid={!!errors[name]}
           />
-          {errors[q.key] ? (
+          {errors[name] ? (
             <p className="tbk-error" role="alert">
-              {String((errors[q.key] as { message?: string })?.message ?? "")}
+              {String((errors[name] as { message?: string })?.message ?? "")}
             </p>
           ) : null}
         </>
@@ -286,36 +344,64 @@ function renderQuestionInput(
             id={`tbk-q-${q.key}`}
             type="tel"
             className="tbk-input"
-            {...register(q.key, {
+            {...register(name, {
               ...validation,
               pattern: {
                 value: /^[+]?[\d\s()-]{7,20}$/,
                 message: "Please enter a valid phone number",
               },
             })}
-            aria-invalid={!!errors[q.key]}
+            aria-invalid={!!errors[name]}
           />
-          {errors[q.key] ? (
+          {errors[name] ? (
             <p className="tbk-error" role="alert">
-              {String((errors[q.key] as { message?: string })?.message ?? "")}
+              {String((errors[name] as { message?: string })?.message ?? "")}
             </p>
           ) : null}
         </>
       );
 
-    default: // short_text and multi_select fallback
+    case "multi_select":
+      return (
+        <>
+          <div
+            className="tbk-checkbox-group"
+            role="group"
+            aria-labelledby={`tbk-q-${q.key}-label`}
+          >
+            {q.options?.map((opt: string) => (
+              <label key={opt} className="tbk-checkbox-label">
+                <input
+                  type="checkbox"
+                  className="tbk-checkbox"
+                  value={opt}
+                  {...register(name, validation)}
+                />
+                <span>{opt}</span>
+              </label>
+            ))}
+          </div>
+          {errors[name] ? (
+            <p className="tbk-error" role="alert">
+              {String((errors[name] as { message?: string })?.message ?? "")}
+            </p>
+          ) : null}
+        </>
+      );
+
+    default: // short_text
       return (
         <>
           <input
             id={`tbk-q-${q.key}`}
             type="text"
             className="tbk-input"
-            {...register(q.key, validation)}
-            aria-invalid={!!errors[q.key]}
+            {...register(name, validation)}
+            aria-invalid={!!errors[name]}
           />
-          {errors[q.key] ? (
+          {errors[name] ? (
             <p className="tbk-error" role="alert">
-              {String((errors[q.key] as { message?: string })?.message ?? "")}
+              {String((errors[name] as { message?: string })?.message ?? "")}
             </p>
           ) : null}
         </>

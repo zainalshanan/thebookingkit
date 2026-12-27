@@ -145,7 +145,7 @@ test.describe("Edge Cases & Confidence Tests", () => {
     test("displays NextAuth comparison callout", async ({ page }) => {
       await page.goto("/#architecture");
       const section = page.locator("#architecture");
-      await expect(section).toContainText("getServerSession()");
+      await expect(section).toContainText("auth()");
       await expect(section).toContainText("getAvailableSlots()");
       await expect(section).toContainText("NextAuth Pattern");
     });
@@ -156,10 +156,10 @@ test.describe("Edge Cases & Confidence Tests", () => {
       expect(await layers.count()).toBe(3);
     });
 
-    test("adapter swap table renders all 6 adapters", async ({ page }) => {
+    test("adapter swap table renders all 7 adapters", async ({ page }) => {
       await page.goto("/#architecture");
       const adapterRows = page.locator(".adapter-table tbody tr");
-      expect(await adapterRows.count()).toBe(6);
+      expect(await adapterRows.count()).toBe(7);
     });
   });
 

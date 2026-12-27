@@ -1,5 +1,23 @@
 # @thebookingkit/d1
 
+## 0.6.0
+
+### Minor Changes
+
+- - New `updateBookingIfFree` and `buildUpdateIfFree`: move, reassign or re-activate a booking in one guarded statement. Only inserts were guarded before.
+  - New `additionalScopes` option guards provider and resource in one statement. The documented two-insert recipe always failed.
+  - `D1BookingLock` no longer mistakes a database error for lock contention when the lock key contains `1555` or `2067`.
+  - The insert guard rejects inverted or empty intervals and encodes `Date` values in every column.
+  - `findLegacyRows` and `migrateRowDates` detect every non-canonical datetime. `legacyInterpretation: "tz"` without a timezone throws instead of assuming UTC.
+  - Impossible dates such as `2026-02-30` are rejected instead of rolling over.
+  - Schedules accept `24:00`, and intersections compare times rather than strings.
+  - `MIGRATION_0002_DEPOSITS_DDL` is exported.
+
+### Patch Changes
+
+- Updated dependencies
+  - @thebookingkit/core@0.6.0
+
 ## 0.5.0
 
 ### Minor Changes

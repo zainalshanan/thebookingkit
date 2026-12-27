@@ -1,7 +1,7 @@
 /**
  * Abstract interface for SMS delivery.
  *
- * Default implementation: Twilio.
+ * No implementation ships with the package: implement it for Twilio or similar.
  * Alternatives: AWS SNS, Vonage, or mock for testing.
  */
 

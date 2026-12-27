@@ -3,32 +3,55 @@ title: Notifications & Email
 description: Transactional email templates for booking lifecycle events.
 ---
 
-The Booking Kit includes email templates and notification job helpers for the booking lifecycle.
+The Booking Kit includes email templates and notification job helpers for the booking lifecycle. You supply the `EmailAdapter` that sends the messages; the packages do not ship one. See [Adapters](/database/adapters) for the interface.
 
 ## Email functions
 
 ```typescript
-import {
-  sendConfirmationEmail,
-  sendReminderEmail,
-  sendCancellationEmail,
-  sendRescheduleEmail,
-} from "@thebookingkit/core";
+import { sendConfirmationEmail, type ConfirmationEmailPayload } from "@thebookingkit/server";
+
+const payload: ConfirmationEmailPayload = {
+  bookingId: "booking-123",
+  customerName: "Alice",
+  customerEmail: "alice@example.com",
+  providerName: "Dr. Smith",
+  providerEmail: "dr.smith@example.com",
+  eventTitle: "30-Min Consultation",
+  startsAt: "2026-03-10T14:00:00.000Z",
+  endsAt: "2026-03-10T14:30:00.000Z",
+  timezone: "America/New_York",
+  location: "123 Main St",
+  notifyProvider: true,
+};
 
 // Each function takes a payload and an EmailAdapter
-await sendConfirmationEmail(
-  {
-    bookingId: "...",
-    customerName: "Alice",
-    customerEmail: "alice@example.com",
-    eventTitle: "30-Min Consultation",
-    startsAt: new Date("2026-03-10T14:00:00Z"),
-    endsAt: new Date("2026-03-10T14:30:00Z"),
-    timezone: "America/New_York",
-    providerName: "Dr. Smith",
-    location: "123 Main St",
-  },
-  emailAdapter,
+await sendConfirmationEmail(payload, emailAdapter);
+```
+
+| Function | Extra payload fields | Sent to |
+|---|---|---|
+| `sendConfirmationEmail` | `notifyProvider?` | Customer, and the provider if `notifyProvider` is set |
+| `sendReminderEmail` | `reminderHours` | Customer. Skipped once the appointment has started |
+| `sendCancellationEmail` | `cancelledBy`, `reason?` | Customer and provider |
+| `sendRescheduleEmail` | `oldStartsAt`, `oldEndsAt` | Customer and provider |
+
+All dates in payloads are ISO strings, so a payload survives a JSON job queue. The functions throw when the adapter reports a failure, so your job runner retries. To keep a retry from emailing the other recipient again, send to one recipient per job step with `{ recipients: ["customer"] }` as the third argument.
+
+Reminders use a snapshot of the booking. Before sending one, load the booking and skip the reminder if it was cancelled or moved.
+
+### Auto-reject
+
+`scheduleAutoReject` schedules the job that ends an unanswered [pending booking](/features/confirmation-mode):
+
+```typescript
+import { getAutoRejectDeadline } from "@thebookingkit/core";
+import { scheduleAutoReject } from "@thebookingkit/server";
+
+// Returns the job ID. Keep it if you want to cancel the job on approval.
+const jobId = await scheduleAutoReject(
+  booking.id,
+  getAutoRejectDeadline(booking.createdAt),
+  jobAdapter,
 );
 ```
 
@@ -36,60 +59,96 @@ await sendConfirmationEmail(
 
 | Template | When sent |
 |---|---|
-| `CONFIRMATION_EMAIL_HTML/TEXT` | After booking is confirmed |
-| `REMINDER_EMAIL_HTML` | Before appointment (configurable hours) |
-| `CANCELLATION_EMAIL_HTML` | When booking is cancelled |
-| `RESCHEDULE_EMAIL_HTML` | When booking is rescheduled |
+| `CONFIRMATION_EMAIL_HTML` / `_TEXT` | After booking is confirmed |
+| `REMINDER_EMAIL_HTML` / `_TEXT` | Before appointment |
+| `CANCELLATION_EMAIL_HTML` / `_TEXT` | When booking is cancelled |
+| `RESCHEDULE_EMAIL_HTML` / `_TEXT` | When booking is rescheduled |
+| `PROVIDER_EMAIL_HTML` / `_TEXT` | Provider's copy of a notification |
 
 ### Template interpolation
 
 ```typescript
-import { interpolateTemplate } from "@thebookingkit/core";
+import {
+  interpolateTemplate,
+  CONFIRMATION_EMAIL_HTML,
+  CONFIRMATION_EMAIL_TEXT,
+  type EmailTemplateVars,
+} from "@thebookingkit/server";
 
-const html = interpolateTemplate(CONFIRMATION_EMAIL_HTML, {
+const vars: EmailTemplateVars = {
+  bookingId: "booking-123",
   customerName: "Alice",
-  eventTitle: "Consultation",
-  date: "March 10, 2026",
-  time: "2:00 PM",
+  customerEmail: "alice@example.com",
   providerName: "Dr. Smith",
-  // ...
-});
+  eventTitle: "Consultation",
+  date: "Tuesday, March 10, 2026",
+  time: "10:00 AM",
+  duration: "30 minutes",
+  timezone: "America/New_York",
+};
+
+// Values are HTML-escaped unless you ask for plain text
+const html = interpolateTemplate(CONFIRMATION_EMAIL_HTML, vars);
+const text = interpolateTemplate(CONFIRMATION_EMAIL_TEXT, vars, { format: "text" });
 ```
+
+In your own templates, write variables as `{customerName}` and wrap optional parts in `{#location}...{/location}`, which disappear when the variable is empty.
 
 ## Calendar sync
 
 ```typescript
-import { syncBookingToCalendar, deleteBookingFromCalendar } from "@thebookingkit/core";
+import {
+  syncBookingToCalendar,
+  deleteBookingFromCalendar,
+  type CalendarSyncPayload,
+} from "@thebookingkit/server";
 
-// Create a calendar event for a booking
-await syncBookingToCalendar(bookingPayload, calendarAdapter);
+const syncPayload: CalendarSyncPayload = {
+  bookingId: "booking-123",
+  providerId: "provider-456",
+  eventTitle: "Consultation",
+  customerName: "Alice",
+  customerEmail: "alice@example.com",
+  startsAt: "2026-03-10T14:00:00.000Z",
+  endsAt: "2026-03-10T14:30:00.000Z",
+  timezone: "America/New_York",
+};
+
+// Create a calendar event for a booking. Store the returned ID with the booking.
+const externalEventId = await syncBookingToCalendar(syncPayload, calendarAdapter);
 
 // Remove calendar event on cancellation
-await deleteBookingFromCalendar(deletePayload, calendarAdapter);
+await deleteBookingFromCalendar(externalEventId, calendarAdapter);
 ```
 
 ## ICS attachments
 
-```typescript
-import { generateICSAttachment } from "@thebookingkit/core";
+`sendConfirmationEmail` attaches an ICS file to the customer's email. To build one yourself:
 
-const ics = generateICSAttachment({
+```typescript
+import { generateICSAttachment } from "@thebookingkit/server";
+
+const attachment = generateICSAttachment({
+  id: "booking-123",
   title: "Consultation with Dr. Smith",
-  start: new Date("2026-03-10T14:00:00Z"),
-  end: new Date("2026-03-10T14:30:00Z"),
+  startsAt: new Date("2026-03-10T14:00:00Z"),
+  endsAt: new Date("2026-03-10T14:30:00Z"),
   location: "123 Main St",
+  attendeeEmail: "alice@example.com",
 });
-// Returns an ICS file string for email attachment
+// Returns an EmailAttachment: { filename: "booking.ics", content, contentType: "text/calendar" }
 ```
 
 ## Formatting helpers
 
 ```typescript
-import { formatDateTimeForEmail, formatDurationForEmail } from "@thebookingkit/core";
+import { formatDateTimeForEmail, formatDurationForEmail } from "@thebookingkit/server";
 
-formatDateTimeForEmail(new Date("2026-03-10T14:00:00Z"), "America/New_York");
-// "Tuesday, March 10, 2026 at 9:00 AM EST"
+const startsAt = "2026-03-10T14:00:00.000Z";
 
-formatDurationForEmail(30);  // "30 minutes"
-formatDurationForEmail(90);  // "1 hour 30 minutes"
+formatDateTimeForEmail(startsAt, "America/New_York");
+// { date: "Tuesday, March 10, 2026", time: "10:00 AM" }
+
+formatDurationForEmail(startsAt, "2026-03-10T14:30:00.000Z"); // "30 minutes"
+formatDurationForEmail(startsAt, "2026-03-10T15:30:00.000Z"); // "1h 30m"
 ```

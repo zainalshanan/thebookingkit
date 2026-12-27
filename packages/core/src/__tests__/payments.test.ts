@@ -286,7 +286,8 @@ describe("computePaymentSummary", () => {
 
     expect(summary.totalRevenueCents).toBe(8000); // 5000 + 3000 (only succeeded)
     expect(summary.totalRefundedCents).toBe(5500); // 1500 + 4000
-    expect(summary.netRevenueCents).toBe(2500);
+    // 5000 + (3000 - 1500) + (4000 - 4000): a full refund nets to zero
+    expect(summary.netRevenueCents).toBe(6500);
     expect(summary.totalPayments).toBe(4);
     expect(summary.countByStatus).toEqual({
       succeeded: 2,

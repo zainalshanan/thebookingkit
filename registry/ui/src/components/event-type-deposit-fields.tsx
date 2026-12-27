@@ -1,11 +1,14 @@
-import React from "react";
+"use client";
+
+import React, { useState } from "react";
 import { cn } from "../utils/cn.js";
+import { currencyDecimals, formatAmount } from "../utils/currency.js";
 
 /** Props for the EventTypeDepositFields component */
 export interface EventTypeDepositFieldsProps {
-  /** Fixed deposit amount in cents (or null if unset) */
+  /** Fixed deposit in the currency's smallest unit, e.g. cents (or null if unset) */
   depositCents: number | null;
-  /** Deposit as a percentage of price (0–100), or null if unset */
+  /** Deposit as a whole percentage of price (0–100), or null if unset */
   depositPercentage: number | null;
   /** Event-type price in cents — used to preview the resolved deposit */
   priceCents: number;
@@ -61,6 +64,18 @@ export function EventTypeDepositFields({
   );
   const hasDeposit = previewCents > 0;
 
+  // While typing, show exactly what was typed: "2" must not turn into "2.00"
+  // under the cursor. The draft only counts for the value it produced, so an
+  // outside change to depositCents still shows up.
+  const [draft, setDraft] = useState<{ text: string; cents: number | null } | null>(null);
+  const decimals = currencyDecimals(currency);
+  const fixedText =
+    draft && draft.cents === depositCents
+      ? draft.text
+      : depositCents == null
+        ? ""
+        : (depositCents / 10 ** decimals).toFixed(decimals);
+
   const fixedDisabled = disabled || (depositPercentage ?? 0) > 0;
 
   return (
@@ -86,20 +101,24 @@ export function EventTypeDepositFields({
               type="number"
               className="tbk-input"
               min={0}
-              step={1}
-              value={depositCents == null ? "" : centsToDollars(depositCents)}
+              step={10 ** -decimals}
+              value={fixedText}
               disabled={fixedDisabled}
               onChange={(e) => {
                 const raw = e.target.value;
                 if (raw === "") {
+                  setDraft({ text: raw, cents: null });
                   onDepositCentsChange(null);
                   return;
                 }
-                const dollars = Number(raw);
-                if (Number.isFinite(dollars) && dollars >= 0) {
-                  onDepositCentsChange(Math.round(dollars * 100));
+                const amount = Number(raw);
+                if (Number.isFinite(amount) && amount >= 0) {
+                  const cents = Math.round(amount * 10 ** decimals);
+                  setDraft({ text: raw, cents });
+                  onDepositCentsChange(cents);
                 }
               }}
+              onBlur={() => setDraft(null)}
             />
             <span className="tbk-input-suffix">{currency.toUpperCase()}</span>
           </div>
@@ -125,7 +144,7 @@ export function EventTypeDepositFields({
                   return;
                 }
                 const pct = Number(raw);
-                if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+                if (Number.isInteger(pct) && pct >= 0 && pct <= 100) {
                   onDepositPercentageChange(pct);
                 }
               }}
@@ -162,18 +181,3 @@ function computeDepositPreview(
   return Math.min(Math.max(raw, 0), priceCents);
 }
 
-function centsToDollars(cents: number): string {
-  return (cents / 100).toFixed(2);
-}
-
-function formatAmount(amountCents: number, currency: string): string {
-  const amount = amountCents / 100;
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency: currency.toUpperCase(),
-    }).format(amount);
-  } catch {
-    return `${currency.toUpperCase()} ${amount.toFixed(2)}`;
-  }
-}

@@ -23,35 +23,38 @@ The hard parts — timezone-aware slot computation, RRULE (the iCalendar recurre
 - **Agencies** building custom scheduling for clients
 - **Solo developers** who need Cal.com-level features without the Cal.com codebase
 
-**Whether you're building appointments with people** (barbers, doctors, consultants) **or reservations for physical spaces** (restaurant tables, hotel rooms, tennis courts, yoga mats, coworking desks), The Booking Kit handles both.
+**Whether you're building appointments with people** (barbers, doctors, consultants) **or reservations for physical spaces** (restaurant tables, hotel rooms, tennis courts, coworking desks), The Booking Kit handles both.
 
 ## What's included?
 
 | Package | Description |
 |---|---|
-| `@thebookingkit/core` | Framework-agnostic scheduling engine, business logic, and adapter interfaces |
+| `@thebookingkit/core` | Framework-agnostic scheduling engine: slots, teams, resources, walk-ins, payment math |
 | `@thebookingkit/db` | Drizzle ORM schema (26 tables), migrations, and type exports for PostgreSQL 15+ |
-| `@thebookingkit/ui` | 31 React components — booking calendar, slot picker, admin views |
+| `@thebookingkit/d1` | Cloudflare D1 / SQLite helpers, including an atomic overlap guard |
+| `@thebookingkit/server` | Auth middleware, webhooks, workflows, notifications, REST helpers and the adapter interfaces |
+| `@thebookingkit/cli` | Adds components to your project, applies the SQL migrations, checks your setup |
+| UI components | 32 React components and 2 hooks, copied into your project by the CLI |
 
 ## Key capabilities
 
 - **Two booking modes** — Provider mode (1:1 appointments with people) and Resource mode (capacity-based physical units)
 - **Slot computation** with RRULE expansion, override masking, and booking/buffer filtering
 - **Timezone-safe** math — all computation in UTC, display in any IANA timezone
-- **Double-booking prevention** at the database level via Postgres `EXCLUDE USING gist`
+- **Double-booking prevention** at the database level via Postgres `EXCLUDE USING gist` (needs the [custom migrations](/getting-started/installation#2-create-the-tables))
 - **Team scheduling** — round-robin, collective, managed, fixed assignment
 - **Resource pools** — automatic assignment strategies (best-fit, round-robin, largest-first)
-- **Payments** — Stripe integration with cancellation policies and no-show fees
-- **Workflow automation** — trigger-condition-action engine for booking events
-- **Webhooks** — HMAC-SHA256 signed, replay-protected, with exponential backoff retry
-- **Multi-tenancy** — Organization isolation, RBAC, cascading settings
-- **31 React components** — customer booking flow, admin dashboard, payments, workflows
+- **Payments** — Stripe integration with deposits, cancellation policies and no-show holds
+- **Workflow automation** — trigger-condition-action rules for booking events; your app runs the actions
+- **Webhooks** — HMAC-SHA256 signatures, replay protection and a retry schedule with exponential backoff
+- **Multi-tenancy** — Organization columns, role permissions, scope checks, cascading settings
+- **32 React components** — customer booking flow, admin dashboard, payments, workflows
 
 ## Framework agnostic
 
 - **`@thebookingkit/core`** is pure TypeScript. Runs in Node.js, Deno, Bun, and edge runtimes.
 - **`@thebookingkit/db`** uses standard Postgres via Drizzle ORM. Database constraints work regardless of your backend.
-- **`@thebookingkit/ui`** provides React components. Use `@thebookingkit/core` with any frontend framework.
+- **The UI components** are React. Use `@thebookingkit/core` with any frontend framework.
 
 ## Next steps
 

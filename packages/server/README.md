@@ -17,29 +17,51 @@ npm install @thebookingkit/server
 ## Quick Start
 
 ```ts
-import { withAuth, signWebhookPayload, generateApiKey } from "@thebookingkit/server";
+import {
+  withAuth,
+  signWebhookPayload,
+  verifyWebhookSignature,
+  type AuthAdapter,
+} from "@thebookingkit/server";
+
+// Connect your auth provider
+const authAdapter: AuthAdapter = {
+  async getCurrentUser(request) {
+    return null; // look up the session here, return { id, email, role? }
+  },
+  async getSession(request) {
+    return null;
+  },
+  async verifyToken(token) {
+    return null; // for "Authorization: Bearer ..." requests
+  },
+};
 
 // Protect a route with auth middleware
-const handler = withAuth(async (req) => {
-  const user = req.auth; // typed AuthUser
-  return Response.json({ ok: true });
+export const GET = withAuth(authAdapter, async (req) => {
+  return Response.json({ userId: req.user.id }); // req.user is a typed AuthUser
 });
 
 // Sign and verify webhook payloads
-const signature = signWebhookPayload(payload, secret);
+const body = JSON.stringify({ bookingId: "bk_1" });
+const secret = process.env.WEBHOOK_SECRET!;
+const timestamp = Math.floor(Date.now() / 1000);
+
+const signature = signWebhookPayload(body, secret, timestamp);
+const { valid } = verifyWebhookSignature(body, signature, timestamp, secret);
 ```
 
 ## Key Features
 
-- **Auth Middleware** — `withAuth`, ownership assertions, pluggable `AuthAdapter` (NextAuth.js, Clerk, Supabase, Lucia)
+- **Auth Middleware** — `withAuth`, ownership assertions, and an `AuthAdapter` interface you implement for your auth provider
 - **Webhooks** — HMAC-SHA256 signing/verification, retry with exponential backoff, subscription matching
 - **API Key Management** — Generation, hashing, verification, scopes, expiration, rate limiting
 - **Booking Tokens** — Secure token generation and verification for confirmation/cancellation links
 - **Workflows** — Trigger-based automation with conditions, template variables, and action routing
 - **Notifications** — Email templates (confirmation, reminder, cancellation, reschedule) and calendar sync
 - **Multi-Tenancy** — Role-based permissions, settings inheritance (org > provider > event type), tenant scoping
-- **Serialization Retry** — `withSerializableRetry` for SERIALIZABLE transaction conflict handling
-- **Adapter Interfaces** — Swappable `EmailAdapter`, `CalendarAdapter`, `JobAdapter`, `StorageAdapter`, `SmsAdapter`, `PaymentAdapter` (with built-in `StripePaymentAdapter`)
+- **Serialization Retry** — `withSerializableRetry` retries a transaction after a conflict. Your callback opens the transaction, with `SERIALIZABLE` isolation
+- **Adapter Interfaces** — `EmailAdapter`, `CalendarAdapter`, `JobAdapter`, `StorageAdapter`, `SmsAdapter`, and `PaymentAdapter`, which you implement for your services. `StripePaymentAdapter` is the only one built in
 - **Stripe Deposits** — `initiateDeposit`/`refundDeposit` orchestration helpers and a `handleStripeWebhook` handler with signature verification and idempotency on `event.id`
 
 ## Documentation

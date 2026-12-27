@@ -29,7 +29,10 @@ export type DayOfWeek =
 export interface DaySchedule {
   /** Wall-clock start time in "HH:mm" format, or null when isOff is true */
   startTime: string | null;
-  /** Wall-clock end time in "HH:mm" format, or null when isOff is true */
+  /**
+   * Wall-clock end time in "HH:mm" format, or null when isOff is true.
+   * Use "24:00" for a day that stays open until midnight.
+   */
   endTime: string | null;
   /** True means the provider is closed for the full day */
   isOff: boolean;
@@ -89,15 +92,9 @@ export function weeklyScheduleToRules(
   const groups = new Map<string, DayOfWeek[]>();
 
   for (const day of ALL_DAYS) {
-    const hours = schedule[day];
-    if (!hours || hours.isOff || !hours.startTime || !hours.endTime) continue;
-
-    // Normalize single-digit hours: "9:00" → "09:00"
-    const startTime = normalizeTime(hours.startTime);
-    const endTime = normalizeTime(hours.endTime);
-
-    // Validate HH:mm format
-    if (!isHHmm(startTime) || !isHHmm(endTime)) continue;
+    const window = openWindow(schedule[day]);
+    if (!window) continue;
+    const { startTime, endTime } = window;
 
     if (startTime >= endTime) {
       throw new RangeError(
@@ -163,14 +160,12 @@ export function intersectSchedulesToRules(
   const effective: Partial<WeeklySchedule> = {};
 
   for (const day of ALL_DAYS) {
-    const a = scheduleA[day];
-    const b = scheduleB[day];
+    // Compare normalized times: raw "9:00" sorts after "10:00" as a string.
+    const a = openWindow(scheduleA[day]);
+    const b = openWindow(scheduleB[day]);
 
     // Either closed → intersection is closed
-    if (
-      !a || a.isOff || !a.startTime || !a.endTime ||
-      !b || b.isOff || !b.startTime || !b.endTime
-    ) {
+    if (!a || !b) {
       effective[day] = { startTime: null, endTime: null, isOff: true };
       continue;
     }
@@ -187,6 +182,25 @@ export function intersectSchedulesToRules(
   }
 
   return weeklyScheduleToRules(effective as WeeklySchedule, timezone);
+}
+
+/**
+ * Read a day's open window with both times normalized to "HH:mm", or null when
+ * the day is closed or either time is not a valid wall-clock time.
+ */
+function openWindow(
+  hours: DaySchedule | null | undefined,
+): { startTime: string; endTime: string } | null {
+  if (!hours || hours.isOff || !hours.startTime || !hours.endTime) return null;
+
+  // Normalize single-digit hours: "9:00" → "09:00"
+  const startTime = normalizeTime(hours.startTime);
+  const endTime = normalizeTime(hours.endTime);
+
+  // "24:00" is a valid END only: open until midnight. The slot engine reads it
+  // as 00:00 on the following day.
+  if (!isHHmm(startTime) || !(isHHmm(endTime) || endTime === "24:00")) return null;
+  return { startTime, endTime };
 }
 
 /** Normalize single-digit hours to two digits: "9:00" → "09:00". */

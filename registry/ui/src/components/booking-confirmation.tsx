@@ -1,4 +1,6 @@
-import React, { useState } from "react";
+"use client";
+
+import React, { useRef, useState } from "react";
 import type { Slot } from "@thebookingkit/core";
 import type { BookingFormData } from "./booking-questions.js";
 import { cn } from "../utils/cn.js";
@@ -33,7 +35,7 @@ export interface BookingConfirmationProps {
 type BookingState =
   | { status: "idle" }
   | { status: "submitting" }
-  | { status: "success"; bookingId: string }
+  | { status: "success"; bookingId?: string }
   | { status: "conflict" }
   | { status: "error"; message: string };
 
@@ -56,7 +58,13 @@ type BookingState =
  * />
  * ```
  */
-export function BookingConfirmation({
+export function BookingConfirmation(props: BookingConfirmationProps) {
+  // A conflict or error belongs to the slot it happened on: start over when the
+  // customer comes back with another one.
+  return <ConfirmationForSlot key={props.slot.startTime} {...props} />;
+}
+
+function ConfirmationForSlot({
   eventTitle,
   duration,
   providerName,
@@ -70,29 +78,32 @@ export function BookingConfirmation({
   style,
 }: BookingConfirmationProps) {
   const [state, setState] = useState<BookingState>({ status: "idle" });
+  const inFlight = useRef(false);
 
   const handleConfirm = async () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
     setState({ status: "submitting" });
     try {
       const result = await onConfirm();
       setState({
         status: "success",
-        bookingId: result?.bookingId ?? "confirmed",
+        bookingId: result?.bookingId,
       });
     } catch (error) {
-      if (
-        error instanceof Error &&
-        (error.message.includes("conflict") ||
-          error.message.includes("no longer available") ||
-          error.message.includes("BOOKING_CONFLICT"))
-      ) {
+      if (isConflict(error)) {
         setState({ status: "conflict" });
       } else {
         setState({
           status: "error",
-          message: error instanceof Error ? error.message : "An unexpected error occurred",
+          message:
+            error instanceof Error && error.message
+              ? error.message
+              : "An unexpected error occurred",
         });
       }
+    } finally {
+      inFlight.current = false;
     }
   };
 
@@ -103,10 +114,14 @@ export function BookingConfirmation({
           &#10003;
         </div>
         <h2>Booking Confirmed!</h2>
-        <p>Your booking has been confirmed.</p>
+        <p role="status">Your booking has been confirmed.</p>
         <dl className="tbk-confirmation-details">
-          <dt>Booking ID</dt>
-          <dd>{state.bookingId}</dd>
+          {state.bookingId && (
+            <>
+              <dt>Booking ID</dt>
+              <dd>{state.bookingId}</dd>
+            </>
+          )}
           <dt>Event</dt>
           <dd>{eventTitle}</dd>
           <dt>Date &amp; Time</dt>
@@ -156,7 +171,7 @@ export function BookingConfirmation({
             {Object.entries(formData.responses).map(([key, value]) => (
               <React.Fragment key={key}>
                 <dt>{key}</dt>
-                <dd>{value}</dd>
+                <dd>{Array.isArray(value) ? value.join(", ") : value}</dd>
               </React.Fragment>
             ))}
           </dl>
@@ -217,6 +232,13 @@ export function BookingConfirmation({
   );
 }
 
+/** Whether an error means that someone else took the slot */
+function isConflict(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if ((error as { code?: unknown }).code === "BOOKING_CONFLICT") return true;
+  return /conflict|no longer available/i.test(error.message);
+}
+
 function formatSlotDisplay(slot: Slot, timezone: string): string {
   const date = new Date(slot.startTime);
   const dateStr = date.toLocaleDateString("en-US", {
@@ -227,12 +249,13 @@ function formatSlotDisplay(slot: Slot, timezone: string): string {
     timeZone: timezone,
   });
 
-  // Extract time from localStart
-  const timePart = slot.localStart.split("T")[1];
-  const [h, m] = (timePart ?? "00:00").split(":").map(Number);
-  const period = h >= 12 ? "PM" : "AM";
-  const h12 = h % 12 || 12;
-  const timeStr = `${h12}:${String(m).padStart(2, "0")} ${period}`;
+  // Same source and timezone as the date: `localStart` belongs to the timezone
+  // the slots were requested in, which may not be the one shown here.
+  const timeStr = date.toLocaleTimeString("en-US", {
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: timezone,
+  });
 
   return `${dateStr} at ${timeStr} (${timezone})`;
 }

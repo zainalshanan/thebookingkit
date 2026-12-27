@@ -1,85 +1,117 @@
 ---
 title: Calendar Sync
-description: Two-way sync with Google Calendar and other providers via CalendarAdapter.
+description: Push bookings to an external calendar and block busy times, via CalendarAdapter.
 ---
 
-The Booking Kit syncs bookings with external calendars through the `CalendarAdapter` interface.
+The Booking Kit syncs bookings with external calendars through the `CalendarAdapter` interface. The interface and the sync functions ship in `@thebookingkit/server`; the adapter itself, including one for Google Calendar, is yours to write.
 
 ## CalendarAdapter interface
 
 ```typescript
 interface CalendarAdapter {
   createEvent(options: CalendarEventOptions): Promise<CalendarEventResult>;
-  updateEvent(eventId: string, options: CalendarEventOptions): Promise<CalendarEventResult>;
+  updateEvent(eventId: string, options: Partial<CalendarEventOptions>): Promise<CalendarEventResult>;
   deleteEvent(eventId: string): Promise<void>;
-  getConflicts(start: Date, end: Date): Promise<CalendarConflict[]>;
+  getConflicts(timeMin: Date, timeMax: Date): Promise<CalendarConflict[]>;
+}
+
+interface CalendarEventOptions {
+  title: string;
+  description?: string;
+  startsAt: Date;
+  endsAt: Date;
+  location?: string;
+  attendees?: string[];
+  timezone?: string;
+  bookingId?: string;
+}
+
+interface CalendarEventResult {
+  eventId: string;
+  eventUrl?: string;
 }
 ```
 
+Jobs can be retried after the event was created. Derive the external event ID, or a lookup key, from `bookingId` so a retry does not create a second event.
+
 ## How sync works
 
-1. **Booking created** → `syncBookingToCalendar()` creates an event in the provider's calendar
-2. **Booking rescheduled** → Updates the existing calendar event with new times
-3. **Booking cancelled** → `deleteBookingFromCalendar()` removes the calendar event
+1. **Booking created** → `syncBookingToCalendar()` creates an event and returns its ID. Store it.
+2. **Booking rescheduled** → Pass the stored ID as `externalEventId` and the same call updates the event
+3. **Booking cancelled** → `deleteBookingFromCalendar()` removes the event
 
 ```typescript
-import { syncBookingToCalendar, deleteBookingFromCalendar } from "@thebookingkit/core";
+import { syncBookingToCalendar, deleteBookingFromCalendar } from "@thebookingkit/server";
 
-// In your booking creation handler
-await syncBookingToCalendar({
-  bookingId: booking.id,
-  title: `${booking.customerName} - ${eventType.title}`,
-  start: booking.startsAt,
-  end: booking.endsAt,
-  description: "Booking via The Booking Kit",
-  location: eventType.location,
-  attendees: [booking.customerEmail],
-}, calendarAdapter);
+// In the job that runs after a booking is created or rescheduled
+const externalEventId = await syncBookingToCalendar(
+  {
+    bookingId: booking.id,
+    providerId: booking.providerId,
+    externalEventId: undefined, // the stored ID, once there is one
+    eventTitle: eventType.title,
+    customerName: booking.customerName,
+    customerEmail: booking.customerEmail,
+    startsAt: booking.startsAt.toISOString(),
+    endsAt: booking.endsAt.toISOString(),
+    timezone: provider.timezone,
+    description: "Booking via The Booking Kit",
+  },
+  calendarAdapter,
+);
 
-// On cancellation
-await deleteBookingFromCalendar({
-  calendarEventId: booking.calendarEventId,
-}, calendarAdapter);
+// On cancellation. Does nothing when the booking was never synced.
+await deleteBookingFromCalendar(externalEventId, calendarAdapter);
 ```
+
+The `bookings` table has no column for the external event ID, so store it in your own table or column.
 
 ## Conflict checking
 
 External calendar events (personal appointments, meetings from other sources) can block The Booking Kit availability:
 
 ```typescript
+import type { BookingInput } from "@thebookingkit/core";
+
 const conflicts = await calendarAdapter.getConflicts(
   new Date("2026-03-10T00:00:00Z"),
-  new Date("2026-03-10T23:59:59Z"),
+  new Date("2026-03-11T00:00:00Z"),
 );
 
 // Feed conflicts into getAvailableSlots as additional bookings
-const externalBlockers = conflicts.map(c => ({
+const externalBlockers: BookingInput[] = conflicts.map((c) => ({
   startsAt: c.start,
   endsAt: c.end,
   status: "confirmed",
 }));
 ```
 
-## Default: Google Calendar
+These blockers only hide slots. The database constraint knows nothing about external events, so check for conflicts again when the booking is submitted.
 
-The default `CalendarAdapter` implementation uses Google Calendar OAuth:
+## Writing a Google Calendar adapter
 
-- Requires `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` environment variables
-- Provider connects their Google account during onboarding
-- OAuth tokens are stored securely via `StorageAdapter`
+No Google implementation ships in the package. Yours has to:
+
+- Run the OAuth flow when a provider connects their account, with your own Google client ID and secret
+- Store the refresh token encrypted, for example through a `StorageAdapter`
+- Map the four `CalendarAdapter` methods to the events and free/busy endpoints
+
+The [Adapters](/database/adapters#calendar-adapter-with-google-calendar) page has an example to start from.
 
 ## ICS generation
 
 For email-based calendar integration (works with any calendar app):
 
 ```typescript
-import { generateICSAttachment } from "@thebookingkit/core";
+import { generateICSAttachment } from "@thebookingkit/server";
 
 const ics = generateICSAttachment({
+  id: booking.id,
   title: "Consultation",
-  start: booking.startsAt,
-  end: booking.endsAt,
+  startsAt: booking.startsAt,
+  endsAt: booking.endsAt,
   location: "123 Main St",
+  attendeeEmail: booking.customerEmail,
 });
-// Attach to confirmation email
+// Attach to an email. sendConfirmationEmail() already does this for the customer.
 ```

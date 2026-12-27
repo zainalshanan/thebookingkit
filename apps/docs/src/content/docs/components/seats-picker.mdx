@@ -3,18 +3,21 @@ title: SeatsPicker
 description: Seat capacity picker for group events with visual availability indicator.
 ---
 
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../../registry/ui/src/components/seats-picker.tsx?raw';
+
 Displays available seat capacity for group events with a visual progress bar and allows customers to reserve a seat when capacity is available.
 
 ## Install
 
 ```bash
-npx thebookingkit add seats-picker
+npx @thebookingkit/cli add seats-picker
 ```
 
 ## Usage
 
 ```tsx
-import { SeatsPicker } from "@/components/seats-picker";
+import { SeatsPicker } from "@/components/thebookingkit/seats-picker";
 import { useState } from "react";
 
 export function GroupEventBooking() {
@@ -49,13 +52,17 @@ export function GroupEventBooking() {
 ## Props
 
 ```typescript
+/** Props for the SeatsPicker component */
 export interface SeatsPickerProps {
   /** Total seat capacity */
   maxSeats: number;
   /** Number of currently booked seats */
   bookedSeats: number;
-  /** Called when the user reserves a seat */
-  onReserve: () => void;
+  /**
+   * Called when the user reserves a seat. If it returns a promise, the button
+   * stays locked until it settles and a rejection is shown.
+   */
+  onReserve: () => void | Promise<void>;
   /** Whether the seat is being reserved */
   isReserving?: boolean;
   /** Additional CSS class name */
@@ -67,81 +74,4 @@ export interface SeatsPickerProps {
 
 ## Source
 
-```tsx
-import React from "react";
-import { cn } from "../utils/cn.js";
-
-/** Props for the SeatsPicker component */
-export interface SeatsPickerProps {
-  /** Total seat capacity */
-  maxSeats: number;
-  /** Number of currently booked seats */
-  bookedSeats: number;
-  /** Called when the user reserves a seat */
-  onReserve: () => void;
-  /** Whether the seat is being reserved */
-  isReserving?: boolean;
-  /** Additional CSS class name */
-  className?: string;
-  /** Inline styles */
-  style?: React.CSSProperties;
-}
-
-/**
- * Seats picker for group events showing available capacity
- * and allowing seat reservation.
- *
- * @example
- * ```tsx
- * <SeatsPicker
- *   maxSeats={10}
- *   bookedSeats={4}
- *   onReserve={() => reserveSeat()}
- * />
- * ```
- */
-export function SeatsPicker({
-  maxSeats,
-  bookedSeats,
-  onReserve,
-  isReserving,
-  className,
-  style,
-}: SeatsPickerProps) {
-  const availableSeats = Math.max(0, maxSeats - bookedSeats);
-  const isFull = availableSeats === 0;
-  const fillPercentage = (bookedSeats / maxSeats) * 100;
-
-  return (
-    <div className={cn("tbk-seats-picker", className)} style={style}>
-      <div className="tbk-seats-info">
-        <span className="tbk-seats-count">
-          {availableSeats} of {maxSeats} seats available
-        </span>
-
-        <div className="tbk-seats-bar">
-          <div
-            className={cn(
-              "tbk-seats-fill",
-              isFull && "tbk-seats-full",
-            )}
-            style={{ width: `${Math.min(100, fillPercentage)}%` }}
-          />
-        </div>
-      </div>
-
-      <button
-        className="tbk-button-primary"
-        onClick={onReserve}
-        disabled={isFull || isReserving}
-      >
-        {isReserving
-          ? "Reserving..."
-          : isFull
-            ? "Fully Booked"
-            : "Reserve a Seat"}
-      </button>
-    </div>
-  );
-}
-```
+<Code code={source} lang="tsx" title="seats-picker.tsx" />

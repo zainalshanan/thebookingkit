@@ -103,10 +103,17 @@ export function validateEmbedConfig(config: EmbedConfig): void {
     throw new EmbedConfigError("baseUrl is required");
   }
 
+  // Only http/https: the snippet runs whatever script this URL serves
+  let baseProtocol: string;
   try {
-    new URL(config.baseUrl);
+    baseProtocol = new URL(config.baseUrl).protocol;
   } catch {
     throw new EmbedConfigError(`Invalid baseUrl: "${config.baseUrl}"`);
+  }
+  if (baseProtocol !== "http:" && baseProtocol !== "https:") {
+    throw new EmbedConfigError(
+      `Invalid baseUrl protocol: "${baseProtocol}". Only http: and https: are allowed`,
+    );
   }
 
   if (config.redirectUrl) {
@@ -129,8 +136,10 @@ function validateRedirectUrl(url: string): void {
     }
   } catch (err) {
     if (err instanceof EmbedConfigError) throw err;
-    // Allow relative paths (e.g., "/thank-you")
-    if (!url.startsWith("/")) {
+    // Allow relative paths (e.g., "/thank-you"), but not "//evil.com" or
+    // "/\evil.com", which browsers resolve to a different host
+    // (they also ignore tabs and newlines inside a URL)
+    if (!/^\/(?![/\\])/.test(url.replace(/[\t\n\r]/g, ""))) {
       throw new EmbedConfigError(
         `Invalid redirectUrl: "${url}". Must be an absolute https:// URL or a relative path starting with /`,
       );
@@ -152,7 +161,7 @@ function validateBranding(branding: EmbedBranding): void {
 
   if (
     branding.borderRadius !== undefined &&
-    (branding.borderRadius < 0 || branding.borderRadius > 50)
+    !(branding.borderRadius >= 0 && branding.borderRadius <= 50)
   ) {
     throw new EmbedConfigError("borderRadius must be between 0 and 50");
   }
@@ -162,12 +171,7 @@ function validateBranding(branding: EmbedBranding): void {
 // Snippet Generation
 // ---------------------------------------------------------------------------
 
-/**
- * Generate an HTML embed snippet for the given configuration.
- *
- * @param config - The embed configuration
- * @returns The HTML snippet with appropriate data attributes
- */
+/** Escape a value for use inside a quoted HTML attribute */
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, "&amp;")
@@ -177,9 +181,23 @@ function escapeHtml(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
+/** The base URL without trailing slashes, so paths can be appended to it */
+function trimBaseUrl(baseUrl: string): string {
+  return baseUrl.trim().replace(/\/+$/, "");
+}
+
+/**
+ * Generate an HTML embed snippet for the given configuration.
+ *
+ * Values are HTML-escaped but not validated: call {@link validateEmbedConfig}
+ * first when the configuration comes from user input.
+ *
+ * @param config - The embed configuration
+ * @returns The HTML snippet with appropriate data attributes
+ */
 export function generateEmbedSnippet(config: EmbedConfig): string {
   const attrs: Record<string, string> = {
-    src: `${config.baseUrl}/embed/thebookingkit-embed.js`,
+    src: escapeHtml(`${trimBaseUrl(config.baseUrl)}/embed/thebookingkit-embed.js`),
     "data-provider": escapeHtml(config.providerId),
     "data-event-type": escapeHtml(config.eventTypeSlug),
     "data-mode": escapeHtml(config.mode),
@@ -204,7 +222,7 @@ export function generateEmbedSnippet(config: EmbedConfig): string {
     if (backgroundColor) attrs["data-color-background"] = escapeHtml(backgroundColor);
     if (textColor) attrs["data-color-text"] = escapeHtml(textColor);
     if (borderRadius !== undefined)
-      attrs["data-border-radius"] = String(borderRadius);
+      attrs["data-border-radius"] = escapeHtml(String(borderRadius));
     if (fontFamily) attrs["data-font-family"] = escapeHtml(fontFamily);
   }
 
@@ -212,7 +230,7 @@ export function generateEmbedSnippet(config: EmbedConfig): string {
     .map(([k, v]) => `  ${k}="${v}"`)
     .join("\n");
 
-  return `<script\n${attrStr}\n  async\n>`;
+  return `<script\n${attrStr}\n  async\n></script>`;
 }
 
 /**
@@ -263,12 +281,17 @@ export function generateAllSnippets(
  *
  * @param config - The embed configuration
  * @returns The full URL for the embed iframe
+ * @throws {EmbedConfigError} If the provider ID or event type slug is `.` or
+ *   `..`, which a URL would resolve to a different page
  */
 export function buildEmbedUrl(config: EmbedConfig): string {
-  const url = new URL(
-    `/embed/${config.providerId}/${config.eventTypeSlug}`,
-    config.baseUrl,
-  );
+  const path = [config.providerId, config.eventTypeSlug].map((segment) => {
+    if (segment === "." || segment === "..") {
+      throw new EmbedConfigError(`Invalid path segment: "${segment}"`);
+    }
+    return encodeURIComponent(segment);
+  });
+  const url = new URL(`${trimBaseUrl(config.baseUrl)}/embed/${path.join("/")}`);
 
   if (config.locale) url.searchParams.set("locale", config.locale);
   if (config.redirectUrl) url.searchParams.set("redirect", config.redirectUrl);

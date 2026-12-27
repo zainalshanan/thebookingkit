@@ -21,7 +21,17 @@ Enable a rolling window strategy to limit slot visibility:
 
 ```typescript
 import { getAvailableSlots } from "@thebookingkit/core";
-import type { SlotComputeOptions } from "@thebookingkit/core";
+import type { AvailabilityRuleInput, BookingInput, SlotComputeOptions } from "@thebookingkit/core";
+
+const rules: AvailabilityRuleInput[] = [
+  {
+    rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+    startTime: "07:00",
+    endTime: "19:00",
+    timezone: "America/New_York",
+  },
+];
+const providerBookings: BookingInput[] = []; // load from your database
 
 const options: SlotComputeOptions = {
   duration: 60,
@@ -33,7 +43,9 @@ const options: SlotComputeOptions = {
 };
 
 const slots = getAvailableSlots(
-  provider,
+  rules,
+  [], // overrides
+  providerBookings,
   {
     start: new Date("2026-03-15T00:00:00.000Z"),
     end: new Date("2026-03-30T23:59:59.999Z"),
@@ -44,6 +56,10 @@ const slots = getAvailableSlots(
 
 // Only slots within the next 48 hours are returned
 ```
+
+:::caution
+A release strategy only changes which slots are listed. `isSlotAvailable` and the database do not know about it, so a customer who sends a hidden start time directly can still book it. If that matters, compute the slots again on the server when the booking comes in, and require the requested time to be one of them.
+:::
 
 ## Rolling window
 
@@ -65,19 +81,16 @@ const config: RollingWindowConfig = {
 
 ### How it works
 
-Given `now` (current time), only slots whose `start` time falls at or before `now + windowSize` (in the given `unit`) are returned. Slots beyond the horizon are filtered out. Input order is preserved.
+Given `now` (current time), only slots whose start time falls at or before `now + windowSize` (in the given `unit`) are returned. Slots beyond the horizon are filtered out. Input order is preserved.
 
 - `windowSize: 24, unit: "hours"` → show slots for the next 24 hours only
 - `windowSize: 7, unit: "days"` → show slots for the next 7 days only
 - `windowSize: 2, unit: "days"` → show slots for the next 2 days (48 hours)
 
-### Example: Restaurant dinner booking
+### Example: Release 48 hours ahead
 
 ```typescript
-import { getAvailableSlots } from "@thebookingkit/core";
-import type { SlotComputeOptions } from "@thebookingkit/core";
-
-const restaurantOptions: SlotComputeOptions = {
+const dinnerOptions: SlotComputeOptions = {
   duration: 90,  // 90-minute seatings
   bufferBefore: 15,
   bufferAfter: 10,
@@ -88,19 +101,20 @@ const restaurantOptions: SlotComputeOptions = {
   },
 };
 
-const dinerSlots = getAvailableSlots(
-  tableProvider,
+const dinnerSlots = getAvailableSlots(
+  rules,
+  [],
+  providerBookings,
   {
     start: new Date("2026-03-01T00:00:00.000Z"),
     end: new Date("2026-04-30T23:59:59.999Z"),
   },
-  "America/Chicago",
-  restaurantOptions
+  "America/New_York",
+  dinnerOptions
 );
 
 // Even though the date range spans 60 days,
-// only slots within the next 48 hours are returned to the customer
-console.log(dinerSlots.length); // Typically much smaller than unpaginated full range
+// only slots within the next 48 hours are returned
 ```
 
 ## Fill earlier first
@@ -125,8 +139,8 @@ const config: FillEarlierFirstConfig = {
 
 1. Each calendar day (in provider local time) is partitioned into time windows using `windowBoundaries`.
 2. Window 0 (before first boundary) is always visible.
-3. Window N+1 becomes visible only when window N's fill rate ≥ `threshold` percent.
-4. **Fill rate** = (overlapping active bookings in window) / (candidate slots in window)
+3. A later window becomes visible only when every earlier window's fill rate is ≥ `threshold` percent.
+4. **Fill rate** = (booked slots in window) / (all slots in window). A slot counts as booked when it is no longer free, so a long booking counts for every slot it covers.
 5. **Empty window** (0 candidate slots) = 100% full, immediately releases next window.
 
 ### Cascading release
@@ -136,16 +150,13 @@ With boundaries `["09:00", "12:00", "17:00"]`, your day has 4 windows:
 | Window | Time | Visible when |
 |--------|------|---|
 | 0 | 00:00–09:00 | Always |
-| 1 | 09:00–12:00 | (default: yes) |
-| 2 | 12:00–17:00 | Window 1 fill rate ≥ threshold |
-| 3 | 17:00–24:00 | Windows 1 AND 2 both ≥ threshold |
+| 1 | 09:00–12:00 | Window 0 fill rate ≥ threshold. If you open at 9:00, window 0 has no slots and counts as full |
+| 2 | 12:00–17:00 | Windows 0 and 1 both ≥ threshold |
+| 3 | 17:00–24:00 | Windows 0, 1 and 2 all ≥ threshold |
 
 ### Example: Barber shop with morning priority
 
 ```typescript
-import { getAvailableSlots } from "@thebookingkit/core";
-import type { SlotComputeOptions } from "@thebookingkit/core";
-
 // Barber wants to fill mornings first, then afternoons
 const barberOptions: SlotComputeOptions = {
   duration: 30,
@@ -156,30 +167,31 @@ const barberOptions: SlotComputeOptions = {
   },
 };
 
-const morningSlots = getAvailableSlots(
-  barber,
+const barberSlots = getAvailableSlots(
+  rules,
+  [],
+  providerBookings,
   {
-    start: new Date("2026-03-15T00:00:00.000Z"),
-    end: new Date("2026-03-15T23:59:59.999Z"),
+    start: new Date("2026-03-17T00:00:00.000Z"),
+    end: new Date("2026-03-17T23:59:59.999Z"),
   },
   "America/New_York",
   barberOptions
 );
 
-// Result includes both morning and afternoon slots (both windows start visible)
-// As morning slots get booked, the algorithm recalculates.
-// When morning fill rate hits 70%, afternoon slots become visible to new queries.
+// With no bookings, only morning slots are returned.
+// Once 7 of the 10 morning slots are booked, the afternoon appears too.
 ```
 
 ### DST handling
 
-Window boundaries are applied in provider local time via `toZonedTime()`, so "12:00" always means local noon even on Daylight Saving Time transitions.
+Window boundaries are applied in provider local time, so "12:00" always means local noon even on Daylight Saving Time transitions.
 
 ## Discount incentive
 
 Return all slots but annotate hard-to-fill windows with a discount percentage.
 
-**Use case:** Therapist wants to incentivize early bookings. 7am–9am slots are unpopular, so tag them with a 20% discount. 9am–5pm slots are more popular, tag them with 10% off if needed.
+**Use case:** A therapist wants to fill unpopular hours. A window that is less than 30% booked gets 20% off, one that is less than 60% booked gets 10% off, and the busy hours stay at full price.
 
 ### Configuration
 
@@ -209,56 +221,72 @@ const config: DiscountIncentiveConfig = {
 Given tiers:
 
 ```typescript
-{ fillRateBelowPercent: 30, discountPercent: 20 }
-{ fillRateBelowPercent: 60, discountPercent: 10 }
+const tiers: DiscountIncentiveConfig["tiers"] = [
+  { fillRateBelowPercent: 30, discountPercent: 20 },
+  { fillRateBelowPercent: 60, discountPercent: 10 },
+];
 ```
+
+List them from the lowest threshold up.
 
 - If window fill rate is **< 30%** → first tier matches → 20% discount
 - If window fill rate is **30–59%** → second tier matches → 10% discount
 - If window fill rate is **≥ 60%** → no tier matches → no discount
 
-### Example: Therapist early-bird pricing
+### Example: Therapist off-peak pricing
 
 ```typescript
-import { getAvailableSlots } from "@thebookingkit/core";
-import type { SlotComputeOptions, Slot } from "@thebookingkit/core";
-
-const therapistOptions: SlotComputeOptions = {
-  duration: 45,
-  slotRelease: {
-    strategy: "discount_incentive",
-    windowBoundaries: ["09:00", "17:00"],
-    tiers: [
-      { fillRateBelowPercent: 30, discountPercent: 20 },
-      { fillRateBelowPercent: 60, discountPercent: 10 },
-    ],
+const bookingsOnTuesday: BookingInput[] = [
+  {
+    // 7:00–8:00am in New York
+    startsAt: new Date("2026-03-17T11:00:00.000Z"),
+    endsAt: new Date("2026-03-17T12:00:00.000Z"),
+    status: "confirmed",
   },
-};
+  {
+    // 10:00am–4:00pm in New York
+    startsAt: new Date("2026-03-17T14:00:00.000Z"),
+    endsAt: new Date("2026-03-17T20:00:00.000Z"),
+    status: "confirmed",
+  },
+];
 
 const allSlots = getAvailableSlots(
-  therapist,
+  rules,
+  [],
+  bookingsOnTuesday,
   {
-    start: new Date("2026-03-15T00:00:00.000Z"),
-    end: new Date("2026-03-15T23:59:59.999Z"),
+    start: new Date("2026-03-17T00:00:00.000Z"),
+    end: new Date("2026-03-17T23:59:59.999Z"),
   },
   "America/New_York",
-  therapistOptions
+  {
+    duration: 60,
+    slotRelease: {
+      strategy: "discount_incentive",
+      windowBoundaries: ["09:00", "17:00"],
+      tiers: [
+        { fillRateBelowPercent: 30, discountPercent: 20 },
+        { fillRateBelowPercent: 60, discountPercent: 10 },
+      ],
+    },
+  }
 );
 
 // Process slots and display discount badges
 for (const slot of allSlots) {
   const discount = slot.releaseMetadata?.discountPercent;
-  console.log(`${slot.localStart}–${slot.localEnd}`,
-    discount ? `${discount}% off` : "regular price"
-  );
+  console.log(slot.localStart.slice(11, 16), discount ? `${discount}% off` : "regular price");
 }
 
-// Output:
-// 7:00am–7:45am: 20% off (early morning, < 30% booked)
-// 8:30am–9:15am: 10% off (pre-business hours, < 60% booked)
-// 10:00am–10:45am: regular price (core hours, ≥ 60% booked)
-// 4:30pm–5:15pm: 10% off (late afternoon, < 60% booked)
+// 08:00 10% off        (before 9:00: 1 of 2 slots booked)
+// 09:00 regular price  (9:00–17:00: 6 of 8 slots booked)
+// 16:00 regular price
+// 17:00 20% off        (after 17:00: nothing booked)
+// 18:00 20% off
 ```
+
+Charging the discounted price is up to you: compute the discount again on the server when the booking is created, and never take it from the client.
 
 ### Filling a discount window
 
@@ -266,36 +294,37 @@ When a window is empty (0 candidate slots), its fill rate is 100% (vacuously ful
 
 ## With resource booking
 
-Slot release strategies work seamlessly with resource-based booking via `getResourceAvailableSlots()`:
+Slot release strategies also work with resource-based booking via `getResourceAvailableSlots()`:
 
 ```typescript
 import { getResourceAvailableSlots } from "@thebookingkit/core";
-import type { SlotComputeOptions } from "@thebookingkit/core";
+import type { ResourceInput } from "@thebookingkit/core";
 
-const restaurantOptions: SlotComputeOptions = {
-  duration: 90,
-  slotRelease: {
-    strategy: "rolling_window",
-    windowSize: 48,
-    unit: "hours",
-  },
-};
+const tables: ResourceInput[] = []; // load from your database
 
-const slots = getResourceAvailableSlots(
-  tables,  // ResourceInput[]
+const tableSlots = getResourceAvailableSlots(
+  tables,
   {
     start: new Date("2026-03-15T00:00:00.000Z"),
     end: new Date("2026-03-30T23:59:59.999Z"),
   },
   "America/Chicago",
-  restaurantOptions
+  {
+    duration: 90,
+    sharedCapacity: false,
+    slotRelease: {
+      strategy: "rolling_window",
+      windowSize: 48,
+      unit: "hours",
+    },
+  }
 );
 
 // Only slots within 48 hours are returned
 // Fill rates are computed pool-level (across all tables)
 ```
 
-Fill rates for resource pools are calculated the same way: across all active bookings in all resources. A window's fill rate = (total bookings overlapping window) / (total candidate slots in window).
+For a resource pool every resource counts equally: with 2 of 4 tables booked, a slot counts as 50% booked. A window's fill rate is the average over its slots.
 
 ## Composability
 
@@ -303,34 +332,26 @@ Slot release strategies compose cleanly with other Booking Kit features:
 
 **With booking limits:**
 
+`filterSlotsByLimits` works on `{ start, end }` dates. Apply it to the released slots:
+
 ```typescript
-import { getAvailableSlots, filterSlotsByLimits } from "@thebookingkit/core";
+import { filterSlotsByLimits } from "@thebookingkit/core";
 
-// 1. Apply booking limits first (filters by event type, max per day, etc.)
-let slots = getAvailableSlots(
-  provider,
-  dateRange,
-  timezone,
-  { duration: 30 } // no slotRelease yet
+const allowed = filterSlotsByLimits(
+  slots.map((s) => ({ start: new Date(s.startTime), end: new Date(s.endTime) })),
+  providerBookings,
+  { maxBookingsPerDay: 8, minNoticeMinutes: 60 },
+  new Date(),
+  { timezone: "America/New_York", mode: "choose_one" }
 );
 
-slots = filterSlotsByLimits(slots, provider, limitConfig);
-
-// 2. Then apply slot release strategy
-slots = getAvailableSlots(
-  provider,
-  dateRange,
-  timezone,
-  {
-    duration: 30,
-    slotRelease: { strategy: "rolling_window", windowSize: 24, unit: "hours" },
-  }
-);
+const allowedStarts = new Set(allowed.map((s) => s.start.toISOString()));
+const visibleSlots = slots.filter((s) => allowedStarts.has(new Date(s.startTime).toISOString()));
 ```
 
 **With buffer time:**
 
-Buffer times (before/after each booking) are applied during slot computation, before the release strategy is evaluated. A slot is included in `applySlotRelease()` only after buffer conflicts have already been checked.
+Buffer times (before/after each booking) are applied during slot computation, before the release strategy is evaluated. A slot that is blocked only by a buffer counts as booked in the fill rate.
 
 ```typescript
 const options: SlotComputeOptions = {
@@ -386,6 +407,6 @@ interface Slot {
 
 ## Related
 
-- [Availability Rules](/docs/guides/availability) — RRULE and override patterns
-- [Resource & Capacity Booking](/docs/features/resource-booking) — Apply release strategies to resource pools
-- [Team Scheduling](/docs/features/team-scheduling) — Works alongside team-based slot computation
+- [Availability Rules](/core-concepts/availability-rules) — RRULE and override patterns
+- [Resource & Capacity Booking](/features/resource-booking) — Apply release strategies to resource pools
+- [Team Scheduling](/features/team-scheduling) — Works alongside team-based slot computation

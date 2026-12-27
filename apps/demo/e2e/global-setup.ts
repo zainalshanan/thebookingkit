@@ -21,6 +21,14 @@ export default async function globalSetup() {
     env: { ...process.env, DATABASE_URL: DB_URL },
   });
 
+  // drizzle-kit only creates tables. The EXCLUDE constraint that prevents
+  // double-booking and the audit trigger live in the custom SQL migrations.
+  execSync("npx tsx src/migrate.ts", {
+    cwd: path.join(ROOT, "packages/db"),
+    stdio: "inherit",
+    env: { ...process.env, DATABASE_URL: DB_URL },
+  });
+
   console.log("[e2e] Seeding demo data...");
   execSync("npx tsx src/lib/seed.ts", {
     cwd: path.join(ROOT, "apps/demo"),

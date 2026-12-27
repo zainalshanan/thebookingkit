@@ -1,7 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import type { Slot } from "@thebookingkit/core";
+import { useState } from "react";
 import {
   fetchSlotsComparison,
   fetchBufferComparison,
@@ -11,17 +10,14 @@ import {
   fetchBookingLimitsDemo,
   fetchConfirmationModeDemo,
   fetchSlotReleaseDemo,
-  type SlotReleaseDemoResult,
 } from "@/lib/actions";
+import { WEEKDAYS, nextDateOn } from "@/lib/demo-utils";
+import { useDemoAction } from "@/lib/use-demo-action";
+import { DemoError } from "./demo-error";
+import { useCopy } from "@/lib/use-copy";
 
-function getNextWeekday(): string {
-  const d = new Date();
-  d.setDate(d.getDate() + 2);
-  while (d.getDay() === 0 || d.getDay() === 6) {
-    d.setDate(d.getDate() + 1);
-  }
-  return d.toISOString().split("T")[0] as string;
-}
+/** The next weekday, which is also the day with the most sample bookings. */
+const getDemoDate = () => nextDateOn(WEEKDAYS);
 
 function formatTime(localStart: string): string {
   const timePart = localStart.split("T")[1];
@@ -63,6 +59,7 @@ export function EngineShowcaseSection() {
             <button
               key={d.id}
               className={`demo-tab ${activeDemo === d.id ? "active" : ""}`}
+              aria-pressed={activeDemo === d.id}
               onClick={() => setActiveDemo(d.id)}
             >
               {d.label}
@@ -90,27 +87,24 @@ export function EngineShowcaseSection() {
 // ---------------------------------------------------------------------------
 
 function DurationsDemo() {
-  const [data, setData] = useState<{ duration: number; slots: Slot[]; count: number }[]>([]);
-  const [loading, setLoading] = useState(true);
-  const demoDate = getNextWeekday();
+  const demoDate = getDemoDate();
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-  useEffect(() => {
-    fetchSlotsComparison(demoDate, [15, 30, 60, 90], tz).then((r) => {
-      setData(r);
-      setLoading(false);
-    });
-  }, [demoDate, tz]);
+  const { data, failed, reload } = useDemoAction(
+    () => fetchSlotsComparison(demoDate, [15, 30, 60, 90], tz),
+    [demoDate, tz],
+  );
 
-  if (loading) return <p className="loading-slots">Computing slots...</p>;
+  if (failed) return <DemoError onRetry={reload} />;
+  if (!data) return <p className="loading-slots">Computing slots...</p>;
 
   return (
     <div>
       <div className="demo-description">
         <h3>Slot Duration Comparison</h3>
         <p>
-          Same business day ({demoDate}), same availability rules (9 AM &ndash; 7 PM), but different
-          slot durations. <code>getAvailableSlots()</code> computes the correct number of
+          Same business day ({demoDate}), same availability rules (9 AM &ndash; 7 PM) and bookings,
+          but different slot durations. <code>getAvailableSlots()</code> computes the correct number of
           appointments for each duration automatically.
         </p>
       </div>
@@ -133,7 +127,7 @@ function DurationsDemo() {
               )}
             </div>
             <div className="comparison-code">
-              <code>{`getAvailableSlots(rules, [], [], range, tz, { duration: ${d.duration} })`}</code>
+              <code>{`getAvailableSlots(rules, overrides, bookings, range, tz, { duration: ${d.duration} })`}</code>
             </div>
           </div>
         ))}
@@ -147,22 +141,16 @@ function DurationsDemo() {
 // ---------------------------------------------------------------------------
 
 function BufferDemo() {
-  const [data, setData] = useState<{
-    noBuffer: { slots: Slot[]; count: number };
-    withBuffer: { slots: Slot[]; count: number };
-  } | null>(null);
-  const [loading, setLoading] = useState(true);
-  const demoDate = getNextWeekday();
+  const demoDate = getDemoDate();
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-  useEffect(() => {
-    fetchBufferComparison(demoDate, tz).then((r) => {
-      setData(r);
-      setLoading(false);
-    });
-  }, [demoDate, tz]);
+  const { data, failed, reload } = useDemoAction(
+    () => fetchBufferComparison(demoDate, tz),
+    [demoDate, tz],
+  );
 
-  if (loading || !data) return <p className="loading-slots">Computing...</p>;
+  if (failed) return <DemoError onRetry={reload} />;
+  if (!data) return <p className="loading-slots">Computing...</p>;
 
   const removed = data.noBuffer.count - data.withBuffer.count;
 
@@ -221,23 +209,16 @@ function BufferDemo() {
 // ---------------------------------------------------------------------------
 
 function OverrideDemo() {
-  const [data, setData] = useState<{
-    normal: { slots: Slot[]; count: number };
-    blocked: { slots: Slot[]; count: number };
-    custom: { slots: Slot[]; count: number };
-  } | null>(null);
-  const [loading, setLoading] = useState(true);
-  const demoDate = getNextWeekday();
+  const demoDate = getDemoDate();
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-  useEffect(() => {
-    fetchOverrideDemo(demoDate, tz).then((r) => {
-      setData(r);
-      setLoading(false);
-    });
-  }, [demoDate, tz]);
+  const { data, failed, reload } = useDemoAction(
+    () => fetchOverrideDemo(demoDate, tz),
+    [demoDate, tz],
+  );
 
-  if (loading || !data) return <p className="loading-slots">Computing...</p>;
+  if (failed) return <DemoError onRetry={reload} />;
+  if (!data) return <p className="loading-slots">Computing...</p>;
 
   return (
     <div>
@@ -281,7 +262,7 @@ function OverrideDemo() {
             <span className="override-badge">{data.custom.count} slots</span>
           </div>
           <p className="override-desc">Override replaces hours with 12 PM &ndash; 3 PM</p>
-          <code className="override-code">{`{ date, startTime: "12:00", endTime: "15:00" }`}</code>
+          <code className="override-code">{`{ date, startTime: "12:00", endTime: "15:00", isUnavailable: false }`}</code>
           <div className="override-slots">
             {data.custom.slots.map((s) => (
               <span key={s.startTime} className="mini-slot">{formatTime(s.localStart)}</span>
@@ -298,26 +279,21 @@ function OverrideDemo() {
 // ---------------------------------------------------------------------------
 
 function TimezoneDemo() {
-  const [data, setData] = useState<{ timezone: string; slots: Slot[]; count: number }[]>([]);
-  const [loading, setLoading] = useState(true);
-  const demoDate = getNextWeekday();
+  const demoDate = getDemoDate();
 
-  const timezones = [
-    "America/New_York",
-    "America/Los_Angeles",
-    "Europe/London",
-    "Asia/Tokyo",
-  ];
+  const { data, failed, reload } = useDemoAction(
+    () =>
+      fetchTimezoneComparison(demoDate, [
+        "America/New_York",
+        "America/Los_Angeles",
+        "Europe/London",
+        "Asia/Tokyo",
+      ]),
+    [demoDate],
+  );
 
-  useEffect(() => {
-    fetchTimezoneComparison(demoDate, timezones).then((r) => {
-      setData(r);
-      setLoading(false);
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [demoDate]);
-
-  if (loading) return <p className="loading-slots">Computing...</p>;
+  if (failed) return <DemoError onRetry={reload} />;
+  if (!data) return <p className="loading-slots">Computing...</p>;
 
   return (
     <div>
@@ -364,21 +340,16 @@ function TimezoneDemo() {
 // ---------------------------------------------------------------------------
 
 function EmbedDemo() {
-  const [snippets, setSnippets] = useState<{ mode: string; description: string; html: string }[]>([]);
+  const { data, failed, reload } = useDemoAction(fetchEmbedSnippets, []);
+  const snippets = data ?? [];
   const [activeMode, setActiveMode] = useState("inline");
-  const [copied, setCopied] = useState(false);
-
-  useEffect(() => {
-    fetchEmbedSnippets().then(setSnippets);
-  }, []);
+  const [copied, copy] = useCopy();
 
   const active = snippets.find((s) => s.mode === activeMode);
 
   const handleCopy = () => {
     if (active) {
-      navigator.clipboard.writeText(active.html).catch(() => {});
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      void copy(active.html);
     }
   };
 
@@ -392,11 +363,14 @@ function EmbedDemo() {
         </p>
       </div>
 
+      {failed && <DemoError onRetry={reload} />}
+
       <div className="embed-tabs">
         {snippets.map((s) => (
           <button
             key={s.mode}
             className={`embed-tab ${activeMode === s.mode ? "active" : ""}`}
+            aria-pressed={activeMode === s.mode}
             onClick={() => setActiveMode(s.mode)}
           >
             {s.mode.charAt(0).toUpperCase() + s.mode.slice(1)}
@@ -439,22 +413,13 @@ function BookingLimitsDemo() {
   const [maxPerDay, setMaxPerDay] = useState(4);
   const [maxPerWeek, setMaxPerWeek] = useState(20);
   const [minNotice, setMinNotice] = useState(60);
-  const [data, setData] = useState<{
-    status: { canBook: boolean; dailyCount: number; dailyLimit: number | null; weeklyCount: number; weeklyLimit: number | null; dailyRemaining: number | null; weeklyRemaining: number | null };
-    filteredCount: number;
-    totalCount: number;
-  } | null>(null);
-  const [loading, setLoading] = useState(true);
 
-  const demoDate = getNextWeekday();
+  const demoDate = getDemoDate();
 
-  useEffect(() => {
-    setLoading(true);
-    fetchBookingLimitsDemo(demoDate, maxPerDay, maxPerWeek, minNotice).then((r) => {
-      setData(r);
-      setLoading(false);
-    });
-  }, [demoDate, maxPerDay, maxPerWeek, minNotice]);
+  const { data, loading, failed, reload } = useDemoAction(
+    () => fetchBookingLimitsDemo(demoDate, maxPerDay, maxPerWeek, minNotice),
+    [demoDate, maxPerDay, maxPerWeek, minNotice],
+  );
 
   const dailyPct = data?.status.dailyLimit
     ? Math.min(100, (data.status.dailyCount / data.status.dailyLimit) * 100)
@@ -483,6 +448,7 @@ function BookingLimitsDemo() {
               <span className="limits-control-value">{maxPerDay}</span>
             </div>
             <input
+              aria-label="Max bookings per day"
               type="range"
               min={1}
               max={15}
@@ -497,6 +463,7 @@ function BookingLimitsDemo() {
               <span className="limits-control-value">{maxPerWeek}</span>
             </div>
             <input
+              aria-label="Max bookings per week"
               type="range"
               min={1}
               max={50}
@@ -511,6 +478,7 @@ function BookingLimitsDemo() {
               <span className="limits-control-value">{minNotice} min</span>
             </div>
             <input
+              aria-label="Min notice (minutes)"
               type="range"
               min={0}
               max={1440}
@@ -521,14 +489,16 @@ function BookingLimitsDemo() {
           </div>
 
           <div style={{ background: "var(--surface-dark)", borderRadius: "var(--radius-sm)", padding: "0.85rem", fontFamily: "var(--font-mono)", fontSize: "0.75rem", lineHeight: 1.7, color: "var(--text-muted)", border: "1px solid var(--border)" }}>
-            {`computeBookingLimits(\n  bookings,\n  {\n    maxBookingsPerDay: ${maxPerDay},\n    maxBookingsPerWeek: ${maxPerWeek},\n    minNoticeMinutes: ${minNotice},\n  },\n  date\n)`}
+            {`computeBookingLimits(\n  bookings,\n  {\n    maxBookingsPerDay: ${maxPerDay},\n    maxBookingsPerWeek: ${maxPerWeek},\n    minNoticeMinutes: ${minNotice},\n  },\n  date,\n  "America/New_York"\n)`}
           </div>
         </div>
 
-        <div className="limits-result">
-          {loading ? (
+        <div className="limits-result" aria-busy={loading}>
+          {failed ? (
+            <DemoError onRetry={reload} />
+          ) : !data ? (
             <p className="loading-slots">Computing limits...</p>
-          ) : data ? (
+          ) : (
             <>
               <div className="limits-result-card">
                 <h4>Daily Capacity</h4>
@@ -572,7 +542,7 @@ function BookingLimitsDemo() {
                 {data.status.canBook ? "Booking allowed" : "Limit reached — no new bookings"}
               </div>
             </>
-          ) : null}
+          )}
         </div>
       </div>
     </div>
@@ -591,23 +561,21 @@ function SlotReleaseDemo() {
   const [windowBoundary, setWindowBoundary] = useState("12:00");
   const [windowSize, setWindowSize] = useState(24);
   const [discountPercent, setDiscountPercent] = useState(20);
-  const [data, setData] = useState<SlotReleaseDemoResult | null>(null);
-  const [loading, setLoading] = useState(true);
 
-  const demoDate = getNextWeekday();
+  const demoDate = getDemoDate();
 
-  useEffect(() => {
-    setLoading(true);
-    fetchSlotReleaseDemo(demoDate, strategy, {
-      threshold,
-      windowBoundary,
-      windowSize,
-      discountPercent,
-    }).then((r) => {
-      setData(r);
-      setLoading(false);
-    });
-  }, [demoDate, strategy, threshold, windowBoundary, windowSize, discountPercent]);
+  const { data: latest, loading, failed, reload } = useDemoAction(
+    () =>
+      fetchSlotReleaseDemo(demoDate, strategy, {
+        threshold,
+        windowBoundary,
+        windowSize,
+        discountPercent,
+      }),
+    [demoDate, strategy, threshold, windowBoundary, windowSize, discountPercent],
+  );
+  // Results of different strategies are drawn differently, so never mix them
+  const data = latest?.strategy === strategy ? latest : null;
 
   const releasePct = data ? Math.round((data.releasedSlots / Math.max(data.totalSlots, 1)) * 100) : 0;
 
@@ -643,6 +611,7 @@ function SlotReleaseDemo() {
               <button
                 key={s.id}
                 className={`slot-release-strategy-btn ${strategy === s.id ? "active" : ""}`}
+                aria-pressed={strategy === s.id}
                 onClick={() => setStrategy(s.id)}
               >
                 <span className="slot-release-strategy-label">{s.label}</span>
@@ -659,6 +628,7 @@ function SlotReleaseDemo() {
                   <span className="limits-control-value">{threshold}%</span>
                 </div>
                 <input
+                  aria-label="Fill threshold"
                   type="range"
                   min={0}
                   max={100}
@@ -673,6 +643,7 @@ function SlotReleaseDemo() {
                   <span className="limits-control-value">{windowBoundary}</span>
                 </div>
                 <input
+                  aria-label="Window boundary"
                   type="time"
                   value={windowBoundary}
                   onChange={(e) => setWindowBoundary(e.target.value)}
@@ -699,6 +670,7 @@ function SlotReleaseDemo() {
                   <span className="limits-control-value">{windowSize}h</span>
                 </div>
                 <input
+                  aria-label="Window size"
                   type="range"
                   min={1}
                   max={168}
@@ -718,6 +690,7 @@ function SlotReleaseDemo() {
                   <span className="limits-control-value">{discountPercent}%</span>
                 </div>
                 <input
+                  aria-label="Discount %"
                   type="range"
                   min={5}
                   max={50}
@@ -748,10 +721,12 @@ function SlotReleaseDemo() {
         </div>
 
         {/* Right: results */}
-        <div className="slot-release-results">
-          {loading ? (
+        <div className="slot-release-results" aria-busy={loading}>
+          {failed ? (
+            <DemoError onRetry={reload} />
+          ) : !data ? (
             <p className="loading-slots">Computing release strategy...</p>
-          ) : data ? (
+          ) : (
             <>
               <div className="limits-result-card">
                 <h4>
@@ -783,32 +758,23 @@ function SlotReleaseDemo() {
                         )}
                       </span>
                     ))
-                  : (() => {
-                      const releasedSet = new Set(data.slots.map((s) => s.startTime));
-                      const allTimesFromReleased = data.slots.map((s) => ({
-                        startTime: s.startTime,
-                        localStart: s.localStart,
-                        released: true,
-                      }));
-                      // Show a representative "hidden" count placeholder
-                      return (
-                        <>
-                          {allTimesFromReleased.map((slot) => (
-                            <span key={slot.startTime} className="mini-slot slot-released">
-                              {formatTime(slot.localStart)}
-                            </span>
-                          ))}
-                          {data.hiddenSlots > 0 && (
-                            <span
-                              className="mini-slot slot-hidden"
-                              title="Hidden by release strategy"
-                            >
-                              +{data.hiddenSlots} hidden
-                            </span>
-                          )}
-                        </>
-                      );
-                    })()}
+                  : (
+                      <>
+                        {data.slots.map((slot) => (
+                          <span key={slot.startTime} className="mini-slot slot-released">
+                            {formatTime(slot.localStart)}
+                          </span>
+                        ))}
+                        {data.hiddenSlots > 0 && (
+                          <span
+                            className="mini-slot slot-hidden"
+                            title="Hidden by release strategy"
+                          >
+                            +{data.hiddenSlots} hidden
+                          </span>
+                        )}
+                      </>
+                    )}
               </div>
 
               <div
@@ -839,7 +805,7 @@ function SlotReleaseDemo() {
                 )}
               </div>
             </>
-          ) : null}
+          )}
         </div>
       </div>
     </div>
@@ -852,16 +818,10 @@ function SlotReleaseDemo() {
 
 function ConfirmationModeDemo() {
   const [requiresConfirmation, setRequiresConfirmation] = useState(false);
-  const [data, setData] = useState<{
-    initialStatus: string;
-    deadline: string;
-    isOverdue: boolean;
-    timeoutHours: number;
-  } | null>(null);
-
-  useEffect(() => {
-    fetchConfirmationModeDemo(requiresConfirmation).then(setData);
-  }, [requiresConfirmation]);
+  const { data, failed, reload } = useDemoAction(
+    () => fetchConfirmationModeDemo(requiresConfirmation),
+    [requiresConfirmation],
+  );
 
   const statusColors: Record<string, string> = {
     pending: "#f59e0b",
@@ -891,7 +851,12 @@ function ConfirmationModeDemo() {
           onClick={() => setRequiresConfirmation(false)}
           role="button"
           tabIndex={0}
-          onKeyDown={(e) => e.key === "Enter" && setRequiresConfirmation(false)}
+          aria-pressed={!requiresConfirmation}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" && e.key !== " ") return;
+            e.preventDefault();
+            setRequiresConfirmation(false);
+          }}
         >
           <h4>Instant Confirmation</h4>
           <p>Bookings are immediately confirmed. No provider approval required.</p>
@@ -908,7 +873,12 @@ function ConfirmationModeDemo() {
           onClick={() => setRequiresConfirmation(true)}
           role="button"
           tabIndex={0}
-          onKeyDown={(e) => e.key === "Enter" && setRequiresConfirmation(true)}
+          aria-pressed={requiresConfirmation}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" && e.key !== " ") return;
+            e.preventDefault();
+            setRequiresConfirmation(true);
+          }}
         >
           <h4>Manual Approval</h4>
           <p>Bookings wait in pending state until the provider confirms or rejects.</p>
@@ -920,6 +890,8 @@ function ConfirmationModeDemo() {
           </span>
         </div>
       </div>
+
+      {failed && <DemoError onRetry={reload} />}
 
       {data && (
         <div className="confirm-mode-result">

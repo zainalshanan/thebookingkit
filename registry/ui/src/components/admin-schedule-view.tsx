@@ -1,14 +1,17 @@
-import React, { useCallback, useMemo, useState } from "react";
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Calendar, dateFnsLocalizer, type View } from "react-big-calendar";
+import "react-big-calendar/lib/css/react-big-calendar.css";
 import {
   format,
   parse,
   startOfWeek,
+  endOfWeek,
   getDay,
+  addDays,
   addWeeks,
-  subWeeks,
   addMonths,
-  subMonths,
   startOfToday,
 } from "date-fns";
 import { cn } from "../utils/cn.js";
@@ -35,7 +38,7 @@ export interface ScheduleBooking {
   status: BookingStatus;
   eventTitle: string;
   location?: string;
-  questionResponses?: Record<string, string>;
+  questionResponses?: Record<string, string | string[]>;
 }
 
 /** Props for the AdminScheduleView component */
@@ -55,12 +58,12 @@ export interface AdminScheduleViewProps {
 }
 
 const STATUS_COLORS: Record<BookingStatus, string> = {
-  confirmed: "#16a34a",
-  pending: "#ca8a04",
+  confirmed: "#15803d",
+  pending: "#a16207",
   cancelled: "#6b7280",
   no_show: "#dc2626",
   completed: "#2563eb",
-  rejected: "#9ca3af",
+  rejected: "#78716c",
   rescheduled: "#7c3aed",
 };
 
@@ -70,6 +73,16 @@ interface CalendarEvent {
   start: Date;
   end: Date;
   resource: ScheduleBooking;
+}
+
+/** Heading for the period on screen, e.g. "Mar 8 – Mar 14, 2026" */
+function formatPeriod(view: View, date: Date): string {
+  if (view === "month") return format(date, "MMMM yyyy");
+  if (view === "day") return format(date, "EEEE, MMM d, yyyy");
+  // react-big-calendar's agenda lists the 30 days from the current date
+  const [from, to] =
+    view === "agenda" ? [date, addDays(date, 30)] : [startOfWeek(date), endOfWeek(date)];
+  return `${format(from, "MMM d")} – ${format(to, "MMM d, yyyy")}`;
 }
 
 /**
@@ -97,7 +110,19 @@ export function AdminScheduleView({
 }: AdminScheduleViewProps) {
   const [view, setView] = useState<View>(defaultView);
   const [date, setDate] = useState<Date>(startOfToday());
-  const [selectedBooking, setSelectedBooking] = useState<ScheduleBooking | null>(null);
+  // Looked up by ID, so the popover shows live data and closes with its booking
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedBooking =
+    selectedId === null ? undefined : bookings.find((b) => b.id === selectedId);
+
+  useEffect(() => {
+    if (selectedId === null) return;
+    const handler = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSelectedId(null);
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [selectedId]);
 
   const events: CalendarEvent[] = useMemo(
     () =>
@@ -117,14 +142,13 @@ export function AdminScheduleView({
         setDate(startOfToday());
         return;
       }
-      if (view === "week") {
-        setDate((d) =>
-          direction === "prev" ? subWeeks(d, 1) : addWeeks(d, 1),
-        );
+      const step = direction === "prev" ? -1 : 1;
+      if (view === "day") {
+        setDate((d) => addDays(d, step));
+      } else if (view === "week" || view === "work_week") {
+        setDate((d) => addWeeks(d, step));
       } else {
-        setDate((d) =>
-          direction === "prev" ? subMonths(d, 1) : addMonths(d, 1),
-        );
+        setDate((d) => addMonths(d, step));
       }
     },
     [view],
@@ -132,7 +156,7 @@ export function AdminScheduleView({
 
   const handleSelectEvent = useCallback(
     (event: CalendarEvent) => {
-      setSelectedBooking(event.resource);
+      setSelectedId(event.id);
       onBookingClick?.(event.resource);
     },
     [onBookingClick],
@@ -184,11 +208,13 @@ export function AdminScheduleView({
             &rsaquo;
           </button>
         </div>
+        <h2 className="tbk-schedule-period">{formatPeriod(view, date)}</h2>
         <div className="tbk-schedule-view-switcher">
           {(["week", "month"] as View[]).map((v) => (
             <button
               key={v}
               type="button"
+              aria-pressed={view === v}
               className={cn(
                 "tbk-button-secondary",
                 view === v && "tbk-button-active",
@@ -227,7 +253,7 @@ export function AdminScheduleView({
                 className="tbk-legend-dot"
                 style={{ backgroundColor: color }}
               />
-              <span>{status}</span>
+              <span>{status.replace("_", " ")}</span>
             </span>
           ),
         )}
@@ -243,7 +269,7 @@ export function AdminScheduleView({
           <button
             type="button"
             className="tbk-popover-close"
-            onClick={() => setSelectedBooking(null)}
+            onClick={() => setSelectedId(null)}
             aria-label="Close"
           >
             &times;
@@ -283,7 +309,7 @@ export function AdminScheduleView({
                     ([key, value]) => (
                       <React.Fragment key={key}>
                         <dt>{key}</dt>
-                        <dd>{value}</dd>
+                        <dd>{Array.isArray(value) ? value.join(", ") : value}</dd>
                       </React.Fragment>
                     ),
                   )}
